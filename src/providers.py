@@ -28,15 +28,24 @@ Design notes:
   ``config.ALLOW_COLLECTION_LINKS`` is true: posting a channel link must not
   make the bot re-upload the channel.
 * A few share/short links that no extractor claims (``fb.watch``,
-  ``facebook.com/share/...``, ``v.redd.it``, ``pin.it``, ``t.co``, ...) can be
-  resolved with :func:`resolve_short_link`: only for a fixed allowlist of
-  hosts of supported providers, HTTPS only, short timeout, at most 3
-  redirects, never visiting hosts outside the provider's own domains. The
-  final URL is checked like any other link.
-* Open redirectors (``href.li``, ``consent.youtube.com``, Facebook's link
-  warnings, ``t.co``) are never matched themselves: yt-dlp would hand their
-  target to another extractor without the checks above. Their target is
-  unwrapped offline (or resolved, for ``t.co``) and checked instead.
+  ``facebook.com/share/...``, ``instagram.com/share/...``, ``v.redd.it``,
+  ``pin.it``, ``t.co``, ``snapchat.com/t/...``, general-purpose shorteners
+  such as ``bit.ly``, ...) can be resolved with :func:`resolve_short_link`:
+  only for a fixed allowlist of hosts, HTTPS only, short timeout, at most 3
+  redirects, never visiting hosts outside that host's own domains. Some
+  hosts redirect only browsers, others only non-browser clients: each hop is
+  retried once with the other kind of User-Agent. The final URL is checked
+  like any other link (a share link behind a shortener is resolved too).
+* Open redirectors and outbound-link wrappers (``href.li``,
+  ``consent.youtube.com``, ``youtube.com/redirect``, ``google.com/url``,
+  Facebook/Messenger/Instagram/Threads link shims, Outlook safe links, ...)
+  are never matched themselves: yt-dlp would hand their target to another
+  extractor without the checks above. Their target is unwrapped offline
+  (nested wrappers too) and checked instead.
+* Mirrors and embed fixers that keep the original path (``fxtwitter.com``,
+  ``kkinstagram.com``, ``vxtiktok.com``, Nitter front-ends, ...) and legacy
+  TikTok URLs (``m.tiktok.com/v/<id>.html``, ``/embed/v2/<id>``) are
+  rewritten offline to the provider's own URL.
 * Everything except the extractor lookup is pure string processing and safe to
   call from any thread or from the event loop.
 """
@@ -487,32 +496,76 @@ def is_telegram_link(url: str | None) -> bool:
 # ---------------------------------------------------------------------------
 # Offline provider rewrites (the URL handed to yt-dlp)
 # ---------------------------------------------------------------------------
-# Mirrors/embed fixers that keep the original path, and retired short domains.
+# Mirrors/embed fixers that keep the original path, Nitter front-ends of X and
+# retired short domains. A key also covers its subdomains (d.fxtwitter.com).
 _HOST_ALIASES = {
     "instagr.am": "www.instagram.com",
     "ddinstagram.com": "www.instagram.com",
+    "kkinstagram.com": "www.instagram.com",
+    "instagramez.com": "www.instagram.com",
+    "vxinstagram.com": "www.instagram.com",
+    "uuinstagram.com": "www.instagram.com",
     "fxtwitter.com": "x.com",
     "vxtwitter.com": "x.com",
     "fixupx.com": "x.com",
     "fixvx.com": "x.com",
     "twittpr.com": "x.com",
+    "xcancel.com": "x.com",
+    "nitter.net": "x.com",
+    "nitter.poast.org": "x.com",
+    "nitter.privacydev.net": "x.com",
     "vxtiktok.com": "www.tiktok.com",
+    "tnktok.com": "www.tiktok.com",
+    "tiktxk.com": "www.tiktok.com",
     "rxddit.com": "www.reddit.com",
     "vxreddit.com": "www.reddit.com",
     "fxbsky.app": "bsky.app",
+    "bskx.app": "bsky.app",
     "m.bilibili.com": "www.bilibili.com",
 }
-# Outbound-link wrappers and open redirectors: host -> (path, query parameter
-# holding the target; None when the whole query string is the target).
-_REDIRECT_WRAPPERS: dict[str, tuple[str, str | None]] = {
-    "l.facebook.com": ("/l.php", "u"),
-    "lm.facebook.com": ("/l.php", "u"),
-    "l.instagram.com": ("/", "u"),
-    "consent.youtube.com": ("/m", "continue"),  # YouTube's cookie consent page
-    "href.li": ("/", None),  # https://href.li/?<url>
-}
-# Facebook's external link warning (any facebook.com host): /flx/warn/?u=<url>.
-_FACEBOOK_LINK_WARNING = "/flx/warn"
+
+
+@dataclass(frozen=True)
+class _Wrapper:
+    """An outbound-link wrapper or open redirector, unwrapped offline."""
+
+    host: re.Pattern[str]  # fullmatch on the lowercase host
+    path: re.Pattern[str]  # fullmatch on the path
+    params: tuple[str, ...]  # query parameters holding the target, in order;
+    # () when the whole query string is the target
+
+
+def _wrapper(host: str, path: str, *params: str) -> _Wrapper:
+    return _Wrapper(re.compile(host), re.compile(path), params)
+
+
+_SUBDOMAINS = r"(?:[a-z0-9-]+\.)*"
+_REDIRECT_WRAPPERS = (
+    # Link shims of Meta's apps: l.facebook.com/l.php?u=<url>, l.instagram.com/?u=
+    _wrapper(r"l[m]?\.facebook\.com|l\.messenger\.com", r"/l\.php", "u"),
+    _wrapper(r"l\.instagram\.com|l\.threads\.(?:net|com)", r"/?", "u"),
+    # Facebook's external link warning (any facebook.com host)
+    _wrapper(_SUBDOMAINS + r"facebook\.com", r"/flx/warn/?", "u"),
+    _wrapper(r"consent\.youtube\.com", r"/m", "continue"),  # cookie consent page
+    _wrapper(_SUBDOMAINS + r"youtube\.com", r"/redirect", "q"),  # description links
+    # Google search results, Gmail and Docs: google.<tld>/url?q=<url> (or url=)
+    _wrapper(
+        r"(?:www\.)?google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})",
+        r"/url",
+        "q",
+        "url",
+    ),
+    _wrapper(r"out\.reddit\.com", r"/.*", "url"),
+    _wrapper(r"(?:away\.|m\.)?vk\.(?:com|ru)", r"/away\.php", "to"),
+    _wrapper(r"t\.umblr\.com", r"/redirect", "z"),
+    _wrapper(_SUBDOMAINS + r"safelinks\.protection\.outlook\.com", r"/?", "url"),
+    _wrapper(r"(?:www\.|html\.|lite\.)?duckduckgo\.com", r"/l/?", "uddg"),
+    _wrapper(r"(?:www\.)?linkedin\.com", r"/redir/redirect/?", "url"),
+    _wrapper(r"href\.li", r"/?"),  # https://href.li/?<url>
+)
+_MAX_UNWRAP = 3  # nested wrappers (a Google result pointing to a Facebook shim)
+# Legacy TikTok video URLs that TikTok's extractor does not claim.
+_TIKTOK_LEGACY_RE = re.compile(r"/(?:v/(\d+)\.html|embed/v2/(\d+))/?")
 
 
 @dataclass(frozen=True)
@@ -551,6 +604,7 @@ _SITE_TRACKING = (
         ),
         ("__cft__", "__tn__"),
     ),
+    _SiteParams(("instagram.com",), _words("gwpx")),  # added by /share/ links
     _SiteParams(("x.com", "twitter.com"), _words("s t ref_src ref_url")),
     _SiteParams(("reddit.com",), _words("share_id rdt ref ref_source")),
     _SiteParams(("soundcloud.com", "spotify.com"), _words("si ref")),
@@ -609,37 +663,54 @@ def _youtube_video_id(parsed: _Url) -> str | None:
 
 def _wrapped_target(parsed: _Url) -> str | None:
     """The URL behind an outbound-link wrapper or open redirector, if any."""
-    wrapper = _REDIRECT_WRAPPERS.get(parsed.host)
-    if wrapper is not None and parsed.path == wrapper[0]:
-        name = wrapper[1]
-        if name is not None:
-            return _query_value(parsed.query, name)
-        fragment = f"#{parsed.fragment}" if parsed.fragment else ""
-        return parsed.query + fragment if parsed.query else None
-    if (
-        _host_in(parsed.host, ("facebook.com",))
-        and parsed.path.rstrip("/") == _FACEBOOK_LINK_WARNING
-    ):
-        return _query_value(parsed.query, "u")
+    for wrapper in _REDIRECT_WRAPPERS:
+        if not (
+            wrapper.host.fullmatch(parsed.host) and wrapper.path.fullmatch(parsed.path)
+        ):
+            continue
+        if not wrapper.params:
+            fragment = f"#{parsed.fragment}" if parsed.fragment else ""
+            return parsed.query + fragment if parsed.query else None
+        for name in wrapper.params:
+            if value := _query_value(parsed.query, name):
+                return value
+        return None
+    return None
+
+
+def _host_alias(host: str) -> str | None:
+    for domain, alias in _HOST_ALIASES.items():
+        if _host_in(host, (domain,)):
+            return alias
     return None
 
 
 def _unwrap(parsed: _Url) -> _Url:
-    """Resolve outbound-link wrappers and retired short domains offline."""
-    target = clean_url(_wrapped_target(parsed) or "")
-    unwrapped = _parse(target) if target else None
-    if unwrapped is not None:
-        return unwrapped
+    """Resolve outbound-link wrappers, mirrors and legacy URLs offline."""
+    for _level in range(_MAX_UNWRAP):
+        target = clean_url(_wrapped_target(parsed) or "")
+        unwrapped = _parse(target) if target else None
+        if unwrapped is None:
+            break
+        parsed = unwrapped
     if _host_in(parsed.host, _YOUTUBE_DOMAINS) and parsed.path == "/attribution_link":
         inner = _query_value(parsed.query, "u") or ""
         if inner.startswith("/"):
             unwrapped = _parse("https://www.youtube.com" + inner)
             if unwrapped is not None:
                 return unwrapped
-    bare = parsed.host.removeprefix("www.")
-    alias = _HOST_ALIASES.get(parsed.host) or _HOST_ALIASES.get(bare)
+    alias = _host_alias(parsed.host)
     if alias is not None:
-        parsed = parsed._replace(host=alias)
+        # The mirror's fragment is its own UI anchor (Nitter's "#m").
+        parsed = parsed._replace(host=alias, fragment="")
+    if _host_in(parsed.host, ("tiktok.com",)) and (
+        found := _TIKTOK_LEGACY_RE.fullmatch(parsed.path)
+    ):
+        # The form TikTok's extractor builds itself when the user is unknown.
+        video = found.group(1) or found.group(2)
+        return parsed._replace(
+            host="www.tiktok.com", path=f"/@_/video/{video}", query=""
+        )
     if parsed.host == "redd.it":
         found = _REDDIT_SHORT_RE.fullmatch(parsed.path)
         if found:
@@ -690,6 +761,7 @@ _X_STATUS_RE = re.compile(
     r"/(?:(?:i/web|i|[^/]+)/status(?:es)?|statuses)/(\d+)(?:/(?:video|photo)/(\d+))?"
 )
 _REDDIT_POST_RE = re.compile(r"/(?:(?:r|u|user)/[^/]+/)?comments/([a-z0-9]+)")
+_TIKTOK_VIDEO_RE = re.compile(r"/(?:@[^/]*/video|embed|share/video)/(\d+)")
 _FACEBOOK_VIDEO_RE = re.compile(r"/(?:[^/]+/videos/(?:[^/]+/)?|watch/|reel/)(\d+)")
 _VIMEO_ID_RE = re.compile(r"/(?:video/|channels/[^/]+/)?(\d+)(?:/([0-9a-f]{6,}))?/?$")
 # Ids are case-sensitive: private/partner videos have mixed-case "k..." ids.
@@ -724,6 +796,8 @@ def _identity_url(host: str, parsed: _Url) -> str | None:
         return f"https://x.com/i/status/{found.group(1)}{media}"
     if host == "reddit.com" and (found := _REDDIT_POST_RE.match(path)):
         return f"https://reddit.com/comments/{found.group(1)}"
+    if host == "tiktok.com" and (found := _TIKTOK_VIDEO_RE.match(path)):
+        return f"https://tiktok.com/video/{found.group(1)}"
     if host == "facebook.com":
         found = _FACEBOOK_VIDEO_RE.match(path)
         if found and path.startswith("/reel/"):
@@ -1182,12 +1256,15 @@ async def check_link_async(url: str, *, resolve: bool = True) -> LinkCheck:
     :attr:`Rejection.UNRESOLVED`.
     """
     result = await asyncio.to_thread(check_link, url)
-    if result.match is not None or not resolve or not result.resolvable:
-        return result
-    target = await resolve_short_link(result.url)
-    if target is None:
-        return replace(result, reason=Rejection.UNRESOLVED)
-    return await asyncio.to_thread(check_link, target)
+    for _link in range(_MAX_SHORT_LINK_CHAIN):
+        if result.match is not None or not resolve or not result.resolvable:
+            return result
+        target = await resolve_short_link(result.url)
+        if target is None:
+            break
+        # The target may be a share link again (bit.ly -> fb.watch -> reel).
+        result = await asyncio.to_thread(check_link, target)
+    return replace(result, reason=Rejection.UNRESOLVED)
 
 
 async def match_provider_async(
@@ -1208,16 +1285,30 @@ class _ShortLinkRule:
     user_agent: str | None = None  # instead of the configured/browser one
 
 
-# Share links of supported providers that no yt-dlp extractor claims
-# (verified against yt-dlp 2026.11.23). t.co is X's shortener for any link:
-# it redirects non-browser clients only (browsers get an HTML page), like
-# yt-dlp's own TwitterShortener extractor, which is excluded above.
+# A non-browser User-Agent: t.co, fb.watch and Instagram's /share/ links
+# redirect only such clients (browsers get an HTML page or an error).
+_PLAIN_UA = "curl"
+# Share links that no yt-dlp extractor claims (verified against yt-dlp
+# 2026.11.23). t.co is X's shortener for any link, like yt-dlp's own
+# TwitterShortener extractor, which is excluded above. Meta's share links
+# answer browsers with a page (or HTTP 400) and redirect non-browser clients
+# (checked live in November 2026): they start with the plain User-Agent.
 _SHORT_LINK_RULES = (
-    _ShortLinkRule("t.co", ("t.co",), user_agent="curl"),
-    _ShortLinkRule("fb.watch", ("fb.watch", "facebook.com")),
-    _ShortLinkRule("fb.me", ("fb.me", "facebook.com")),
-    _ShortLinkRule("facebook.com", ("facebook.com",), re.compile(r"/share/")),
-    _ShortLinkRule("instagram.com", ("instagram.com",), re.compile(r"/share/")),
+    _ShortLinkRule("t.co", ("t.co",), user_agent=_PLAIN_UA),
+    _ShortLinkRule("fb.watch", ("fb.watch", "facebook.com"), user_agent=_PLAIN_UA),
+    _ShortLinkRule("fb.me", ("fb.me", "facebook.com"), user_agent=_PLAIN_UA),
+    _ShortLinkRule(
+        "facebook.com",
+        ("facebook.com",),
+        re.compile(r"/share/"),
+        user_agent=_PLAIN_UA,
+    ),
+    _ShortLinkRule(
+        "instagram.com",
+        ("instagram.com",),
+        re.compile(r"/share/"),
+        user_agent=_PLAIN_UA,
+    ),
     _ShortLinkRule("v.redd.it", ("v.redd.it", "reddit.com")),
     _ShortLinkRule(
         "reddit.com",
@@ -1228,10 +1319,30 @@ _SHORT_LINK_RULES = (
     _ShortLinkRule("on.soundcloud.com", ("soundcloud.com",)),
     _ShortLinkRule("b23.tv", ("b23.tv", "bilibili.com")),
     _ShortLinkRule("t.snapchat.com", ("snapchat.com",)),
+    _ShortLinkRule("snapchat.com", ("snapchat.com",), re.compile(r"/t/[^/]+")),
     _ShortLinkRule("lnkd.in", ("lnkd.in", "linkedin.com")),
+    _ShortLinkRule("v.douyin.com", ("douyin.com",)),
+    _ShortLinkRule("xhslink.com", ("xhslink.com", "xiaohongshu.com")),
+    # General-purpose shorteners: only the shortener itself is visited; the
+    # first URL outside it is returned unvisited and checked like any link.
+    *(
+        _ShortLinkRule(host, (host,))
+        for host in (
+            "bit.ly",
+            "tinyurl.com",
+            "is.gd",
+            "t.ly",
+            "cutt.ly",
+            "ow.ly",
+            "buff.ly",
+            "rebrand.ly",
+            "shorturl.at",
+        )
+    ),
 )
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECTS = 3
+_MAX_SHORT_LINK_CHAIN = 2  # a shortener pointing to a provider's share link
 _RESOLVE_TIMEOUT = 5.0
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1295,10 +1406,15 @@ class _ResolveCache:
 _resolve_cache = _ResolveCache()
 
 
-def _resolve_headers(rule: _ShortLinkRule) -> dict[str, str]:
-    user_agent = (
-        rule.user_agent or getattr(config, "YTDLP_USER_AGENT", None) or _BROWSER_UA
-    )
+def _user_agents(rule: _ShortLinkRule) -> tuple[str, str]:
+    """The rule's User-Agent, then the other kind (browser <-> plain client)."""
+    browser = getattr(config, "YTDLP_USER_AGENT", None) or _BROWSER_UA
+    if rule.user_agent is not None and rule.user_agent != browser:
+        return rule.user_agent, browser
+    return browser, _PLAIN_UA
+
+
+def _resolve_headers(user_agent: str) -> dict[str, str]:
     return {
         "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
@@ -1332,7 +1448,7 @@ def _with_https(url: str) -> str:
 
 
 async def _fetch_location(
-    session: aiohttp.ClientSession, url: str, timeout: float, rule: _ShortLinkRule
+    session: aiohttp.ClientSession, url: str, timeout: float, user_agent: str
 ) -> tuple[int | None, str | None]:
     """``(status, Location)`` of ``url``; ``(None, None)`` on network errors.
 
@@ -1343,7 +1459,7 @@ async def _fetch_location(
             url,
             allow_redirects=False,
             timeout=http_client.request_timeout(timeout),
-            headers=_resolve_headers(rule),
+            headers=_resolve_headers(user_agent),
             proxy=_resolve_proxy(),
         ) as resp:
             if resp.status in _REDIRECT_STATUSES:
@@ -1361,9 +1477,16 @@ async def _follow(
     current = _with_https(url)
     claimed = False  # an extractor claims ``current`` (refusing it)
     for _hop in range(max_redirects):
-        status, location = await _fetch_location(session, current, timeout, rule)
-        if claimed and status is not None and 200 <= status < 300:
-            return current  # no further redirect: the link leads to that page
+        for user_agent in _user_agents(rule):
+            status, location = await _fetch_location(
+                session, current, timeout, user_agent
+            )
+            if claimed and status is not None and 200 <= status < 300:
+                return current  # no further redirect: the link leads to that page
+            if location or status is None:
+                break  # redirected, or a network error the other agent won't fix
+            # Answered without a redirect: some hosts redirect only browsers,
+            # others only plain clients. Retry once with the other kind.
         if not location:
             if status is not None:
                 logger.info(

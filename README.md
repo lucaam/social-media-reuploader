@@ -31,9 +31,12 @@ Documentazione completa: <https://lucaam.github.io/social-media-reuploader/>
    duplicati nello stesso messaggio.
 2. Per ogni link trova l'estrattore yt-dlp che lo gestisce. I link brevi di
    condivisione (`fb.watch`, `v.redd.it`, `pin.it`, `/share/` di Facebook e
-   Instagram, ...) vengono risolti; i link a Telegram vengono ignorati; profili,
-   canali e playlist sono rifiutati (si accetta il link al singolo post) a meno
-   di `ALLOW_COLLECTION_LINKS=true`.
+   Instagram, `snapchat.com/t/`, shortener come `bit.ly`, ...) vengono risolti;
+   i link "incartati" (risultati di Google, link di Messenger, Instagram e
+   Threads, Outlook, ...) e i mirror per le anteprime (`fxtwitter.com`,
+   `kkinstagram.com`, Nitter, ...) riportati al link originale; i link a
+   Telegram vengono ignorati; profili, canali e playlist sono rifiutati (si
+   accetta il link al singolo post) a meno di `ALLOW_COLLECTION_LINKS=true`.
 3. La richiesta entra nella coda (salvata nel database SQLite): il bot mette la
    reazione 👀 sul messaggio, estrae i metadati, scarica, converte se serve e
    invia il media in risposta al messaggio originale. Al termine la reazione

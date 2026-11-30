@@ -417,8 +417,13 @@ def test_text_without_urls():
                 "https://www.tiktok.com/@user/video/7234567890123456789?is_from_webapp=1&sender_device=pc",
                 "https://m.tiktok.com/@user/video/7234567890123456789/",
                 "https://www.tiktok.com/@user/video/7234567890123456789?_r=1&_t=8abc",
+                "https://www.tiktok.com/@other.name/video/7234567890123456789",
+                "https://m.tiktok.com/v/7234567890123456789.html?u_code=x&_d=y",
+                "https://www.tiktok.com/embed/v2/7234567890123456789",
+                "https://www.tiktok.com/embed/7234567890123456789",
+                "https://www.vxtiktok.com/@user/video/7234567890123456789",
             ],
-            "https://tiktok.com/@user/video/7234567890123456789",
+            "https://tiktok.com/video/7234567890123456789",
         ),
         (
             [
@@ -738,7 +743,7 @@ REFUSED = [
     ("https://www.corriere.it/cronache/notizia-abc123.shtml", Rejection.UNSUPPORTED),
     ("https://www.facebook.com/groups/12345/", Rejection.UNSUPPORTED),
     ("https://x.com/someuser", Rejection.UNSUPPORTED),
-    ("https://m.tiktok.com/v/7234567890123456789.html", Rejection.UNSUPPORTED),
+    # TikTok photo-only posts: TikTok's extractor does not claim them.
     ("https://www.tiktok.com/@user/photo/7234567890123456789", Rejection.UNSUPPORTED),
     # Known DRM sites are answered by an error-only extractor.
     ("https://open.spotify.com/episode/0AbCdEfGhIjKlMnOpQrStU", Rejection.UNSUPPORTED),
@@ -873,6 +878,20 @@ SHORT_LINKS = [
     "https://t.snapchat.com/AbCdEf12",
     "https://lnkd.in/AbCdEf12",
     "https://t.co/AbCdEf1234",
+    "https://snapchat.com/t/AbCdEfGh",
+    "https://www.snapchat.com/t/AbCdEfGh",
+    "https://v.douyin.com/AbCdEfG/",
+    "https://xhslink.com/a/AbCdEfGhIj",
+    # General-purpose shorteners
+    "https://bit.ly/3AbCdEf",
+    "https://tinyurl.com/abcdefgh",
+    "https://is.gd/AbCdEf",
+    "https://t.ly/AbCd",
+    "https://cutt.ly/AbCdEf",
+    "https://ow.ly/AbCd50",
+    "https://buff.ly/AbCdEf",
+    "https://rebrand.ly/abcdef",
+    "https://shorturl.at/AbCdE",
 ]
 
 
@@ -892,6 +911,8 @@ def test_share_links_are_unsupported_offline_but_resolvable(url):
         "https://www.reddit.com/r/videos/",
         YT,
         "https://example.com/share/x",
+        "https://bit.ly/",
+        "https://www.snapchat.com/discover/x",
         "not a url",
     ],
 )
@@ -1259,6 +1280,16 @@ class FakeRequest:
         return False
 
 
+class ByAgent:
+    """A route whose answer depends on the kind of User-Agent."""
+
+    def __init__(self, plain, browser):
+        self.plain, self.browser = plain, browser
+
+    def pick(self, user_agent):
+        return self.plain if user_agent == "curl" else self.browser
+
+
 class FakeSession:
     """Answers GET requests from a {url: response-or-exception} map."""
 
@@ -1268,7 +1299,10 @@ class FakeSession:
 
     def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
-        return FakeRequest(self.routes.get(url, FakeResponse(404)))
+        outcome = self.routes.get(url, FakeResponse(404))
+        if isinstance(outcome, ByAgent):
+            outcome = outcome.pick(kwargs["headers"]["User-Agent"])
+        return FakeRequest(outcome)
 
 
 @pytest.fixture
@@ -1302,8 +1336,10 @@ def test_resolve_fb_watch(fake_session):
     assert isinstance(kwargs["timeout"], aiohttp.ClientTimeout)
     assert kwargs["timeout"].total == 5.0
     assert kwargs["timeout"].sock_connect == 5.0  # not dropped by the override
-    assert "Mozilla" in kwargs["headers"]["User-Agent"]
+    # fb.watch answers browsers with HTTP 400: it starts with a plain client
+    assert kwargs["headers"]["User-Agent"] == "curl"
     assert kwargs["proxy"] is None
+    assert len(session.calls) == 1
 
 
 def test_resolve_follows_provider_hops(fake_session):
@@ -1473,7 +1509,8 @@ def test_resolve_login_wall_is_unresolved(fake_session):
     )
     check = asyncio.run(providers.check_link_async("https://fb.watch/abc/"))
     assert check.reason is Rejection.UNRESOLVED
-    assert len(session.calls) == 2
+    # fb.watch, then the login page with both kinds of User-Agent
+    assert [url for url, _ in session.calls] == ["https://fb.watch/abc/", login, login]
 
 
 def test_resolve_results_are_cached(fake_session):
@@ -1531,3 +1568,212 @@ def test_config_problems_report_a_proxy_the_resolver_cannot_use(monkeypatch):
     monkeypatch.setattr(config, "YTDLP_PROXY", "socks5://proxy:1080", raising=False)
     (problem,) = providers.config_problems()
     assert "YTDLP_PROXY" in problem and "without the proxy" in problem
+
+
+# ---------------------------------------------------------------------------
+# Share links that answer only one kind of client, chains of share links
+# ---------------------------------------------------------------------------
+REEL = "https://www.instagram.com/reel/DgXP8n6oG3b/"
+IG_SHARE = "https://www.instagram.com/share/AbC_dE-12"
+
+
+def _agents(session):
+    return [kwargs["headers"]["User-Agent"] for _url, kwargs in session.calls]
+
+
+def test_instagram_share_link_redirects_a_plain_client(fake_session):
+    # Instagram answers browsers with an HTML page (HTTP 200), plain clients
+    # with a redirect that carries a tracking parameter.
+    session = fake_session(
+        {IG_SHARE: ByAgent(FakeResponse(302, f"{REEL}?gwpx=MWlp"), FakeResponse(200))}
+    )
+    match = asyncio.run(providers.match_provider_async(IG_SHARE))
+    assert (match.key, match.url) == ("Instagram", REEL)
+    assert match.normalized_url == "https://instagram.com/p/DgXP8n6oG3b"
+    assert _agents(session) == ["curl"]
+
+
+def test_browser_user_agent_is_the_fallback_of_a_plain_one(fake_session):
+    session = fake_session(
+        {IG_SHARE: ByAgent(FakeResponse(200), FakeResponse(302, REEL))}
+    )
+    assert asyncio.run(providers.match_provider_async(IG_SHARE)).url == REEL
+    agents = _agents(session)
+    assert len(agents) == 2 and agents[0] == "curl" and "Mozilla" in agents[1]
+
+
+def test_plain_user_agent_is_the_fallback_of_a_browser_one(fake_session):
+    pin = "https://pin.it/AbCdEf123"
+    target = "https://www.pinterest.com/pin/123456789012345678/"
+    session = fake_session({pin: ByAgent(FakeResponse(301, target), FakeResponse(200))})
+    assert asyncio.run(providers.match_provider_async(pin)).url == target
+    agents = _agents(session)
+    assert len(agents) == 2 and "Mozilla" in agents[0] and agents[1] == "curl"
+
+
+def test_configured_user_agent_comes_before_the_plain_one(fake_session, monkeypatch):
+    monkeypatch.setattr(config, "YTDLP_USER_AGENT", "Custom/1.0", raising=False)
+    session = fake_session({"https://pin.it/AbCdEf123": FakeResponse(403)})
+    assert asyncio.run(providers.resolve_short_link("https://pin.it/AbCdEf123")) is None
+    assert _agents(session) == ["Custom/1.0", "curl"]
+
+
+def test_network_errors_are_not_retried_with_another_agent(fake_session):
+    session = fake_session({"https://fb.watch/abc/": aiohttp.ClientConnectionError()})
+    assert asyncio.run(providers.resolve_short_link("https://fb.watch/abc/")) is None
+    assert len(session.calls) == 1
+
+
+def test_a_page_an_extractor_claims_is_not_retried(fake_session):
+    profile = "https://www.instagram.com/someuser/"
+    session = fake_session(
+        {IG_SHARE: FakeResponse(302, profile), profile: FakeResponse(200)}
+    )
+    check = asyncio.run(providers.check_link_async(IG_SHARE))
+    assert (check.reason, check.url) == (Rejection.COLLECTION, profile)
+    assert len(session.calls) == 2
+
+
+def test_shortener_pointing_to_a_share_link(fake_session):
+    fb = "https://fb.watch/abcDEF123/"
+    reel = "https://www.facebook.com/reel/1234567890123456"
+    session = fake_session(
+        {
+            "https://bit.ly/3AbCdEf": FakeResponse(301, fb),
+            fb: FakeResponse(302, reel),
+        }
+    )
+    match = asyncio.run(providers.match_provider_async("bit.ly/3AbCdEf"))
+    assert (match.key, match.url) == ("FacebookReel", reel)
+    assert [url for url, _ in session.calls] == ["https://bit.ly/3AbCdEf", fb]
+
+
+def test_chains_of_shorteners_stop(fake_session):
+    session = fake_session(
+        {
+            "https://bit.ly/aaa": FakeResponse(301, "https://tinyurl.com/bbb"),
+            "https://tinyurl.com/bbb": FakeResponse(301, "https://is.gd/ccc"),
+            "https://is.gd/ccc": FakeResponse(301, YT),
+        }
+    )
+    check = asyncio.run(providers.check_link_async("https://bit.ly/aaa"))
+    assert check.reason is Rejection.UNRESOLVED
+    assert len(session.calls) == 2  # bit.ly and tinyurl.com, never is.gd
+
+
+def test_shortener_targets_are_checked_but_never_visited(fake_session):
+    article = "https://www.corriere.it/cronache/notizia-abc123.shtml"
+    session = fake_session({"https://bit.ly/3AbCdEf": FakeResponse(301, article)})
+    check = asyncio.run(providers.check_link_async("https://bit.ly/3AbCdEf"))
+    assert (check.match, check.reason, check.url) == (
+        None,
+        Rejection.UNSUPPORTED,
+        article,
+    )
+    assert len(session.calls) == 1
+    internal = "http://10.0.0.1/admin"
+    session = fake_session({"https://tinyurl.com/x1": FakeResponse(301, internal)})
+    check = asyncio.run(providers.check_link_async("https://tinyurl.com/x1"))
+    assert check.reason is Rejection.INVALID
+    assert len(session.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Offline rewrites: outbound-link wrappers, mirrors, legacy TikTok URLs
+# ---------------------------------------------------------------------------
+YT_WATCH = f"https://www.youtube.com/watch?v={YT_ID}"
+YT_WATCH_Q = quote(YT_WATCH, safe="")
+
+
+@pytest.mark.parametrize(
+    "wrapped",
+    [
+        f"https://www.google.com/url?q={YT_WATCH_Q}&sa=D&source=docs",
+        f"https://www.google.it/url?sa=t&url={YT_WATCH_Q}&ved=2ah",
+        f"https://www.google.co.uk/url?q={YT_WATCH_Q}",
+        f"https://www.youtube.com/redirect?event=video_description&q={YT_WATCH_Q}",
+        f"https://l.messenger.com/l.php?u={YT_WATCH_Q}&h=AT0",
+        f"https://l.threads.net/?u={YT_WATCH_Q}&e=AT0",
+        f"https://l.threads.com/?u={YT_WATCH_Q}&e=AT0",
+        f"https://out.reddit.com/t3_abc123?url={YT_WATCH_Q}&token=x&app_name=web",
+        f"https://vk.com/away.php?to={YT_WATCH_Q}&cc_key=",
+        f"https://away.vk.com/away.php?to={YT_WATCH_Q}",
+        f"https://t.umblr.com/redirect?z={YT_WATCH_Q}&t=x",
+        f"https://eur02.safelinks.protection.outlook.com/?url={YT_WATCH_Q}&data=05",
+        f"https://duckduckgo.com/l/?uddg={YT_WATCH_Q}&rut=x",
+        f"https://www.linkedin.com/redir/redirect?url={YT_WATCH_Q}&urlhash=x",
+        f"https://m.facebook.com/flx/warn/?u={YT_WATCH_Q}&h=AT0",
+        # nested: a Google result pointing to a Facebook link shim
+        "https://www.google.com/url?q="
+        + quote(f"https://l.facebook.com/l.php?u={YT_WATCH_Q}&h=AT0", safe=""),
+    ],
+)
+def test_outbound_link_wrappers_are_unwrapped_offline(wrapped):
+    match = providers.match_provider(wrapped)
+    assert match is not None, wrapped
+    assert (match.key, match.url) == ("Youtube", YT_WATCH)
+
+
+@pytest.mark.parametrize(
+    ("wrapped", "reason"),
+    [
+        ("https://www.google.com/url?sa=D&source=docs", Rejection.UNSUPPORTED),
+        ("https://www.google.com/url?q=http://127.0.0.1/admin", Rejection.INVALID),
+        (
+            "https://out.reddit.com/t3_abc123?url=https%3A%2F%2Fexample.com%2Fx",
+            Rejection.UNSUPPORTED,
+        ),
+        ("https://www.google.com/search?q=youtube", Rejection.UNSUPPORTED),
+    ],
+)
+def test_wrappers_without_a_usable_target(wrapped, reason):
+    assert providers.check_link(wrapped).reason is reason
+
+
+MIRRORED_STATUS = "https://x.com/u/status/1234567890123456789"
+MIRRORED_TIKTOK = "https://www.tiktok.com/@u/video/7234567890123456789"
+LEGACY_TIKTOK = "https://www.tiktok.com/@_/video/7234567890123456789"
+
+
+@pytest.mark.parametrize(
+    ("mirror", "expected"),
+    [
+        (
+            "https://www.kkinstagram.com/reel/C9abcDEF123/",
+            "https://www.instagram.com/reel/C9abcDEF123/",
+        ),
+        (
+            "https://instagramez.com/p/C9abcDEF123/",
+            "https://www.instagram.com/p/C9abcDEF123/",
+        ),
+        (
+            "https://www.vxinstagram.com/reel/C9abcDEF123/",
+            "https://www.instagram.com/reel/C9abcDEF123/",
+        ),
+        (
+            "https://uuinstagram.com/reel/C9abcDEF123/",
+            "https://www.instagram.com/reel/C9abcDEF123/",
+        ),
+        ("https://xcancel.com/u/status/1234567890123456789", MIRRORED_STATUS),
+        ("https://nitter.net/u/status/1234567890123456789#m", MIRRORED_STATUS),
+        ("https://nitter.poast.org/u/status/1234567890123456789", MIRRORED_STATUS),
+        ("https://d.fxtwitter.com/u/status/1234567890123456789", MIRRORED_STATUS),
+        ("https://www.tnktok.com/@u/video/7234567890123456789", MIRRORED_TIKTOK),
+        ("https://tiktxk.com/@u/video/7234567890123456789", MIRRORED_TIKTOK),
+        (
+            "https://bskx.app/profile/bsky.app/post/3l3vgf77uco2g",
+            "https://bsky.app/profile/bsky.app/post/3l3vgf77uco2g",
+        ),
+        ("https://m.tiktok.com/v/7234567890123456789.html?u_code=x", LEGACY_TIKTOK),
+        ("https://www.tiktok.com/embed/v2/7234567890123456789", LEGACY_TIKTOK),
+    ],
+)
+def test_mirrors_and_legacy_urls_are_rewritten_offline(mirror, expected):
+    match = providers.match_provider(mirror)
+    assert match is not None, mirror
+    assert match.url == expected
+
+
+def test_instagram_share_tracking_is_dropped():
+    match = providers.match_provider(f"{REEL}?gwpx=MWlp&igsh=x&img_index=2")
+    assert match.url == f"{REEL}?img_index=2"  # img_index picks the carousel item

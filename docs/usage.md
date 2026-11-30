@@ -22,8 +22,20 @@ Il bot guarda il testo e le didascalie di ogni messaggio:
   `youtube.com/watch?v=ID` sono lo stesso video);
 - ignora i link a Telegram;
 - risolve i link brevi di condivisione (`fb.watch`, `v.redd.it`, link
-  `/share/` di Facebook e Instagram, `pin.it`, `on.soundcloud.com`, `b23.tv`,
-  ...);
+  `/share/` di Facebook e Instagram, link `/s/` di Reddit, `pin.it`,
+  `snapchat.com/t/`, `on.soundcloud.com`, `b23.tv`, `v.douyin.com`,
+  `xhslink.com`, `t.co`, `lnkd.in`) e gli shortener generici (`bit.ly`,
+  `tinyurl.com`, `is.gd`, `t.ly`, `cutt.ly`, `ow.ly`, `buff.ly`, `rebrand.ly`,
+  `shorturl.at`). Il bot contatta solo il servizio del link breve e mai il
+  sito di destinazione, che viene controllato come ogni altro link;
+- estrae il link vero da quelli "incartati": risultati di Google
+  (`google.com/url?q=`), link nelle descrizioni di YouTube, link esterni di
+  Facebook, Messenger, Instagram e Threads, Reddit, VK, Tumblr, LinkedIn,
+  DuckDuckGo e le Safe Links di Outlook;
+- riporta al sito originale i mirror usati per le anteprime (`fxtwitter.com`,
+  `vxtwitter.com`, `fixupx.com`, `xcancel.com` e Nitter, `kkinstagram.com`,
+  `ddinstagram.com`, `vxtiktok.com`, `rxddit.com`, `fxbsky.app`, ...) e i
+  vecchi formati di TikTok (`m.tiktok.com/v/<id>.html`, `/embed/v2/<id>`);
 - accetta il link solo se un estrattore dedicato di yt-dlp lo riconosce, quindi
   ogni sito supportato da yt-dlp funziona (con i limiti del sito stesso);
 - rifiuta profili, canali e playlist: va mandato il link del singolo post
