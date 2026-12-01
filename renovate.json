@@ -68,8 +68,8 @@
       "schedule": ["* 0-5 * * 1"]
     },
     {
-      "description": "Dev tools (requirements-dev.txt, pre-commit hooks, commitlint): one weekly pull request",
-      "matchFileNames": ["requirements-dev.txt", ".pre-commit-config.yaml", "package.json"],
+      "description": "Dev tools (requirements-dev.txt, Playwright in requirements-browser.txt, pre-commit hooks, commitlint): one weekly pull request",
+      "matchFileNames": ["requirements-dev.txt", "requirements-browser.txt", ".pre-commit-config.yaml", "package.json"],
       "matchUpdateTypes": ["minor", "patch", "digest"],
       "groupName": "dev tools",
       "schedule": ["* 0-5 * * 1"]
