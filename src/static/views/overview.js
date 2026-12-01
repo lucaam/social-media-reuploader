@@ -162,14 +162,18 @@ export default function createView (ctx) {
     const state = Object.prototype.hasOwnProperty.call(LIVE_STATE, live) ? live : 'connecting'
     const meta = LIVE_STATE[state]
     const cfg = store.get('runtimeConfig')
-    const clients = cfg && cfg.gui && Number.isFinite(Number(cfg.gui.ws_clients)) ? Number(cfg.gui.ws_clients) : null
-    liveBody.replaceChildren(
+    const clients = cfg && cfg.gui ? Number(cfg.gui.ws_clients) : NaN
+    const nodes = [
       h('div', { class: 'smr-strip-main' },
         h('span', { class: ['smr-pill', 'tone-' + meta.tone], title: meta.title, data: { state } },
           h('span', { class: 'smr-pill-dot', aria: { hidden: 'true' } }), icon(meta.icon), h('span', { text: meta.label }))),
-      h('p', { class: 'smr-strip-sub', text: meta.title }),
-      // a snapshot of api/config (loaded once by the shell): shown only when known
-      clients ? h('p', { class: 'smr-strip-sub', data: { field: 'clients' }, text: fmtNumber(clients) + ' client in tempo reale' }) : null)
+      h('p', { class: 'smr-strip-sub', text: meta.title })
+    ]
+    // a snapshot of api/config (loaded once by the shell): shown only when known
+    if (Number.isFinite(clients) && clients > 0) {
+      nodes.push(h('p', { class: 'smr-strip-sub', data: { field: 'clients' }, text: fmtNumber(clients) + ' client in tempo reale' }))
+    }
+    liveBody.replaceChildren(...nodes)
   }
 
   // ---------------------------------------------------------- attention

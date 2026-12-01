@@ -16,6 +16,9 @@ from playwright.sync_api import expect
 from src import db
 
 NO_OVERFLOW = "() => document.documentElement.scrollWidth <= innerWidth + 1"
+# JavaScript values that must never reach the page as text (texts are glued
+# together without spaces; "(?<!n)" skips "annullata" and friends)
+LEAKED_VALUES = re.compile(r"(?<!n)null|undefined|NaN")
 
 
 def open_queue(console):
@@ -119,6 +122,7 @@ def test_queue_renders_the_seed(themed_console, api):
     expect(too_large.locator("[data-col=status]")).to_have_text("Fallita")
     expect(too_large.locator("[data-col=error]")).to_have_text("File troppo grande")
     expect(view.locator("[data-action=cancel-all]")).to_be_enabled()
+    expect(view).not_to_contain_text(LEAKED_VALUES)
 
     for selector in (
         "#view-queue .smr-page-description",
@@ -416,6 +420,7 @@ def test_queue_empty_states(themed_console):
     expect(section(view, "worker").locator("[data-field=state]")).to_contain_text(
         "Worker mai visto"
     )
+    expect(view).not_to_contain_text(LEAKED_VALUES)
     console.assert_contrast("#view-queue [data-section=running] .smr-empty-title")
     console.screenshot("queue-empty")
 

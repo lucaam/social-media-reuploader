@@ -19,6 +19,9 @@ from src import db
 KPI_TOTALS = ("total", "done", "failed", "refused")
 MEDIA_LABELS = ("Video", "Audio", "Foto", "Album", "Sconosciuto")
 NO_OVERFLOW = "() => document.documentElement.scrollWidth <= innerWidth + 1"
+# JavaScript values that must never reach the page as text (texts are glued
+# together without spaces; "(?<!n)" skips "annullata" and friends)
+LEAKED_VALUES = re.compile(r"(?<!n)null|undefined|NaN")
 
 
 def assert_route(locator, view: str, start: str, **query: str) -> None:
@@ -125,6 +128,7 @@ def test_overview_renders_the_seed(themed_console, api):
     expect(chats.locator("[data-field=limited]")).to_have_text("1")
     expect(chats.locator("a")).to_have_attribute("href", "#/chats?blocked=1")
     expect(view.locator("[data-strip=live]")).to_contain_text("In tempo reale")
+    expect(view).not_to_contain_text(LEAKED_VALUES)
     # the chats nav badge comes from current.limited_chats
     expect(page.locator("#navList [data-badge-for=chats]")).to_have_text("1")
 
@@ -319,6 +323,7 @@ def test_overview_empty_database(themed_console):
     expect(empties.first).to_have_text("Nessun dato nel periodo")
     expect(view.locator(".smr-chart:visible")).to_have_count(0)
     expect(view.locator("[data-strip=worker]")).to_contain_text("Worker mai visto")
+    expect(view).not_to_contain_text(LEAKED_VALUES)
     expect(page.locator("#navList [data-badge-for=chats]")).to_be_hidden()
     console.assert_contrast("#view-overview .smr-attention .smr-empty-title")
     console.assert_contrast("#view-overview .smr-chart-empty")
@@ -353,6 +358,31 @@ def test_overview_live_updates(console):
         page.evaluate("() => document.documentElement.dataset.testMarker")
         == "still-here"
     )
+
+
+def test_overview_connection_card_without_a_client_count(console_factory):
+    """api/config is a snapshot taken at startup: 0 (or no) live clients are
+    simply not shown (never as "null" or "0 client")."""
+    console = console_factory("light", login=False)
+    page = console.page
+
+    def zero_clients(route):
+        response = route.fetch()
+        body = response.json()
+        body["gui"]["ws_clients"] = 0
+        route.fulfill(response=response, json=body)
+
+    page.route(re.compile(r".*/api/config$"), zero_clients)
+    console.login()
+    console.wait_view("overview")
+    live = page.locator("#view-overview [data-strip=live]")
+    expect(live).to_contain_text("In tempo reale", timeout=10000)
+    expect(live.locator("[data-field=clients]")).to_have_count(0)
+    stray = live.locator(".smr-strip-body").evaluate(
+        "(body) => [...body.childNodes].filter((node) => node.nodeType === 3).length"
+    )
+    assert stray == 0
+    expect(page.locator("#view-overview")).not_to_contain_text(LEAKED_VALUES)
 
 
 def test_overview_error_state_and_retry(console_factory):
