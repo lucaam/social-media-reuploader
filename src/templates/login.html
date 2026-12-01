@@ -1,17 +1,25 @@
 <!doctype html>
-<html lang="it">
+<html lang="it" data-bs-theme="light">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Accesso — Social media reuploader</title>
-    <link rel="icon" href="data:,">
-    <link rel="stylesheet" href="$bootstrap_css" integrity="$bootstrap_sri" crossorigin="anonymous">
+    <meta name="color-scheme" content="light dark">
+    <title>Accesso · Console SMR</title>
+    <link rel="icon" type="image/svg+xml" href="static/favicon.svg?v=$asset_version">
+    <script src="static/theme.js?v=$asset_version"></script>
+    <link rel="stylesheet" href="static/vendor/bootstrap/bootstrap.min.css?v=$asset_version">
     <link rel="stylesheet" href="static/app.css?v=$asset_version">
   </head>
-  <body class="page-center">
-    <main class="login-card">
-      <h1 class="brand h5 mb-1">Social media reuploader</h1>
-      <p class="text-body-secondary small mb-3">Accesso amministratore con token</p>
+  <body class="smr-auth-page">
+    <main class="smr-auth-card" aria-labelledby="pageTitle">
+      <div class="smr-auth-brand">
+        <span class="smr-logo" aria-hidden="true">SMR</span>
+        <div>
+          <h1 id="pageTitle" class="smr-auth-title">Console di amministrazione</h1>
+          <p class="smr-auth-subtitle">Social media reuploader</p>
+        </div>
+      </div>
+      <p class="text-body-secondary mb-3">Accesso amministratore con token</p>
       $error_block
       <form method="post" action="login">
         <input class="d-none" type="text" name="username" value="admin"

@@ -14,10 +14,11 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
-        # Fixtures are byte-exact copies of tool output.
-        exclude: ^tests/fixtures/
+        # Fixtures are byte-exact copies of tool output; vendored assets are
+        # byte-exact copies of npm files (scripts/vendor_assets.py check).
+        exclude: ^(tests/fixtures/|src/static/vendor/)
       - id: end-of-file-fixer
-        exclude: ^tests/fixtures/
+        exclude: ^(tests/fixtures/|src/static/vendor/)
       - id: check-yaml
         # Helm templates are not plain YAML.
         exclude: ^charts/social-media-reuploader/templates/

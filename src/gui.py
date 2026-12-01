@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
 import hashlib
 import html
+import io
 import json
 import logging
 import re
@@ -34,8 +36,9 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 from urllib.parse import parse_qs
 
@@ -49,6 +52,7 @@ from fastapi.staticfiles import StaticFiles
 from joserfc.errors import JoseError
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import HTTPConnection
@@ -64,29 +68,54 @@ SRC_DIR = Path(__file__).resolve().parent
 STATIC_DIR = SRC_DIR / "static"
 TEMPLATES_DIR = SRC_DIR / "templates"
 
-# Pinned CDN assets (static package files, so Subresource Integrity is stable).
-BOOTSTRAP_CSS_URL = (
-    "https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css"
+
+# Every asset is self-hosted (src/static/vendor/): the policy allows only the
+# console's own origin, and Trusted Types block string-to-DOM sinks.
+_CSP_DIRECTIVES = (
+    "default-src 'none'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "require-trusted-types-for 'script'",
+    "trusted-types 'none'",
 )
-BOOTSTRAP_CSS_SRI = (
-    "sha384-T3c6CoIi6uLrA9TneNEoa7RxnatzjcDSCmG1MXxSR1GAsXEV/Dwwykc2MPK8M2HN"
-)
-CHART_JS_URL = "https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.js"
-CHART_JS_SRI = "sha384-FcQlsUOd0TJjROrBxhJdUhXTUgNJQxTMcxZe6nHbaEfFL1zjQ+bq/uRoBQxb0KMo"
-CONTENT_SECURITY_POLICY = "; ".join(
-    (
-        "default-src 'none'",
-        f"script-src 'self' {CHART_JS_URL}",
-        f"style-src 'self' {BOOTSTRAP_CSS_URL}",
-        "img-src 'self' data:",
-        "font-src 'self'",
-        "connect-src 'self'",
-        "base-uri 'none'",
-        "form-action 'self'",
-        "frame-ancestors 'none'",
+CONTENT_SECURITY_POLICY = "; ".join(_CSP_DIRECTIVES)
+PERMISSIONS_POLICY = ", ".join(
+    f"{feature}=()"
+    for feature in (
+        "camera",
+        "microphone",
+        "geolocation",
+        "payment",
+        "usb",
+        "serial",
+        "hid",
+        "midi",
+        "display-capture",
+        "sync-xhr",
     )
 )
+SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+    "Origin-Agent-Cluster": "?1",
+    "Permissions-Policy": PERMISSIONS_POLICY,
+}
+HSTS = "max-age=31536000"
+CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
 ASSET_VERSION_PLACEHOLDER = "__ASSET_VERSION__"
+VIEW_MODULES_PLACEHOLDER = "__VIEW_MODULES__"
+_VIEW_STEM_RE = re.compile(r"^[a-z0-9-]+$")
 
 MAX_PAGE_SIZE = 200
 MAX_LOGIN_BODY = 4096
@@ -98,8 +127,19 @@ WS_CLOSE_GOING_AWAY = 1001
 WS_CLOSE_POLICY = 1008
 WS_CLOSE_INTERNAL = 1011
 WS_CLOSE_TRY_AGAIN = 1013
+EXPORT_MAX_ROWS = 10000
+MAX_LIST_ITEMS = 12
+MAX_EVENT_TYPES = 16
 _EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
 _STATUS_RE = re.compile(r"^[a-z_]{1,32}$")
+_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_EVENT_TYPE_RE = re.compile(r"^[a-z_]{1,64}$")
+_CHAT_QUERY_RE = re.compile(r"^-?\d{1,19}$")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MEDIA_TYPES = frozenset({"video", "audio", "photo", "album", "image", "none"})
+CHAT_TYPES = frozenset({"private", "group", "supergroup", "channel"})
+_CSV_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 
 
 # ---------------------------------------------------------------------------
@@ -186,11 +226,7 @@ def _template(name: str) -> string.Template:
 
 
 def _page(state: GuiState, name: str, status_code: int, **values: str) -> HTMLResponse:
-    common = {
-        "bootstrap_css": BOOTSTRAP_CSS_URL,
-        "bootstrap_sri": BOOTSTRAP_CSS_SRI,
-        "asset_version": state.asset_version,
-    }
+    common = {"asset_version": state.asset_version}
     body = _template(name).substitute(common | values)
     return HTMLResponse(body, status_code=status_code)
 
@@ -631,6 +667,7 @@ async def ws_updates(websocket: WebSocket) -> None:
                 "last_event_id": state.tailer.last_id,
                 "server_time": db.now_iso(),
                 "version": __version__,
+                "asset_version": state.asset_version,
             }
         )
         code = await _serve_ws(websocket, subscription, state)
@@ -751,10 +788,20 @@ class RequeueBody(_Body):
     status: str | None = Field(default=None, max_length=32)
     q: str | None = Field(default=None, max_length=200)
     chat_id: DbInt | None = None
+    provider: str | None = Field(default=None, max_length=800)
+    media_type: str | None = Field(default=None, max_length=200)
+    error_code: str | None = Field(default=None, max_length=800)
+    chat_type: str | None = Field(default=None, max_length=200)
+    created_from: str | None = Field(default=None, max_length=40)
+    created_to: str | None = Field(default=None, max_length=40)
 
 
 class CancelBody(_Body):
     chat_id: DbInt | None = None
+
+
+class CancelIdsBody(_Body):
+    ids: list[DbInt] = Field(min_length=1, max_length=MAX_REQUEUE_IDS)
 
 
 class UnlimitBody(_Body):
@@ -793,23 +840,247 @@ def _query_text(raw: str | None) -> str | None:
     return text or None
 
 
-@api.get("/api/requests")
-@api.get("/requests", include_in_schema=False)
-def list_requests(
-    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 50,
-    offset: OffsetQuery = 0,
+def _list_param(
+    raw: str | None,
+    pattern: re.Pattern[str],
+    error: str,
+    *,
+    allowed: frozenset[str] | None = None,
+    max_items: int = MAX_LIST_ITEMS,
+) -> list[str] | None:
+    """A comma-separated query value -> list (None when absent or empty)."""
+    if raw is None:
+        return None
+    values = list(
+        dict.fromkeys(item.strip().lower() for item in raw.split(",") if item.strip())
+    )
+    if not values:
+        return None
+    if len(values) > max_items or not all(
+        (item in allowed) if allowed is not None else bool(pattern.match(item))
+        for item in values
+    ):
+        raise HTTPException(400, error)
+    return values
+
+
+def _providers(raw: str | None) -> list[str] | None:
+    return _list_param(raw, _PROVIDER_RE, "Filtro sito non valido")
+
+
+def _media_types(raw: str | None) -> list[str] | None:
+    return _list_param(raw, _PROVIDER_RE, "Filtro tipo non valido", allowed=MEDIA_TYPES)
+
+
+def _error_codes(raw: str | None) -> list[str] | None:
+    return _list_param(raw, _ERROR_CODE_RE, "Filtro errore non valido")
+
+
+def _chat_types(raw: str | None) -> list[str] | None:
+    return _list_param(
+        raw, _PROVIDER_RE, "Filtro tipo di chat non valido", allowed=CHAT_TYPES
+    )
+
+
+def parse_date(raw: str | None) -> str | None:
+    """``YYYY-MM-DD`` (UTC midnight) or an ISO datetime with an offset ->
+    canonical UTC ISO string; 400 otherwise."""
+    text = _query_text(raw)
+    if text is None:
+        return None
+    try:
+        if _DATE_ONLY_RE.match(text):
+            parsed = datetime.fromisoformat(text).replace(tzinfo=UTC)
+        else:
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                raise ValueError("no offset")
+        return gui_queries.iso(parsed.astimezone(UTC).isoformat())
+    except ValueError as exc:
+        raise HTTPException(400, "Data non valida") from exc
+
+
+def _date_range(
+    created_from: str | None, created_to: str | None
+) -> tuple[str | None, str | None]:
+    start, end = parse_date(created_from), parse_date(created_to)
+    if start is not None and end is not None and start > end:
+        raise HTTPException(400, "Intervallo di date non valido")
+    return start, end
+
+
+def _sort(sort: str | None, order: str | None) -> tuple[str, str]:
+    key = (sort or "id").strip().lower()
+    direction = (order or "desc").strip().lower()
+    if key not in db.REQUEST_SORT_COLUMNS:
+        raise HTTPException(400, "Ordinamento non valido")
+    if direction not in ("asc", "desc"):
+        raise HTTPException(400, "Ordine non valido: usa asc oppure desc")
+    return key, direction
+
+
+def request_filters(
     status: Annotated[str | None, Query(max_length=400)] = None,
     q: Annotated[str | None, Query(max_length=200)] = None,
     chat_id: DbIntQuery = None,
+    provider: Annotated[str | None, Query(max_length=800)] = None,
+    media_type: Annotated[str | None, Query(max_length=200)] = None,
+    error_code: Annotated[str | None, Query(max_length=800)] = None,
+    chat_type: Annotated[str | None, Query(max_length=200)] = None,
+    user_id: DbIntQuery = None,
+    created_from: Annotated[str | None, Query(max_length=40)] = None,
+    created_to: Annotated[str | None, Query(max_length=40)] = None,
+) -> dict[str, Any]:
+    """FastAPI dependency: the request filters shared by list and export
+    (keyword arguments of ``db.list_requests``)."""
+    start, end = _date_range(created_from, created_to)
+    return {
+        "status": _statuses(status),
+        "q": _query_text(q),
+        "chat_id": chat_id,
+        "provider": _providers(provider),
+        "media_type": _media_types(media_type),
+        "error_code": _error_codes(error_code),
+        "chat_type": _chat_types(chat_type),
+        "user_id": user_id,
+        "created_from": start,
+        "created_to": end,
+    }
+
+
+RequestFilters = Annotated[dict[str, Any], Depends(request_filters)]
+SortQuery = Annotated[str | None, Query(max_length=32)]
+
+
+@api.get("/api/requests")
+@api.get("/requests", include_in_schema=False)
+def list_requests(
+    filters: RequestFilters,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 50,
+    offset: OffsetQuery = 0,
+    sort: SortQuery = None,
+    order: SortQuery = None,
 ) -> dict[str, Any]:
     """Requests, newest first; ``q`` searches URL, description and chat id."""
+    key, direction = _sort(sort, order)
     return gui_queries.requests_page(
-        limit=limit,
-        offset=offset,
-        status=_statuses(status),
-        q=_query_text(q),
-        chat_id=chat_id,
+        limit=limit, offset=offset, sort=key, order=direction, **filters
     )
+
+
+@api.get("/api/requests/facets")
+def request_facets() -> dict[str, Any]:
+    """All-time counts of the filterable values (filter menus)."""
+    return gui_queries.facets()
+
+
+def _csv_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_START):
+        return "'" + value  # never a formula in a spreadsheet
+    return value
+
+
+def _export_csv(rows: list[dict[str, Any]], columns: tuple[str, ...]) -> bytes:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow([_csv_cell(row.get(column)) for column in columns])
+    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
+
+@api.get("/api/requests/export")
+def export_requests(
+    filters: RequestFilters,
+    principal: AdminPrincipal,
+    sort: SortQuery = None,
+    order: SortQuery = None,
+    export_format: Annotated[str, Query(alias="format", max_length=8)] = "csv",
+    include_text: bool = False,
+) -> Response:
+    """The filtered requests as CSV or JSON (at most EXPORT_MAX_ROWS rows)."""
+    fmt = export_format.strip().lower()
+    if fmt not in ("csv", "json"):
+        raise HTTPException(400, "Formato non valido: usa csv oppure json")
+    key, direction = _sort(sort, order)
+    rows = gui_queries.export_rows(
+        EXPORT_MAX_ROWS + 1,
+        include_text=include_text,
+        sort=key,
+        order=direction,
+        **filters,
+    )
+    truncated = len(rows) > EXPORT_MAX_ROWS
+    rows = rows[:EXPORT_MAX_ROWS]
+    columns = gui_queries.EXPORT_COLUMNS + (
+        gui_queries.EXPORT_TEXT_COLUMNS if include_text else ()
+    )
+    echoed = {name: value for name, value in filters.items() if value is not None}
+    echoed.update({"sort": key, "order": direction})
+    now = datetime.now(UTC)
+    if fmt == "csv":
+        body = _export_csv(rows, columns)
+        media_type = "text/csv; charset=utf-8"
+    else:
+        document = {
+            "generated_at": gui_queries.iso(now.isoformat()),
+            "filters": echoed,
+            "truncated": truncated,
+            "count": len(rows),
+            "items": rows,
+        }
+        body = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        media_type = "application/json"
+    db.add_event(
+        db.EventType.GUI_EXPORT,
+        actor=principal.actor,
+        rows=len(rows),
+        format=fmt,
+        truncated=truncated,
+        include_text=include_text,
+        filters=echoed,
+    )
+    logger.info(
+        "%s exported %d request(s) as %s%s",
+        principal.actor,
+        len(rows),
+        fmt,
+        " (truncated)" if truncated else "",
+    )
+    filename = f"richieste-{now.strftime('%Y%m%d-%H%M%S')}.{fmt}"
+    return Response(
+        body,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-Rows": str(len(rows)),
+            "X-Export-Truncated": "true" if truncated else "false",
+        },
+    )
+
+
+@api.post("/api/requests/cancel")
+def cancel_requests(body: CancelIdsBody, principal: AdminPrincipal) -> dict[str, Any]:
+    """Cancel the selected queued requests (the others are skipped)."""
+    ids = list(dict.fromkeys(body.ids))
+    cancelled = db.cancel_requests(ids, actor=principal.actor)
+    done = set(cancelled)
+    logger.info(
+        "%s cancelled %d of %d selected request(s)",
+        principal.actor,
+        len(done),
+        len(ids),
+    )
+    return {
+        "ok": True,
+        "requested": len(ids),
+        "cancelled": cancelled,
+        "skipped": [request_id for request_id in ids if request_id not in done],
+    }
 
 
 @api.get("/api/requests/{request_id}")
@@ -821,6 +1092,15 @@ def request_detail(request_id: DbIdPath) -> dict[str, Any]:
     return detail
 
 
+@api.get("/api/requests/{request_id}/timeline")
+def request_timeline(request_id: DbIdPath) -> dict[str, Any]:
+    """History rows and event-log rows of the request, merged, oldest first."""
+    timeline = gui_queries.timeline(request_id)
+    if timeline is None:
+        raise HTTPException(404, "Richiesta non trovata")
+    return timeline
+
+
 @api.post("/api/requests/requeue")
 def requeue_requests(body: RequeueBody, principal: AdminPrincipal) -> dict[str, Any]:
     """Requeue failed/refused/cancelled requests by id, or by filter."""
@@ -830,12 +1110,19 @@ def requeue_requests(body: RequeueBody, principal: AdminPrincipal) -> dict[str, 
         status = body.status.strip().lower()
         if status not in db.REQUEUEABLE_STATUSES:
             raise HTTPException(400, "Questo stato non può essere rimesso in coda")
+        start, end = _date_range(body.created_from, body.created_to)
         rows = db.list_requests(
             FILTER_REQUEUE_LIMIT,
             0,
             status=status,
             chat_id=body.chat_id,
             q=_query_text(body.q),
+            provider=_providers(body.provider),
+            media_type=_media_types(body.media_type),
+            error_code=_error_codes(body.error_code),
+            chat_type=_chat_types(body.chat_type),
+            created_from=start,
+            created_to=end,
         )
         ids = [int(row["id"]) for row in rows]
     else:
@@ -875,6 +1162,47 @@ def cancel_queue(
 @api.get("/api/worker")
 def worker_status() -> dict[str, Any]:
     return gui_queries.load_worker()
+
+
+@api.get("/api/chats")
+def list_chats(
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 50,
+    offset: OffsetQuery = 0,
+    q: Annotated[str | None, Query(max_length=20)] = None,
+    blocked: bool | None = None,
+    sort: SortQuery = None,
+    order: SortQuery = None,
+) -> dict[str, Any]:
+    """Every chat with requests or a rate-limit row."""
+    text = _query_text(q)
+    if text is not None and not _CHAT_QUERY_RE.match(text):
+        raise HTTPException(400, "Ricerca chat non valida")
+    key = (sort or "last_activity").strip().lower()
+    direction = (order or "desc").strip().lower()
+    if key not in gui_queries.CHAT_SORT_COLUMNS:
+        raise HTTPException(400, "Ordinamento non valido")
+    if direction not in ("asc", "desc"):
+        raise HTTPException(400, "Ordine non valido: usa asc oppure desc")
+    return gui_queries.chats_page(
+        limit=limit, offset=offset, q=text, blocked=blocked, sort=key, order=direction
+    )
+
+
+@api.get("/api/chats/{chat_id}")
+def chat_detail(chat_id: DbIdPath) -> dict[str, Any]:
+    detail = gui_queries.chat_detail(chat_id)
+    if detail is None:
+        raise HTTPException(404, "Chat non trovata")
+    return detail
+
+
+@api.get("/api/dashboard")
+def dashboard(
+    hours: Annotated[int, Query(ge=1, le=720)] = 24,
+    top: Annotated[int, Query(ge=1, le=50)] = 10,
+) -> dict[str, Any]:
+    """The Panoramica data for the last ``hours`` hours (and the window before)."""
+    return gui_queries.dashboard(hours=hours, top=top)
 
 
 @api.get("/api/rate_limits")
@@ -946,17 +1274,36 @@ def aggregates(
 def events(
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 50,
     offset: OffsetQuery = 0,
-    event_type: Annotated[str | None, Query(alias="type", max_length=64)] = None,
+    event_type: Annotated[str | None, Query(alias="type", max_length=1100)] = None,
     chat_id: DbIntQuery = None,
     request_id: DbIntQuery = None,
+    actor: Annotated[str | None, Query(max_length=120)] = None,
+    admin_only: bool = False,
+    before_id: DbIntQuery = None,
+    after_id: DbIntQuery = None,
+    created_from: Annotated[str | None, Query(max_length=40)] = None,
+    created_to: Annotated[str | None, Query(max_length=40)] = None,
 ) -> dict[str, Any]:
-    """The event log (newest first)."""
+    """The event log (newest first); ``before_id`` pages with a cursor."""
+    types = _list_param(
+        event_type,
+        _EVENT_TYPE_RE,
+        "Filtro tipo di evento non valido",
+        max_items=MAX_EVENT_TYPES,
+    )
+    start, end = _date_range(created_from, created_to)
     return gui_queries.list_events(
         limit=limit,
         offset=offset,
-        event_type=_query_text(event_type),
+        event_type=types,
         chat_id=chat_id,
         request_id=request_id,
+        actor=_query_text(actor),
+        admin_only=admin_only,
+        before_id=before_id,
+        after_id=after_id,
+        created_from=start,
+        created_to=end,
     )
 
 
@@ -987,6 +1334,7 @@ def runtime_config(request: Request) -> dict[str, Any]:
             "trusted_origins": sorted(settings.trusted_origins),
         },
         "gui": {
+            "asset_version": state.asset_version,
             "db_poll_seconds": state.tailer.poll_interval,
             "requeue_max_age_seconds": state.requeue_max_age,
             "history_keep_seconds": gui_queries.history_keep_seconds(limits),
@@ -1091,15 +1439,27 @@ def _change_user(state: GuiState, user_id: int, role: str | None) -> None:
 
 # Sessions ----------------------------------------------------------------------
 @api.get("/api/sessions")
-def list_sessions(principal: AdminPrincipal) -> dict[str, Any]:
-    """Active admin GUI sessions (the caller's is marked ``current``)."""
-    rows = db.list_gui_sessions()
+def list_sessions(
+    principal: AdminPrincipal,
+    include_ended: bool = False,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 100,
+    offset: OffsetQuery = 0,
+) -> dict[str, Any]:
+    """Admin GUI sessions, newest first (the caller's is marked ``current``);
+    ``include_ended`` adds the revoked and expired ones still kept."""
+    rows = db.list_gui_sessions(
+        active_only=not include_ended, limit=limit, offset=offset
+    )
+    now_iso = db.now_iso()
     return {
         "items": [
-            gui_queries.session_view(row, current_id=principal.session_id)
+            gui_queries.session_view(
+                row, current_id=principal.session_id, now_iso=now_iso
+            )
             for row in rows
         ],
         "current_session_id": principal.session_id,
+        "total": db.count_gui_sessions(active_only=not include_ended),
     }
 
 
@@ -1127,15 +1487,31 @@ def revoke_other_sessions(principal: AdminPrincipal) -> dict[str, Any]:
     return {"ok": True, "revoked": revoked}
 
 
+def _self_email(state: GuiState, principal: Principal) -> str | None:
+    """The caller's e-mail when it is trusted for a DB role (OAuth only)."""
+    if principal.method is not AuthMethod.OAUTH or not principal.email:
+        return None
+    email, verified = gui_queries.session_identity(principal.session_id)
+    if email is None or not state.settings.email_trusted(verified):
+        return None
+    return email
+
+
 @api.get("/api/users")
 def list_users(
+    request: Request,
+    principal: AdminPrincipal,
     limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 100,
     offset: OffsetQuery = 0,
+    q: Annotated[str | None, Query(max_length=128)] = None,
 ) -> dict[str, Any]:
-    rows = db.list_users(limit=limit, offset=offset)
+    """DB users; ``q`` searches e-mail and username (``total`` counts them)."""
+    text = _query_text(q)
+    rows = gui_queries.list_users(q=text, limit=limit, offset=offset)
+    self_email = _self_email(_state(request), principal)
     return {
-        "items": [gui_queries.user_view(row) for row in rows],
-        "total": gui_queries.count_users(),
+        "items": [gui_queries.user_view(row, self_email=self_email) for row in rows],
+        "total": gui_queries.count_users(text),
         "admins": gui_queries.count_admins(),
         "offset": offset,
         "limit": limit,
@@ -1188,30 +1564,75 @@ def delete_user(
 # Middleware, errors, lifespan
 # ---------------------------------------------------------------------------
 class SecurityHeadersMiddleware:
-    """CSP and hardening headers on every HTTP response."""
+    """CSP and hardening headers on every HTTP response (500s included).
 
-    def __init__(self, app: ASGIApp) -> None:
+    Cache-Control: ``no-store`` for everything but ``/static/``; static files
+    requested with ``?v=<asset version>`` are immutable, the others are
+    revalidated (``no-cache``, ETag). HSTS only on HTTPS requests.
+    """
+
+    def __init__(self, app: ASGIApp, *, asset_version: str) -> None:
         self.app = app
+        self.asset_version = asset_version
+
+    def _cache_control(self, scope: Scope) -> str | None:
+        if not str(scope.get("path", "")).startswith("/static/"):
+            return "no-store"
+        query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        if query.get("v") == [self.asset_version]:
+            return CACHE_IMMUTABLE
+        return "no-cache"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        static = str(scope.get("path", "")).startswith("/static/")
+        cache_control = self._cache_control(scope)
+        https = scope.get("scheme") == "https"
+        static = cache_control != "no-store"
 
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-                headers.setdefault("X-Content-Type-Options", "nosniff")
-                headers.setdefault("X-Frame-Options", "DENY")
-                headers.setdefault("Referrer-Policy", "same-origin")
-                headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-                if not static:
-                    headers.setdefault("Cache-Control", "no-store")
+                for name, value in SECURITY_HEADERS.items():
+                    headers.setdefault(name, value)
+                if https:
+                    headers.setdefault("Strict-Transport-Security", HSTS)
+                if static:
+                    headers["Cache-Control"] = cache_control
+                else:
+                    headers.setdefault("Cache-Control", cache_control)
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+class GuiApp(FastAPI):
+    """FastAPI with :class:`SecurityHeadersMiddleware` outside everything,
+    Starlette's ``ServerErrorMiddleware`` included (unhandled 500s get the
+    headers too)."""
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return SecurityHeadersMiddleware(
+            super().build_middleware_stack(),
+            asset_version=self.state.gui.asset_version,
+        )
+
+
+class GuiStaticFiles(StaticFiles):
+    """``/static``: no index.html (the shell is served by ``/``), no dotfiles
+    and no source maps."""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        parts = PurePosixPath(path.replace("\\", "/")).parts
+        if (
+            not parts
+            or parts[-1] == "index.html"
+            or any(part.startswith(".") for part in parts)
+            or parts[-1].endswith(".map")
+        ):
+            raise StarletteHTTPException(status_code=404)
+        return await super().get_response(path, scope)
 
 
 async def _database_error(request: Request, exc: Exception) -> JSONResponse:
@@ -1311,11 +1732,38 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         state.hub.close_all()
 
 
-def _asset_version() -> str:
+def _asset_version(static_dir: Path | None = None) -> str:
+    """Hash of every file under ``static_dir`` (paths and bytes), 12 hex chars."""
+    root = static_dir or STATIC_DIR
     digest = hashlib.sha256()
-    for name in ("app.js", "app.css", "index.html"):
-        digest.update((STATIC_DIR / name).read_bytes())
+    files = sorted(
+        (path.relative_to(root).as_posix(), path)
+        for path in root.rglob("*")
+        if path.is_file()
+    )
+    for relative, path in files:
+        digest.update(relative.encode("utf-8") + b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
     return digest.hexdigest()[:12]
+
+
+def _view_modules(views_dir: Path | None = None) -> str:
+    """Comma-separated stems of ``static/views/*.js`` (the lazily loaded views)."""
+    root = views_dir or STATIC_DIR / "views"
+    if not root.is_dir():
+        return ""
+    stems = sorted(path.stem for path in root.glob("*.js") if path.is_file())
+    for stem in stems:
+        assert _VIEW_STEM_RE.match(stem), f"invalid view module name {stem!r}"
+    return ",".join(stems)
+
+
+def render_index(asset_version: str, views: str) -> str:
+    text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    return text.replace(ASSET_VERSION_PLACEHOLDER, asset_version).replace(
+        VIEW_MODULES_PLACEHOLDER, views
+    )
 
 
 def create_app(
@@ -1324,7 +1772,7 @@ def create_app(
     oauth_registry: Any = None,
     poll_interval: float | None = None,
     ws_recheck_seconds: float = WS_RECHECK_SECONDS,
-) -> FastAPI:
+) -> GuiApp:
     """Build the GUI application (settings default to the environment)."""
     settings = settings or AuthSettings.from_env()
     registry = (
@@ -1346,24 +1794,21 @@ def create_app(
         shape_event=gui_queries.event_view,
     )
     asset_version = _asset_version()
-    index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     state = GuiState(
         settings=settings,
         oauth=registry,
         hub=hub,
         tailer=tailer,
         limiter=gui_auth.FailureLimiter(),
-        index_html=index_html.replace(ASSET_VERSION_PLACEHOLDER, asset_version),
+        index_html=render_index(asset_version, _view_modules()),
         asset_version=asset_version,
         ws_recheck_seconds=ws_recheck_seconds,
         requeue_max_age=float(
             getattr(config, "GUI_REQUEUE_MAX_AGE_SECONDS", DEFAULT_REQUEUE_MAX_AGE)
         ),
     )
-    middleware = [
-        Middleware(SecurityHeadersMiddleware),
-        Middleware(gui_auth.CSRFMiddleware, settings=settings),
-    ]
+    # SecurityHeadersMiddleware wraps the whole stack (GuiApp).
+    middleware = [Middleware(gui_auth.CSRFMiddleware, settings=settings)]
     if settings.cookie_secure is None:  # auto: Secure on HTTPS requests
         middleware.append(Middleware(gui_auth.SecureCookieMiddleware))
     middleware.append(
@@ -1376,7 +1821,7 @@ def create_app(
             https_only=settings.cookie_secure is True,
         )
     )
-    application = FastAPI(
+    application = GuiApp(
         title="Social media reuploader - Admin GUI",
         version=__version__,
         lifespan=_lifespan,
@@ -1389,7 +1834,7 @@ def create_app(
     application.add_exception_handler(sqlite3.Error, _database_error)
     application.include_router(public)
     application.include_router(api)
-    application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    application.mount("/static", GuiStaticFiles(directory=STATIC_DIR), name="static")
     return application
 
 

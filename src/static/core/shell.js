@@ -1,0 +1,442 @@
+/*
+ * The console shell: top bar (search, worker / live pills, refresh, theme,
+ * privacy, user menu), the sidebar (a <dialog> drawer below lg), nav badges
+ * and the banner area (#banners).
+ */
+import * as api from './api.js'
+import { displayName, logout, showScreen } from './auth.js'
+import { h, icon, internalLink, refreshRelativeTimes } from './dom.js'
+import { fmtAgo, fmtSeconds } from './format.js'
+import { AUTH_METHOD, LIVE_STATE, WORKER_STATE } from './labels.js'
+import { startLive, stopLive } from './live.js'
+import { bindMenu } from './menu.js'
+import { href, navigate, openOverlay, startRouter, stopRouter } from './router.js'
+import * as store from './state.js'
+import { getPref, getPrivacy, setPref, setPrivacy } from './theme.js'
+import { VIEWS, disposeAll, mountViews, refreshCurrent, showView } from './views.js'
+
+const LIVE_BANNER_DELAY_MS = 10000
+const SESSION_WARNING_MS = 10 * 60 * 1000
+const TICK_MS = 15000
+
+const $ = (id) => document.getElementById(id)
+let running = false
+let bound = false
+let subscriptions = []
+let timers = []
+let liveBannerTimer = null
+const navBadges = new Map() // view id -> { value, tone }
+
+// ---------------------------------------------------------------------------
+// Banners
+// ---------------------------------------------------------------------------
+const BANNER_ICONS = { danger: 'exclamation-octagon', warning: 'exclamation-triangle', info: 'info-circle', secondary: 'pause-circle', success: 'check-circle' }
+
+/** Show (or replace) the banner with this id; null removes it. */
+export function setBanner (id, o) {
+  const container = $('banners')
+  if (!container) return
+  const existing = document.getElementById(id)
+  if (!o) {
+    if (existing) existing.remove()
+    return
+  }
+  const tone = o.tone || 'info'
+  const banner = h('div', {
+    id,
+    class: ['smr-banner', 'tone-' + tone],
+    role: tone === 'danger' || tone === 'warning' ? 'alert' : 'status'
+  },
+  icon(BANNER_ICONS[tone] || 'info-circle', { class: 'smr-banner-icon' }),
+  h('div', { class: 'smr-banner-text', text: o.text }),
+  o.action ? h('div', { class: 'smr-banner-action' }, o.action) : null)
+  if (existing) {
+    if (existing.textContent === banner.textContent && existing.className === banner.className) return
+    existing.replaceWith(banner)
+  } else {
+    container.append(banner)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation
+// ---------------------------------------------------------------------------
+function navLink (def, collapsed) {
+  const badge = h('span', { class: 'smr-nav-badge', hidden: true, data: { 'badge-for': def.id } })
+  const link = internalLink('#/' + def.path, [
+    icon(def.icon, { class: 'smr-nav-icon' }),
+    h('span', { class: 'smr-nav-label', text: def.title }),
+    badge
+  ], { class: 'smr-nav-link' })
+  link.dataset.view = def.id
+  if (collapsed) link.setAttribute('aria-label', def.title)
+  link.title = def.title
+  return link
+}
+
+function buildNav (target, collapsed) {
+  const groups = []
+  for (const def of VIEWS) {
+    let group = groups.find((item) => item.name === def.group)
+    if (!group) {
+      group = { name: def.group, items: [] }
+      groups.push(group)
+    }
+    group.items.push(def)
+  }
+  target.replaceChildren(...groups.map((group, index) => {
+    const headingId = target.id + '-group-' + index
+    return h('div', { class: 'smr-nav-group', role: 'group', aria: { labelledby: headingId } },
+      h('p', { id: headingId, class: 'smr-nav-heading', text: group.name }),
+      h('ul', { class: 'smr-nav-items' }, ...group.items.map((def) => h('li', null, navLink(def, collapsed)))))
+  }))
+}
+
+function markActive (viewId) {
+  for (const link of document.querySelectorAll('.smr-nav-link[data-view]')) {
+    if (link.dataset.view === viewId) link.setAttribute('aria-current', 'page')
+    else link.removeAttribute('aria-current')
+  }
+}
+
+function renderBadges () {
+  for (const node of document.querySelectorAll('[data-badge-for]')) {
+    const badge = navBadges.get(node.dataset.badgeFor)
+    const show = badge && badge.value !== null && badge.value !== undefined && Number(badge.value) > 0
+    node.hidden = !show
+    node.className = 'smr-nav-badge tone-' + ((badge && badge.tone) || 'secondary')
+    node.textContent = show ? String(badge.value) : ''
+    const link = node.closest('.smr-nav-link')
+    if (link) {
+      const def = VIEWS.find((item) => item.id === node.dataset.badgeFor)
+      const label = def ? def.title + (show ? ' (' + badge.value + ')' : '') : null
+      if (label && link.hasAttribute('aria-label')) link.setAttribute('aria-label', label)
+    }
+  }
+}
+
+/** The number next to a sidebar entry (hidden when null or 0). */
+export function setNavBadge (viewId, value, tone = 'secondary') {
+  navBadges.set(viewId, { value, tone })
+  renderBadges()
+}
+
+function setSidebarCollapsed (collapsed) {
+  const app = $('app')
+  app.classList.toggle('smr-collapsed', collapsed)
+  const btn = $('sidebarCollapse')
+  btn.setAttribute('aria-pressed', collapsed ? 'true' : 'false')
+  btn.querySelector('.smr-nav-label').textContent = collapsed ? 'Espandi il menu' : 'Comprimi il menu'
+  btn.setAttribute('aria-label', collapsed ? 'Espandi il menu' : 'Comprimi il menu')
+  btn.querySelector('i').className = 'bi bi-chevron-double-' + (collapsed ? 'right' : 'left')
+  for (const link of $('navList').querySelectorAll('.smr-nav-link')) {
+    if (collapsed) link.setAttribute('aria-label', link.title)
+    else link.removeAttribute('aria-label')
+  }
+  renderBadges()
+}
+
+function openDrawer () {
+  const drawer = $('navDrawer')
+  if (drawer.open) return
+  drawer.showModal()
+  $('navToggle').setAttribute('aria-expanded', 'true')
+  const current = drawer.querySelector('.smr-nav-link[aria-current="page"]') || drawer.querySelector('.smr-nav-link')
+  if (current) current.focus()
+}
+
+let drawerNavigating = false
+
+/** navigating: the focus goes to the new view, not back to #navToggle. */
+function closeDrawer (navigating = false) {
+  const drawer = $('navDrawer')
+  if (!drawer.open) return
+  drawerNavigating = navigating
+  drawer.close()
+}
+
+// ---------------------------------------------------------------------------
+// Pills and banners from the store
+// ---------------------------------------------------------------------------
+function renderWorker (worker) {
+  const pill = $('workerPill')
+  const state = worker && Object.prototype.hasOwnProperty.call(WORKER_STATE, worker.state) ? worker.state : 'unknown'
+  const meta = WORKER_STATE[state]
+  const last = worker && worker.heartbeat_at ? 'ultimo segnale ' + fmtAgo(worker.heartbeat_at) : 'nessun segnale'
+  pill.className = 'smr-pill tone-' + meta.tone
+  pill.dataset.state = state
+  pill.title = last
+  pill.replaceChildren(
+    h('span', { class: 'smr-pill-dot', aria: { hidden: 'true' } }),
+    icon(meta.icon),
+    h('span', { class: 'smr-pill-text', text: meta.label }),
+    h('span', { class: 'visually-hidden', text: ', ' + last }))
+  if (!worker || state === 'online') {
+    setBanner('banner-worker', null)
+  } else if (state === 'unknown') {
+    setBanner('banner-worker', { tone: 'warning', text: 'Nessun heartbeat del worker in questo database: controlla che bot e console usino lo stesso REQUESTS_DB.' })
+  } else if (state === 'offline') {
+    setBanner('banner-worker', {
+      tone: 'danger',
+      text: 'Il worker non risponde da ' + fmtSeconds(worker.age_seconds) + ' (limite ' + fmtSeconds(worker.stale_after_seconds) + '): le richieste non vengono elaborate.'
+    })
+  } else if (state === 'stopped') {
+    setBanner('banner-worker', { tone: 'secondary', text: 'Il worker è fermo (' + last + ').' })
+  }
+  if (worker) {
+    const busy = (Number(worker.queued) || 0) + (Number(worker.deferred) || 0) + (Array.isArray(worker.running) ? worker.running.length : 0)
+    setNavBadge('queue', busy || null, 'primary')
+  }
+}
+
+function renderLive (live) {
+  const state = Object.prototype.hasOwnProperty.call(LIVE_STATE, live) ? live : 'connecting'
+  const meta = LIVE_STATE[state]
+  const pill = $('livePill')
+  pill.className = 'smr-pill tone-' + meta.tone
+  pill.dataset.state = state
+  pill.title = meta.title
+  pill.replaceChildren(
+    h('span', { class: 'smr-pill-dot', aria: { hidden: 'true' } }),
+    icon(meta.icon),
+    h('span', { class: 'smr-pill-text', text: meta.label }))
+  if (state === 'online') {
+    clearTimeout(liveBannerTimer)
+    liveBannerTimer = null
+    setBanner('banner-live', null)
+  } else if (!liveBannerTimer && running) {
+    liveBannerTimer = setTimeout(() => {
+      liveBannerTimer = null
+      if (running && store.get('live') !== 'online') {
+        setBanner('banner-live', { tone: 'info', text: 'Aggiornamenti in tempo reale non disponibili: i dati si aggiornano ogni 15 secondi.' })
+      }
+    }, LIVE_BANNER_DELAY_MS)
+  }
+}
+
+function renderConfig (cfg) {
+  const warnings = cfg && Array.isArray(cfg.warnings) ? cfg.warnings.length : 0
+  setNavBadge('system', warnings || null, 'warning')
+  if (!warnings) {
+    setBanner('banner-config', null)
+    return
+  }
+  setBanner('banner-config', {
+    tone: 'warning',
+    text: warnings === 1 ? '1 avviso di configurazione.' : warnings + ' avvisi di configurazione.',
+    action: internalLink(href('system'), 'Vedi Sistema', { class: 'btn btn-sm btn-outline-secondary' })
+  })
+}
+
+function sessionDeadline (me) {
+  const session = me && me.session
+  if (!session) return null
+  const times = [session.expires_at, session.idle_expires_at]
+    .map((value) => (value ? Date.parse(value) : NaN))
+    .filter((value) => Number.isFinite(value))
+  return times.length ? Math.min(...times) : null
+}
+
+function renderSession () {
+  const me = store.get('me')
+  const deadline = sessionDeadline(me)
+  const info = $('sessionInfo')
+  if (deadline === null) {
+    info.hidden = true
+    setBanner('banner-session', null)
+    return
+  }
+  const iso = new Date(deadline).toISOString()
+  info.hidden = false
+  info.textContent = 'La sessione scade ' + fmtAgo(iso)
+  if (deadline - Date.now() < SESSION_WARNING_MS) {
+    const again = h('button', { type: 'button', class: 'btn btn-sm btn-outline-secondary', text: 'Accedi di nuovo' })
+    again.addEventListener('click', () => { logout() })
+    setBanner('banner-session', { tone: 'warning', text: 'La sessione scade ' + fmtAgo(iso) + '.', action: again })
+  } else {
+    setBanner('banner-session', null)
+  }
+}
+
+function renderUpdate (available) {
+  if (!available) {
+    setBanner('banner-update', null)
+    return
+  }
+  const reload = h('button', { type: 'button', class: 'btn btn-sm btn-outline-secondary', text: 'Ricarica' })
+  reload.addEventListener('click', () => location.reload())
+  setBanner('banner-update', { tone: 'info', text: 'È disponibile una versione aggiornata della console.', action: reload })
+}
+
+function renderUser (me) {
+  const name = displayName(me && me.user) || 'Amministratore'
+  $('userName').textContent = name
+  $('userMenuName').textContent = name
+  $('userMenuBtn').setAttribute('aria-label', 'Utente: ' + name)
+  const method = me && me.auth
+  $('userAuth').textContent = method === 'oauth'
+    ? 'Accesso con OAuth'
+    : method === 'token' ? 'Accesso con token' : 'Accesso con ' + (AUTH_METHOD[method] || 'token')
+  renderSession()
+}
+
+// ---------------------------------------------------------------------------
+// Global search
+// ---------------------------------------------------------------------------
+function search (text) {
+  const value = String(text || '').trim()
+  if (!value) return
+  let match = /^#?(\d{1,18})$/.exec(value)
+  if (match) {
+    openOverlay('request', match[1])
+    return
+  }
+  match = /^chat:\s*(-?\d{1,19})$/i.exec(value) || /^(-\d{5,19})$/.exec(value)
+  if (match) {
+    openOverlay('chat', match[1])
+    return
+  }
+  navigate('requests', { q: value })
+}
+
+function bindSearch (form, input) {
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    const value = input.value
+    closeDrawer(true)
+    search(value)
+    input.value = ''
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Start / stop
+// ---------------------------------------------------------------------------
+function bindOnce () {
+  if (bound) return
+  bound = true
+  const refresh = $('refreshBtn')
+  refresh.addEventListener('click', async () => {
+    if (refresh.classList.contains('smr-spinning')) return
+    refresh.classList.add('smr-spinning')
+    refresh.setAttribute('aria-busy', 'true')
+    try {
+      await refreshCurrent()
+    } finally {
+      refresh.classList.remove('smr-spinning')
+      refresh.removeAttribute('aria-busy')
+    }
+  })
+  $('logoutBtn').addEventListener('click', () => { logout() })
+  $('privacyToggle').addEventListener('click', () => setPrivacy(!getPrivacy()))
+  for (const button of document.querySelectorAll('[data-theme-menu-button]')) {
+    const panel = document.getElementById(button.getAttribute('aria-controls'))
+    if (panel) bindMenu(button, panel)
+  }
+  bindMenu($('userMenuBtn'), $('userMenu'))
+  $('navToggle').addEventListener('click', openDrawer)
+  $('navDrawerClose').addEventListener('click', closeDrawer)
+  const drawer = $('navDrawer')
+  drawer.addEventListener('close', () => {
+    $('navToggle').setAttribute('aria-expanded', 'false')
+    if (!drawerNavigating) $('navToggle').focus()
+    drawerNavigating = false
+  })
+  drawer.addEventListener('click', (event) => {
+    if (event.target === drawer) closeDrawer() // the backdrop
+    else if (event.target instanceof Element && event.target.closest('.smr-nav-link')) closeDrawer(true)
+  })
+  $('sidebarCollapse').addEventListener('click', () => {
+    const collapsed = !$('app').classList.contains('smr-collapsed')
+    setPref('sidebar', collapsed ? 'collapsed' : 'expanded')
+    setSidebarCollapsed(collapsed)
+  })
+  bindSearch($('globalSearch'), $('globalSearchInput'))
+  bindSearch($('drawerSearch'), $('drawerSearchInput'))
+  document.addEventListener('keydown', (event) => {
+    if (!running || event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey) return
+    const target = event.target
+    if (target instanceof Element && target.closest('input, textarea, select, [contenteditable], dialog')) return
+    const input = $('globalSearchInput')
+    if (input.offsetParent === null) return
+    event.preventDefault()
+    input.focus()
+  })
+}
+
+function onRoute (route) {
+  markActive(route.view)
+  closeDrawer(true)
+  showView(route)
+}
+
+async function loadRuntimeConfig () {
+  try {
+    store.set('runtimeConfig', await api.get('api/config', null, { quiet: true }))
+  } catch (error) { /* the Sistema view shows the error */ }
+}
+
+async function loadWorker () {
+  try {
+    store.set('worker', await api.get('api/worker', null, { quiet: true }))
+  } catch (error) { /* the WebSocket brings it later */ }
+}
+
+/** Build and start the console for an administrator (me = api/me). */
+export async function startShell (me) {
+  store.set('me', me)
+  showScreen('app')
+  renderUser(me)
+  if (running) return
+  running = true
+  bindOnce()
+  const collapsed = getPref('sidebar', 'expanded') === 'collapsed'
+  buildNav($('navList'), collapsed)
+  buildNav($('drawerNavList'), false)
+  setSidebarCollapsed(collapsed)
+  mountViews($('views'))
+  subscriptions = [
+    store.subscribe('worker', renderWorker),
+    store.subscribe('live', renderLive),
+    store.subscribe('runtimeConfig', renderConfig),
+    store.subscribe('updateAvailable', renderUpdate),
+    store.subscribe('me', (value) => { if (value && value.is_admin) renderUser(value) })
+  ]
+  renderLive(store.get('live') || 'connecting')
+  timers = [
+    setInterval(() => {
+      if (document.visibilityState === 'hidden') return
+      refreshRelativeTimes()
+      const worker = store.get('worker')
+      if (worker) renderWorker(worker)
+      renderSession()
+    }, TICK_MS)
+  ]
+  startRouter(onRoute)
+  startLive()
+  await Promise.all([loadWorker(), loadRuntimeConfig()])
+}
+
+/** Logout or 401: close the socket, the overlays and the dialogs; dispose the views. */
+export function stopShell () {
+  if (!running) return
+  running = false
+  stopRouter()
+  stopLive()
+  for (const off of subscriptions) off()
+  subscriptions = []
+  for (const timer of timers) clearInterval(timer)
+  timers = []
+  clearTimeout(liveBannerTimer)
+  liveBannerTimer = null
+  closeDrawer()
+  for (const dialog of document.querySelectorAll('dialog.smr-dialog')) {
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    if (dialog.isConnected) dialog.remove()
+  }
+  disposeAll()
+  navBadges.clear()
+  $('banners').replaceChildren()
+  $('app').hidden = true
+  store.reset(['publicConfig', 'me'])
+}

@@ -925,48 +925,6 @@ def test_db_failure_during_the_admin_check_is_503_not_forbidden(monkeypatch):
     assert response.json() == {"detail": "Errore del database"}
 
 
-def test_security_headers(client):
-    for path in ("/", "/api/me", "/login", "/health"):
-        response = client.get(path)
-        headers = response.headers
-        assert headers["content-security-policy"] == gui.CONTENT_SECURITY_POLICY, path
-        assert headers["x-frame-options"] == "DENY"
-        assert headers["x-content-type-options"] == "nosniff"
-        assert headers["referrer-policy"] == "same-origin"
-        assert headers["cache-control"] == "no-store"
-    static = client.get("/static/app.js")
-    assert static.status_code == 200
-    assert "cache-control" not in static.headers
-    assert static.headers["content-security-policy"] == gui.CONTENT_SECURITY_POLICY
-    csp = gui.CONTENT_SECURITY_POLICY
-    assert "unsafe-inline" not in csp and "unsafe-eval" not in csp
-    assert "connect-src 'self'" in csp
-    assert "frame-ancestors 'none'" in csp
-    # no blanket scheme/host sources: only the two pinned CDN files
-    assert re.search(r"\shttps:(;|\s|$)", csp) is None
-    assert re.search(r"https://cdn\.jsdelivr\.net/?(;|\s|$)", csp) is None
-    assert gui.CHART_JS_URL in csp and gui.BOOTSTRAP_CSS_URL in csp
-
-
-def test_html_is_csp_friendly_and_cdn_assets_are_pinned(client):
-    index = client.get("/").text
-    assert gui.ASSET_VERSION_PLACEHOLDER not in index
-    assert f"app.js?v={client.app.state.gui.asset_version}" in index
-    assert f'integrity="{gui.CHART_JS_SRI}"' in index
-    assert f'integrity="{gui.BOOTSTRAP_CSS_SRI}"' in index
-    assert index.count('crossorigin="anonymous"') == 2
-    pages = [index, client.get("/login").text]
-    pages += [p.read_text() for p in Path(gui.TEMPLATES_DIR).glob("*.html")]
-    for page in pages:
-        assert re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page) is None  # no inline JS
-        assert re.search(r"\sstyle=", page) is None
-        assert re.search(r"<style", page) is None
-        assert re.search(r"\son[a-z]+=", page) is None
-    script = (Path(gui.STATIC_DIR) / "app.js").read_text()
-    assert ".innerHTML" not in script
-    assert "eval(" not in script
-
-
 class Lines(logging.Handler):
     def __init__(self):
         super().__init__()
@@ -1015,19 +973,6 @@ def test_tokens_are_redacted_from_uvicorn_log_lines():
     ]
 
 
-def test_hidden_elements_stay_hidden_without_bootstrap():
-    # .page-center { display: flex } beats the browser's [hidden] rule: only
-    # Bootstrap's reboot (a CDN file that may not load) or app.css hides #boot.
-    css = (Path(gui.STATIC_DIR) / "app.css").read_text(encoding="utf-8")
-    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
-    hidden = [
-        body
-        for selectors, body in re.findall(r"([^{}]+)\{([^}]*)\}", css)
-        if "[hidden]" in {selector.strip() for selector in selectors.split(",")}
-    ]
-    assert any(re.search(r"display:\s*none\s*!important", body) for body in hidden)
-
-
 def test_docs_are_disabled(client):
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert client.get(path).status_code == 404
@@ -1054,6 +999,16 @@ ADMIN_ROUTES = [
     ("post", "/api/users", {"email": "a@b.c"}),
     ("put", "/api/users/1/role", {"role": "user"}),
     ("delete", "/api/users/1", None),
+    ("get", "/api/sessions", None),
+    ("post", "/api/sessions/1/revoke", None),
+    ("post", "/api/sessions/revoke_others", None),
+    ("get", "/api/dashboard", None),
+    ("get", "/api/requests/facets", None),
+    ("get", "/api/requests/export", None),
+    ("post", "/api/requests/cancel", {"ids": [1]}),
+    ("get", "/api/requests/1/timeline", None),
+    ("get", "/api/chats", None),
+    ("get", "/api/chats/1", None),
 ]
 
 

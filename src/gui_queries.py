@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -163,18 +164,31 @@ def request_event_view(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def user_view(row: Mapping[str, Any]) -> dict[str, Any]:
+def user_view(
+    row: Mapping[str, Any], *, self_email: str | None = None
+) -> dict[str, Any]:
+    """A ``users`` row; ``self_email`` (the caller's trusted e-mail) sets
+    ``is_self``."""
+    email = row.get("email")
     return {
         "id": row.get("id"),
         "username": row.get("username"),
-        "email": row.get("email"),
+        "email": email,
         "role": row.get("role"),
         "created_at": iso(row.get("created_at")),
+        "is_self": bool(
+            self_email
+            and isinstance(email, str)
+            and email.casefold() == self_email.casefold()
+        ),
     }
 
 
 def session_view(
-    row: Mapping[str, Any], *, current_id: int | None = None
+    row: Mapping[str, Any],
+    *,
+    current_id: int | None = None,
+    now_iso: str | None = None,
 ) -> dict[str, Any]:
     """An admin GUI session (``db.list_gui_sessions`` row) for the browser."""
     who = row.get("email") or row.get("username") or row.get("subject")
@@ -192,7 +206,17 @@ def session_view(
         "last_seen_at": iso(row.get("last_seen_at")),
         "expires_at": iso(row.get("expires_at")),
         "current": current_id is not None and row.get("id") == current_id,
+        "revoked_at": iso(row.get("revoked_at")),
+        "revoked_by": row.get("revoked_by"),
+        "ended": _session_ended(row, now_iso or db.now_iso()),
     }
+
+
+def _session_ended(row: Mapping[str, Any], now_iso: str) -> bool:
+    if row.get("revoked_at"):
+        return True
+    expires = iso(row.get("expires_at"))
+    return bool(expires) and expires <= now_iso
 
 
 def event_view(event: Mapping[str, Any]) -> dict[str, Any]:
@@ -290,6 +314,9 @@ def worker_summary(status: Mapping[str, Any] | None) -> dict[str, Any]:
             "stale_after_seconds": stale_after,
             "running": [],
             "limits": None,
+            "reported_state": None,
+            "max_attempts": None,
+            "poll_seconds": None,
         }
     age = _number(status.get("age_seconds"))
     reported = str(status.get("state") or "").lower()
@@ -324,6 +351,14 @@ def worker_summary(status: Mapping[str, Any] | None) -> dict[str, Any]:
         "deferred": _int(status.get("deferred")),
         "running": running,
         "limits": limits,
+        # what the worker itself says ("running", "stopping", "stopped")
+        "reported_state": (
+            _clip(status.get("state"), 32)
+            if isinstance(status.get("state"), str)
+            else None
+        ),
+        "max_attempts": _int(status.get("max_attempts")),
+        "poll_seconds": _number(status.get("poll_seconds")),
     }
 
 
@@ -527,21 +562,36 @@ def provider_counts(limit: int = 10) -> list[dict[str, Any]]:
     ]
 
 
-def duration_histogram() -> dict[str, list[Any]]:
-    """Processing time of completed requests, in fixed buckets."""
+def duration_histogram(
+    *, since_iso: str | None = None, until_iso: str | None = None
+) -> dict[str, list[Any]]:
+    """Processing time of completed requests, in fixed buckets.
+
+    ``since_iso`` / ``until_iso`` restrict it to requests created in
+    ``[since, until]``.
+    """
     cases = " ".join(
         f"WHEN d < {float(bound)} THEN {index}"
         for index, (bound, _label) in enumerate(_DURATION_BUCKETS)
         if bound is not None
     )
+    window = ""
+    params: list[Any] = [db.Status.DONE]
+    if since_iso is not None:
+        window += " AND created_at >= ?"
+        params.append(since_iso)
+    if until_iso is not None:
+        window += " AND created_at <= ?"
+        params.append(until_iso)
     with db.connect() as conn:
         rows = conn.execute(
             f"""SELECT CASE {cases} ELSE {len(_DURATION_BUCKETS) - 1} END AS bucket,
                        COUNT(*) AS n
                 FROM (SELECT processing_duration_seconds AS d FROM requests
-                      WHERE status = ? AND processing_duration_seconds IS NOT NULL)
+                      WHERE status = ? AND processing_duration_seconds IS NOT NULL
+                      {window})
                 GROUP BY bucket""",
-            (db.Status.DONE,),
+            params,
         ).fetchall()
     counts = [0] * len(_DURATION_BUCKETS)
     for row in rows:
@@ -655,27 +705,75 @@ def latest_refused_per_link(
 
 
 _EVENT_TYPE_SQL = "CASE WHEN json_valid(raw) THEN json_extract(raw, '$.type') END"
+_LEGACY_EVENT_SQL = (
+    "COALESCE(CASE WHEN json_valid(raw) THEN json_type(raw, '$.type') END, '')"
+    " != 'text'"
+)
+# Event types that are admin actions whatever their actor (Attività view).
+ADMIN_EVENT_TYPES: tuple[str, ...] = (
+    db.EventType.GUI_LOGIN,
+    db.EventType.GUI_LOGOUT,
+    db.EventType.GUI_SESSIONS_REVOKED,
+    db.EventType.GUI_EXPORT,
+    db.EventType.HISTORY_CLEARED,
+)
+
+
+def _json_field(key: str) -> str:
+    # key is one of ours ("chat_id", "request_id", "actor"), never the caller's
+    return f"CASE WHEN json_valid(raw) THEN json_extract(raw, '$.{key}') END"
 
 
 def _event_filters(
-    event_type: str | None, chat_id: int | None, request_id: int | None
+    event_type: str | Sequence[str] | None,
+    chat_id: int | None,
+    request_id: int | None,
+    *,
+    actor: str | None = None,
+    admin_only: bool = False,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    before_id: int | None = None,
+    after_id: int | None = None,
 ) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
-    if event_type == db.EventType.UPDATE_CREATED:
-        clauses.append(
-            "COALESCE(CASE WHEN json_valid(raw) THEN json_type(raw, '$.type') END, '')"
-            " != 'text'"
-        )
-    elif event_type:
-        clauses.append(f"{_EVENT_TYPE_SQL} = ?")
-        params.append(event_type)
+    types = [event_type] if isinstance(event_type, str) else list(event_type or ())
+    types = [item for item in types if item]
+    if types:
+        alternatives: list[str] = []
+        named = [item for item in types if item != db.EventType.UPDATE_CREATED]
+        if len(named) != len(types):
+            alternatives.append(_LEGACY_EVENT_SQL)
+        if named:
+            alternatives.append(f"{_EVENT_TYPE_SQL} IN ({_marks(len(named))})")
+            params.extend(named)
+        clauses.append("(" + " OR ".join(alternatives) + ")")
     for key, value in (("chat_id", chat_id), ("request_id", request_id)):
         if value is not None:
-            clauses.append(
-                f"CASE WHEN json_valid(raw) THEN json_extract(raw, '$.{key}') END = ?"
-            )
+            clauses.append(f"{_json_field(key)} = ?")
             params.append(value)
+    if actor is not None:
+        clauses.append(f"{_json_field('actor')} = ?")
+        params.append(actor)
+    if admin_only:
+        clauses.append(
+            f"({_json_field('actor')} LIKE 'gui:%'"
+            f" OR {_EVENT_TYPE_SQL} IN ({_marks(len(ADMIN_EVENT_TYPES))}))"
+        )
+        params.extend(str(item) for item in ADMIN_EVENT_TYPES)
+    if created_from is not None:
+        clauses.append("created_at >= ?")
+        params.append(created_from)
+    if created_to is not None:
+        clauses.append("created_at < ?")
+        params.append(created_to)
+    if before_id is not None:
+        clauses.append("id < ?")
+        params.append(before_id)
+    if after_id is not None:
+        clauses.append("id > ?")
+        params.append(after_id)
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
 
@@ -683,32 +781,106 @@ def list_events(
     *,
     limit: int = 50,
     offset: int = 0,
-    event_type: str | None = None,
+    event_type: str | Sequence[str] | None = None,
     chat_id: int | None = None,
     request_id: int | None = None,
+    actor: str | None = None,
+    admin_only: bool = False,
+    created_from: str | None = None,
+    created_to: str | None = None,
+    before_id: int | None = None,
+    after_id: int | None = None,
 ) -> dict[str, Any]:
-    """The event log, newest first, with optional filters."""
-    where, params = _event_filters(event_type, chat_id, request_id)
-    with db.connect() as conn:
+    """The event log, newest first, with optional filters.
+
+    ``total`` counts every row matching the filters except the
+    ``before_id`` / ``after_id`` cursor; ``next_before_id`` continues the
+    listing when ``has_more``.
+    """
+    filters = {
+        "actor": actor,
+        "admin_only": admin_only,
+        "created_from": created_from,
+        "created_to": created_to,
+    }
+    where, params = _event_filters(event_type, chat_id, request_id, **filters)
+    page_where, page_params = _event_filters(
+        event_type,
+        chat_id,
+        request_id,
+        **filters,
+        before_id=before_id,
+        after_id=after_id,
+    )
+    with db.connect() as conn, db._read_snapshot(conn):
         total = conn.execute(f"SELECT COUNT(*) FROM updates{where}", params).fetchone()[
             0
         ]
         rows = conn.execute(
-            f"SELECT id, raw, created_at FROM updates{where}"
+            f"SELECT id, raw, created_at FROM updates{page_where}"
             " ORDER BY id DESC LIMIT ? OFFSET ?",
-            (*params, limit, offset),
+            (*page_params, limit + 1, offset),
         ).fetchall()
+    has_more = len(rows) > limit
+    items = [decode_event_row(row) for row in rows[:limit]]
     return {
         "total": int(total),
         "offset": offset,
         "limit": limit,
-        "items": [decode_event_row(row) for row in rows],
+        "items": items,
+        "has_more": has_more,
+        "next_before_id": items[-1]["id"] if has_more and items else None,
     }
 
 
-def count_users() -> int:
+def _users_where(q: str | None) -> tuple[str, list[Any]]:
+    if not q:
+        return "", []
+    pattern = f"%{db._escape_like(q)}%"
+    return (
+        " WHERE (email LIKE ? ESCAPE '\\' OR username LIKE ? ESCAPE '\\')",
+        [pattern, pattern],
+    )
+
+
+def count_users(q: str | None = None) -> int:
+    where, params = _users_where(q)
     with db.connect() as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        return int(
+            conn.execute(f"SELECT COUNT(*) FROM users{where}", params).fetchone()[0]
+        )
+
+
+def list_users(
+    *, q: str | None = None, limit: int = 100, offset: int = 0
+) -> list[dict[str, Any]]:
+    """``users`` rows (oldest first, as ``db.list_users``), optionally searched
+    by e-mail or username (case-insensitive substring)."""
+    if not q:
+        return db.list_users(limit=limit, offset=offset)
+    where, params = _users_where(q)
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT id, username, email, role, created_at FROM users{where}"
+            " ORDER BY id LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def session_identity(session_id: int | None) -> tuple[str | None, bool | None]:
+    """``(email, email_verified)`` stored with an admin GUI session."""
+    if session_id is None:
+        return None, None
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT email, email_verified FROM gui_sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+    if row is None:
+        return None, None
+    verified = row["email_verified"]
+    return row["email"], None if verified is None else bool(verified)
 
 
 def count_admins() -> int:
@@ -739,16 +911,77 @@ def requests_page(
     status: str | Sequence[str] | None = None,
     q: str | None = None,
     chat_id: int | None = None,
+    sort: str = "id",
+    order: str = "desc",
+    **filters: Any,
 ) -> dict[str, Any]:
-    total = db.count_requests(status=status, chat_id=chat_id, q=q)
-    rows = db.list_requests(limit, offset, status=status, chat_id=chat_id, q=q)
+    """A page of requests; ``filters`` are the other keyword arguments of
+    ``db.list_requests`` (provider, media_type, error_code, ...)."""
+    total = db.count_requests(status=status, chat_id=chat_id, q=q, **filters)
+    rows = db.list_requests(
+        limit,
+        offset,
+        status=status,
+        chat_id=chat_id,
+        q=q,
+        sort=sort,
+        order=order,
+        **filters,
+    )
     now_iso = db.now_iso()
+    items = [request_view(row, now_iso=now_iso) for row in rows]
     return {
         "total": total,
         "offset": offset,
         "limit": limit,
-        "items": [request_view(row, now_iso=now_iso) for row in rows],
+        "items": items,
+        "has_more": offset + len(items) < total,
+        "sort": sort,
+        "order": order,
     }
+
+
+def related_requests(row: Mapping[str, Any], limit: int = 10) -> list[dict[str, Any]]:
+    """Other requests of the same chat for the same link, newest first."""
+    with db.connect() as conn:
+        rows = conn.execute(
+            """SELECT id, status, created_at FROM requests
+               WHERE chat_id IS ? AND COALESCE(normalized_url, url) = ? AND id <> ?
+               ORDER BY id DESC LIMIT ?""",
+            (
+                row.get("chat_id"),
+                row.get("normalized_url") or row.get("url"),
+                row.get("id"),
+                limit,
+            ),
+        ).fetchall()
+    return [
+        {
+            "id": item["id"],
+            "status": item["status"],
+            "created_at": iso(item["created_at"]),
+        }
+        for item in rows
+    ]
+
+
+def chat_limit_view(
+    chat_id: int | None, *, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """``{"blocked", "blocked_until", "remaining_seconds"}`` of a chat, or None
+    when it has no ``chat_limits`` row."""
+    if chat_id is None:
+        return None
+    row = db.get_chat_limit(chat_id)
+    if row is None:
+        return None
+    current = now or datetime.now(UTC)
+    until = iso(row.get("blocked_until"))
+    blocked = bool(until) and until > _iso_from_dt(current)
+    remaining = None
+    if blocked:
+        remaining = round(max(0.0, db.ts_from_iso(until) - current.timestamp()), 1)
+    return {"blocked": blocked, "blocked_until": until, "remaining_seconds": remaining}
 
 
 def request_detail(
@@ -762,6 +995,8 @@ def request_detail(
         request_event_view(event)
         for event in db.get_request_events(request_id, limit=events_limit)
     ]
+    view["related"] = related_requests(row)
+    view["chat_limit"] = chat_limit_view(row.get("chat_id"))
     return view
 
 
@@ -835,4 +1070,682 @@ def aggregates(*, hours: int = 24, top: int = 10) -> dict[str, Any]:
         "providers": provider_counts(top),
         "duration_histogram": duration_histogram(),
         "timeseries": hourly_series(hours),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dashboard (windowed), facets, export, timeline, chats
+# ---------------------------------------------------------------------------
+HOURLY_MAX_HOURS = 72
+TIMELINE_MAX_ITEMS = 500
+EXPORT_COLUMNS: tuple[str, ...] = (
+    "id",
+    "created_at",
+    "updated_at",
+    "status",
+    "chat_id",
+    "chat_type",
+    "user_id",
+    "url",
+    "provider",
+    "media_type",
+    "attempts",
+    "error_code",
+    "original_size",
+    "final_size",
+    "compressed",
+    "processing_duration_seconds",
+    "not_before",
+    "sent_message_id",
+)
+EXPORT_TEXT_COLUMNS: tuple[str, ...] = ("error_message", "description")
+_EXPORT_TIMESTAMPS = frozenset({"created_at", "updated_at", "not_before"})
+_ACTOR_IN_DETAILS = re.compile(r"(?:^|\s)by (gui:\S+)$")
+_STATUS_VALUES = frozenset(status.value for status in db.Status)
+_LOG_META_KEYS = frozenset(
+    {"id", "request_id", "chat_id", "type", "created_at", "actor"}
+)
+
+
+def _bucket_start(moment: datetime, bucket_seconds: int) -> datetime:
+    moment = moment.astimezone(UTC)
+    if bucket_seconds >= 86400:
+        return moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    return moment.replace(minute=0, second=0, microsecond=0)
+
+
+def _window_totals(
+    conn: Any, since_iso: str, until_iso: str, *, end_inclusive: bool
+) -> dict[str, Any]:
+    refused = _marks(len(REFUSED_STATUSES))
+    active = _marks(len(db.ACTIVE_STATUSES))
+    S = db.Status
+    upper = "<=" if end_inclusive else "<"
+    row = conn.execute(
+        f"""SELECT COUNT(*) AS total,
+               COALESCE(SUM(status = ?), 0) AS done,
+               COALESCE(SUM(status = ?), 0) AS failed,
+               COALESCE(SUM(status IN ({refused})), 0) AS refused,
+               COALESCE(SUM(status = ?), 0) AS rate_limited,
+               COALESCE(SUM(status = ?), 0) AS duplicate,
+               COALESCE(SUM(status = ?), 0) AS cancelled,
+               COALESCE(SUM(status = ?), 0) AS aborted,
+               COALESCE(SUM(status IN ({active})), 0) AS active,
+               COALESCE(SUM(original_size), 0) AS downloaded,
+               COALESCE(SUM(CASE WHEN status = ? THEN final_size END), 0) AS uploaded
+            FROM requests WHERE created_at >= ? AND created_at {upper} ?""",
+        (
+            S.DONE,
+            S.FAILED,
+            *REFUSED_STATUSES,
+            S.RATE_LIMITED,
+            S.DUPLICATE,
+            S.CANCELLED,
+            S.ABORTED,
+            *db.ACTIVE_STATUSES,
+            S.DONE,
+            since_iso,
+            until_iso,
+        ),
+    ).fetchone()
+    return {key: int(row[key]) for key in row.keys()}  # noqa: SIM118
+
+
+def _durations(conn: Any, since_iso: str, until_iso: str) -> dict[str, Any]:
+    base = """FROM requests WHERE status = ? AND processing_duration_seconds IS NOT NULL
+              AND created_at >= ? AND created_at <= ?"""
+    params = (db.Status.DONE, since_iso, until_iso)
+    row = conn.execute(
+        f"""SELECT COUNT(*) AS n, AVG(processing_duration_seconds) AS avg,
+                   MAX(processing_duration_seconds) AS max {base}""",
+        params,
+    ).fetchone()
+    count = int(row["n"])
+
+    def percentile(q: float) -> float | None:
+        if not count:
+            return None
+        offset = max(0, math.ceil(q * count) - 1)
+        found = conn.execute(
+            f"""SELECT processing_duration_seconds AS d {base}
+                ORDER BY d LIMIT 1 OFFSET ?""",
+            (*params, offset),
+        ).fetchone()
+        return _number(found["d"]) if found else None
+
+    return {
+        "count": count,
+        "avg": _number(row["avg"]),
+        "p50": percentile(0.5),
+        "p95": percentile(0.95),
+        "max": _number(row["max"]),
+    }
+
+
+def _current_snapshot(conn: Any, now_iso: str) -> dict[str, int]:
+    S = db.Status
+    row = conn.execute(
+        """SELECT
+             COALESCE(SUM(status = ? AND (not_before IS NULL OR not_before <= ?)), 0)
+                 AS queued,
+             COALESCE(SUM(status = ? AND not_before > ?), 0) AS deferred,
+             COALESCE(SUM(status IN (?, ?)), 0) AS running
+           FROM requests WHERE status IN (?, ?, ?)""",
+        (
+            S.QUEUED,
+            now_iso,
+            S.QUEUED,
+            now_iso,
+            S.PROCESSING,
+            S.SENDING,
+            *db.ACTIVE_STATUSES,
+        ),
+    ).fetchone()
+    limited = conn.execute(
+        "SELECT COUNT(*) FROM chat_limits WHERE blocked_until > ?", (now_iso,)
+    ).fetchone()[0]
+    return {
+        "queued": int(row["queued"]),
+        "deferred": int(row["deferred"]),
+        "running": int(row["running"]),
+        "limited_chats": int(limited),
+    }
+
+
+def _timeseries(
+    conn: Any, start: datetime, end: datetime, bucket_seconds: int
+) -> dict[str, Any]:
+    width = 10 if bucket_seconds >= 86400 else 13
+    fmt = "%Y-%m-%d" if width == 10 else "%Y-%m-%dT%H"
+    refused = _marks(len(REFUSED_STATUSES))
+    rows = conn.execute(
+        f"""SELECT substr(created_at, 1, {width}) AS bucket, COUNT(*) AS total,
+                   COALESCE(SUM(status = ?), 0) AS done,
+                   COALESCE(SUM(status = ?), 0) AS failed,
+                   COALESCE(SUM(status IN ({refused})), 0) AS refused
+            FROM requests WHERE created_at >= ? AND created_at <= ?
+            GROUP BY bucket""",
+        (
+            db.Status.DONE,
+            db.Status.FAILED,
+            *REFUSED_STATUSES,
+            _iso_from_dt(start),
+            _iso_from_dt(end),
+        ),
+    ).fetchall()
+    by_bucket = {row["bucket"]: row for row in rows}
+    points = []
+    moment = _bucket_start(start, bucket_seconds)
+    last = _bucket_start(end, bucket_seconds)
+    step = timedelta(seconds=bucket_seconds)
+    while moment <= last:
+        row = by_bucket.get(moment.strftime(fmt))
+        total = int(row["total"]) if row else 0
+        done = int(row["done"]) if row else 0
+        failed = int(row["failed"]) if row else 0
+        refused_count = int(row["refused"]) if row else 0
+        points.append(
+            {
+                "t": _iso_from_dt(moment),
+                "total": total,
+                "done": done,
+                "failed": failed,
+                "refused": refused_count,
+                "other": total - done - failed - refused_count,
+            }
+        )
+        moment += step
+    return {"bucket_seconds": bucket_seconds, "points": points}
+
+
+def dashboard(
+    hours: int = 24, top: int = 10, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """Everything the Panoramica view shows for the last ``hours`` hours.
+
+    Totals cover the requests created in ``[now - hours, now]``; ``previous``
+    the window before it; ``current`` is a snapshot of the queue.
+    """
+    end = (now or datetime.now(UTC)).astimezone(UTC)
+    start = end - timedelta(hours=hours)
+    previous_start = start - timedelta(hours=hours)
+    bucket_seconds = 3600 if hours <= HOURLY_MAX_HOURS else 86400
+    start_iso, end_iso = _iso_from_dt(start), _iso_from_dt(end)
+    refused = _marks(len(REFUSED_STATUSES))
+    window = "created_at >= ? AND created_at <= ?"
+    S = db.Status
+    with db.connect() as conn, db._read_snapshot(conn):
+        totals = _window_totals(conn, start_iso, end_iso, end_inclusive=True)
+        previous = _window_totals(
+            conn, _iso_from_dt(previous_start), start_iso, end_inclusive=False
+        )
+        durations = _durations(conn, start_iso, end_iso)
+        current = _current_snapshot(conn, end_iso)
+        series = _timeseries(conn, start, end, bucket_seconds)
+        providers = conn.execute(
+            f"""SELECT provider, COUNT(*) AS total,
+                       COALESCE(SUM(status = ?), 0) AS done,
+                       COALESCE(SUM(status = ?), 0) AS failed,
+                       COALESCE(SUM(status IN ({refused})), 0) AS refused
+                FROM requests WHERE {window}
+                GROUP BY provider ORDER BY total DESC, provider IS NULL, provider
+                LIMIT ?""",
+            (S.DONE, S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
+        ).fetchall()
+        media = conn.execute(
+            f"""SELECT media_type, COUNT(*) AS total,
+                       COALESCE(SUM(status = ?), 0) AS done,
+                       COALESCE(SUM(status = ?), 0) AS failed
+                FROM requests WHERE {window}
+                GROUP BY media_type
+                ORDER BY total DESC, media_type IS NULL, media_type LIMIT ?""",
+            (S.DONE, S.FAILED, start_iso, end_iso, top),
+        ).fetchall()
+        errors = conn.execute(
+            f"""SELECT error_code, COUNT(*) AS n, MAX(created_at) AS last_at
+                FROM requests WHERE {window} AND error_code IS NOT NULL
+                GROUP BY error_code ORDER BY n DESC, error_code LIMIT ?""",
+            (start_iso, end_iso, top),
+        ).fetchall()
+        chats = conn.execute(
+            f"""SELECT chat_id, MAX(chat_type) AS chat_type, COUNT(*) AS total,
+                       COALESCE(SUM(status = ?), 0) AS failed,
+                       COALESCE(SUM(status IN ({refused})), 0) AS refused
+                FROM requests WHERE {window} AND chat_id IS NOT NULL
+                GROUP BY chat_id ORDER BY total DESC, chat_id LIMIT ?""",
+            (S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
+        ).fetchall()
+    finished = totals["done"] + totals["failed"]
+    return {
+        "generated_at": end_iso,
+        "window": {
+            "hours": hours,
+            "start": start_iso,
+            "end": end_iso,
+            "bucket_seconds": bucket_seconds,
+        },
+        "totals": {
+            key: totals[key]
+            for key in (
+                "total",
+                "done",
+                "failed",
+                "refused",
+                "rate_limited",
+                "duplicate",
+                "cancelled",
+                "aborted",
+                "active",
+            )
+        },
+        "previous": {
+            key: previous[key] for key in ("total", "done", "failed", "refused")
+        },
+        "success_rate": (totals["done"] / finished) if finished else None,
+        "bytes": {"downloaded": totals["downloaded"], "uploaded": totals["uploaded"]},
+        "durations": durations,
+        "current": current,
+        "timeseries": series,
+        "providers": [
+            {
+                "provider": row["provider"],
+                "name": provider_name(row["provider"]),
+                "total": int(row["total"]),
+                "done": int(row["done"]),
+                "failed": int(row["failed"]),
+                "refused": int(row["refused"]),
+            }
+            for row in providers
+        ],
+        "media_types": [
+            {
+                "media_type": row["media_type"],
+                "total": int(row["total"]),
+                "done": int(row["done"]),
+                "failed": int(row["failed"]),
+            }
+            for row in media
+        ],
+        "error_codes": [
+            {
+                "error_code": row["error_code"],
+                "count": int(row["n"]),
+                "last_at": iso(row["last_at"]),
+            }
+            for row in errors
+        ],
+        "top_chats": [
+            {
+                "chat_id": row["chat_id"],
+                "chat_type": row["chat_type"],
+                "total": int(row["total"]),
+                "failed": int(row["failed"]),
+                "refused": int(row["refused"]),
+            }
+            for row in chats
+        ],
+        "duration_histogram": duration_histogram(
+            since_iso=start_iso, until_iso=end_iso
+        ),
+    }
+
+
+FACETS_LIMIT = 50
+
+
+def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
+    """All-time counts of the filterable values of ``requests``."""
+
+    def counts(conn: Any, column: str, *, with_null: bool) -> list[Any]:
+        # column is one of ours, never the caller's
+        where = "" if with_null else f" WHERE {column} IS NOT NULL"
+        return conn.execute(
+            f"""SELECT {column} AS value, COUNT(*) AS n FROM requests{where}
+                GROUP BY {column} ORDER BY n DESC, value IS NULL, value LIMIT ?""",
+            (limit,),
+        ).fetchall()
+
+    with db.connect() as conn, db._read_snapshot(conn):
+        statuses = counts(conn, "status", with_null=False)
+        providers = counts(conn, "provider", with_null=True)
+        media = counts(conn, "media_type", with_null=True)
+        errors = counts(conn, "error_code", with_null=False)
+        chat_types = counts(conn, "chat_type", with_null=False)
+
+    def simple(rows: Iterable[Any]) -> list[dict[str, Any]]:
+        return [{"value": row["value"], "count": int(row["n"])} for row in rows]
+
+    return {
+        "generated_at": db.now_iso(),
+        "statuses": simple(statuses),
+        "providers": [
+            {
+                "value": row["value"],
+                "name": provider_name(row["value"]),
+                "count": int(row["n"]),
+            }
+            for row in providers
+        ],
+        "media_types": simple(media),
+        "error_codes": simple(errors),
+        "chat_types": simple(chat_types),
+    }
+
+
+def export_rows(
+    limit: int,
+    *,
+    include_text: bool = False,
+    status: str | Sequence[str] | None = None,
+    chat_id: int | None = None,
+    q: str | None = None,
+    sort: str = "id",
+    order: str = "desc",
+    **filters: Any,
+) -> list[dict[str, Any]]:
+    """Up to ``limit`` requests matching the ``db.list_requests`` filters,
+    with the :data:`EXPORT_COLUMNS` (plus the text columns) only."""
+    where, params = db._request_filters(status, chat_id, q, **filters)
+    order_by = db._request_order(sort, order)
+    columns = EXPORT_COLUMNS + (EXPORT_TEXT_COLUMNS if include_text else ())
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT {', '.join(columns)} FROM requests{where}"
+            f" ORDER BY {order_by} LIMIT ?",
+            (*params, max(0, int(limit))),
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = {column: row[column] for column in columns}
+        for column in _EXPORT_TIMESTAMPS:
+            item[column] = iso(item[column])
+        if item["compressed"] is not None:
+            item["compressed"] = bool(item["compressed"])
+        for column in EXPORT_TEXT_COLUMNS:
+            if column in item:
+                item[column] = _clip(item[column], MAX_RAW)
+        items.append(item)
+    return items
+
+
+def _actor_of(details: Any) -> str | None:
+    if not isinstance(details, str):
+        return None
+    match = _ACTOR_IN_DETAILS.search(details)
+    return match.group(1)[:120] if match else None
+
+
+def timeline(request_id: int) -> dict[str, Any] | None:
+    """The request's history and event-log rows merged, oldest first."""
+    cap = TIMELINE_MAX_ITEMS
+    with db.connect() as conn, db._read_snapshot(conn):
+        exists = conn.execute(
+            "SELECT 1 FROM requests WHERE id = ?", (request_id,)
+        ).fetchone()
+        if exists is None:
+            return None
+        history = conn.execute(
+            """SELECT id, event_type, details, duration_seconds, created_at
+               FROM request_events WHERE request_id = ?
+               ORDER BY id DESC LIMIT ?""",
+            (request_id, cap),
+        ).fetchall()
+        log = conn.execute(
+            f"""SELECT id, raw, created_at FROM updates
+                WHERE {_json_field("request_id")} = ? ORDER BY id DESC LIMIT ?""",
+            (request_id, cap),
+        ).fetchall()
+    items: list[dict[str, Any]] = []
+    for row in history:
+        kind = row["event_type"]
+        items.append(
+            {
+                "at": iso(row["created_at"]),
+                "source": "history",
+                "kind": kind,
+                "status": kind if kind in _STATUS_VALUES else None,
+                "previous": None,
+                "details": _clip(row["details"], MAX_RAW),
+                "duration_seconds": _number(row["duration_seconds"]),
+                "actor": _actor_of(row["details"]),
+                "error_code": None,
+                "fields": None,
+                "id": row["id"],
+            }
+        )
+    for row in log:
+        event = decode_event_row(row)
+        kind = event.get("type")
+        fields = None
+        if kind == db.EventType.REQUEST_UPDATED:
+            fields = sorted(key for key in event if key not in _LOG_META_KEYS)
+        details = event.get("details")
+        if details is None and kind == db.EventType.REQUEST_EVENT:
+            details = event.get("event_type")
+        actor = event.get("actor")
+        items.append(
+            {
+                "at": event.get("created_at"),
+                "source": "log",
+                "kind": kind,
+                "status": (
+                    event.get("status")
+                    if isinstance(event.get("status"), str)
+                    else None
+                ),
+                "previous": (
+                    event.get("previous")
+                    if isinstance(event.get("previous"), str)
+                    else None
+                ),
+                "details": (
+                    _clip(details, MAX_RAW) if isinstance(details, str) else None
+                ),
+                "duration_seconds": _number(event.get("duration_seconds")),
+                "actor": _clip(actor, 120) if isinstance(actor, str) else None,
+                "error_code": (
+                    event.get("error_code")
+                    if isinstance(event.get("error_code"), str)
+                    else None
+                ),
+                "fields": fields,
+                "id": event.get("id"),
+            }
+        )
+    items.sort(key=lambda item: (item["at"] or "", item["source"] == "log", item["id"]))
+    return {
+        "request_id": request_id,
+        "truncated": len(history) >= cap or len(log) >= cap,
+        "items": items,
+    }
+
+
+CHAT_SORT_COLUMNS: dict[str, str] = {
+    "last_activity": "last_request_at",
+    "total": "total",
+    "failed": "failed",
+    "refused_24h": "refused_24h",
+    "chat_id": "chat_id",
+}
+_ORDERS = {"asc": "ASC", "desc": "DESC"}
+
+
+def _chats_sql(where: str, order_by: str = "") -> str:
+    refused = _marks(len(REFUSED_STATUSES))
+    active = _marks(len(db.ACTIVE_STATUSES))
+    return f"""
+        WITH agg AS (
+            SELECT chat_id, MAX(chat_type) AS chat_type, COUNT(*) AS total,
+                   COALESCE(SUM(status = ?), 0) AS done,
+                   COALESCE(SUM(status = ?), 0) AS failed,
+                   COALESCE(SUM(status IN ({refused})), 0) AS refused,
+                   COALESCE(SUM(status IN ({refused}) AND created_at >= ?), 0)
+                       AS refused_24h,
+                   COALESCE(SUM(status IN ({active})), 0) AS active,
+                   MIN(created_at) AS first_request_at,
+                   MAX(created_at) AS last_request_at
+            FROM requests WHERE chat_id IS NOT NULL GROUP BY chat_id
+        ),
+        ids AS (
+            SELECT chat_id FROM agg
+            UNION SELECT chat_id FROM chat_limits WHERE chat_id IS NOT NULL
+        ),
+        chats AS (
+            SELECT ids.chat_id AS chat_id, agg.chat_type AS chat_type,
+                   COALESCE(agg.total, 0) AS total, COALESCE(agg.done, 0) AS done,
+                   COALESCE(agg.failed, 0) AS failed,
+                   COALESCE(agg.refused, 0) AS refused,
+                   COALESCE(agg.refused_24h, 0) AS refused_24h,
+                   COALESCE(agg.active, 0) AS active,
+                   agg.first_request_at AS first_request_at,
+                   agg.last_request_at AS last_request_at,
+                   l.blocked_until AS blocked_until, l.reset_at AS reset_at,
+                   COALESCE(l.blocked_until > ?, 0) AS blocked
+            FROM ids
+            LEFT JOIN agg ON agg.chat_id = ids.chat_id
+            LEFT JOIN chat_limits l ON l.chat_id = ids.chat_id
+        )
+        SELECT * FROM chats{where}{order_by}"""
+
+
+def _chats_params(now_iso: str, since_iso: str) -> list[Any]:
+    return [
+        db.Status.DONE,
+        db.Status.FAILED,
+        *REFUSED_STATUSES,
+        *REFUSED_STATUSES,
+        since_iso,
+        *db.ACTIVE_STATUSES,
+        now_iso,
+    ]
+
+
+def _chat_item(row: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    blocked = bool(row["blocked"])
+    until = iso(row["blocked_until"])
+    remaining = None
+    if blocked and until:
+        remaining = round(max(0.0, db.ts_from_iso(until) - now.timestamp()), 1)
+    return {
+        "chat_id": row["chat_id"],
+        "chat_type": row["chat_type"],
+        "total": int(row["total"]),
+        "done": int(row["done"]),
+        "failed": int(row["failed"]),
+        "refused": int(row["refused"]),
+        "refused_24h": int(row["refused_24h"]),
+        "active": int(row["active"]),
+        "first_request_at": iso(row["first_request_at"]),
+        "last_request_at": iso(row["last_request_at"]),
+        "blocked": blocked,
+        "blocked_until": until,
+        "remaining_seconds": remaining,
+        "reset_at": iso(row["reset_at"]),
+    }
+
+
+def chats_page(
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    q: str | None = None,
+    blocked: bool | None = None,
+    sort: str = "last_activity",
+    order: str = "desc",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Every chat with requests or a rate-limit row, with its counters.
+
+    ``q`` is a substring of the chat id; ``sort`` a key of
+    :data:`CHAT_SORT_COLUMNS` (``ValueError`` otherwise); NULLs last.
+    """
+    column = CHAT_SORT_COLUMNS.get(sort)
+    direction = _ORDERS.get(order)
+    if column is None or direction is None:
+        raise ValueError(f"invalid sort {sort!r} {order!r}")
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    now_iso = _iso_from_dt(current)
+    since = _iso_from_dt(current - timedelta(hours=24))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if q:
+        clauses.append("CAST(chat_id AS TEXT) LIKE ? ESCAPE '\\'")
+        params.append(f"%{db._escape_like(q)}%")
+    if blocked is not None:
+        clauses.append("blocked = ?")
+        params.append(1 if blocked else 0)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    order_by = (
+        f" ORDER BY {column} IS NULL, {column} {direction}, chat_id {direction}"
+        " LIMIT ? OFFSET ?"
+    )
+    base = _chats_params(now_iso, since)
+    with db.connect() as conn, db._read_snapshot(conn):
+        rows = conn.execute(
+            _chats_sql(where, order_by), (*base, *params, limit, offset)
+        ).fetchall()
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM ({_chats_sql(where)})", (*base, *params)
+        ).fetchone()[0]
+        blocked_total = conn.execute(
+            f"SELECT COUNT(*) FROM ({_chats_sql(' WHERE blocked = 1')})", base
+        ).fetchone()[0]
+    return {
+        "generated_at": now_iso,
+        "total": int(total),
+        "blocked_total": int(blocked_total),
+        "offset": offset,
+        "limit": limit,
+        "items": [_chat_item(row, current) for row in rows],
+    }
+
+
+def chat_detail(
+    chat_id: int, *, recent_limit: int = 10, now: datetime | None = None
+) -> dict[str, Any] | None:
+    """One chat: its counters, breakdowns and latest requests (None: unknown)."""
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    now_iso = _iso_from_dt(current)
+    since = _iso_from_dt(current - timedelta(hours=24))
+    with db.connect() as conn, db._read_snapshot(conn):
+        row = conn.execute(
+            _chats_sql(" WHERE chat_id = ?"),
+            (*_chats_params(now_iso, since), chat_id),
+        ).fetchone()
+        if row is None:
+            return None
+
+        def breakdown(column: str) -> list[Any]:
+            # column is one of ours, never the caller's
+            return conn.execute(
+                f"""SELECT {column} AS value, COUNT(*) AS n FROM requests
+                    WHERE chat_id = ? GROUP BY {column}
+                    ORDER BY n DESC, value IS NULL, value LIMIT 20""",
+                (chat_id,),
+            ).fetchall()
+
+        providers = breakdown("provider")
+        errors = [item for item in breakdown("error_code") if item["value"] is not None]
+        media = breakdown("media_type")
+        recent = conn.execute(
+            "SELECT * FROM requests WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+            (chat_id, recent_limit),
+        ).fetchall()
+    return {
+        "chat": _chat_item(row, current),
+        "providers": [
+            {
+                "provider": item["value"],
+                "name": provider_name(item["value"]),
+                "count": int(item["n"]),
+            }
+            for item in providers
+        ],
+        "error_codes": [
+            {"error_code": item["value"], "count": int(item["n"])} for item in errors
+        ],
+        "media_types": [
+            {"media_type": item["value"], "count": int(item["n"])} for item in media
+        ],
+        "recent": [request_view(dict(item), now_iso=now_iso) for item in recent],
     }
