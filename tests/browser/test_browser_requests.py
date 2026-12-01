@@ -208,6 +208,43 @@ def test_each_filter_narrows_the_rows_like_the_api(console, api):
     assert route_query(page)["from"] == query["from"]
 
 
+def test_an_exact_start_is_shown_next_to_the_days(console, api):
+    # Panoramica links "last 24 h" with an exact instant: the "Dal" input
+    # showed only the day, so the visible filter did not match the rows
+    page = console.page
+    seed = console.server.seed
+    rome = ZoneInfo("Europe/Rome")  # the browser's zone
+    start = (seed.now.astimezone(rome) - timedelta(days=1)).replace(
+        hour=18, minute=36, second=19, microsecond=0
+    )
+    instant = start.astimezone(ZoneInfo("UTC")).isoformat()
+    console.open(
+        f"#/requests?status=failed&from={instant.replace('+', '%2B')}", "requests"
+    )
+    form = filters(page)
+    expect(form.get_by_label("Dal", exact=True)).to_have_value(str(start.date()))
+    note = form.locator(".smr-date-precise")
+    day = start.strftime("%d/%m/%Y")
+    expect(note).to_be_visible()
+    expect(note).to_contain_text(f"Dalle 18:36 del {day}")
+    # the date input is described by it
+    described = form.get_by_label("Dal", exact=True).get_attribute("aria-describedby")
+    assert note.get_attribute("id") in described.split()
+    assert_rows(page, api_ids(api, status="failed", created_from=instant))
+    # back to whole days: the start of that local day
+    note.get_by_role("button", name="Usa i giorni interi").click()
+    expect(note).to_be_hidden()
+    query = route_query(page)
+    whole = start.replace(hour=0, minute=0, second=0)
+    assert query["from"].startswith(
+        whole.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S")
+    )
+    assert_rows(page, api_ids(api, status="failed", created_from=query["from"]))
+    # a whole-day range has no note
+    console.open(f"#/requests?from={start.date()!s}", "requests")
+    expect(filters(page).locator(".smr-date-precise")).to_be_hidden()
+
+
 def test_quick_filters(console, api):
     page = console.page
     console.open("#/requests", "requests")

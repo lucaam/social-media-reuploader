@@ -165,13 +165,48 @@ export function idField (o) {
  * with ISO UTC strings: from = local midnight, to = the end of that day
  * (exclusive). Accepts 'YYYY-MM-DD' or ISO values.
  */
+const timeFmt = new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit' })
+const dayFmt = new Intl.DateTimeFormat('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' })
+
+/** An instant (ISO) that is not a local midnight, as a Date; else null. */
+function preciseInstant (value) {
+  if (!value || /^\d{4}-\d{2}-\d{2}$/.test(String(value))) return null
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return null
+  return d.getHours() || d.getMinutes() || d.getSeconds() || d.getMilliseconds() ? d : null
+}
+
+/**
+ * The time a range carries beyond its days ("dalle 18:36 del 30/11/2026"),
+ * or ''. The inputs show days only: a link from Panoramica ("last 24 h")
+ * starts at an exact instant, and the visible filter must say so.
+ */
+export function preciseRangeText (range) {
+  const v = range || {}
+  const start = preciseInstant(v.from)
+  const end = preciseInstant(v.to)
+  const parts = []
+  if (start) parts.push('dalle ' + timeFmt.format(start) + ' del ' + dayFmt.format(start))
+  if (end) parts.push('fino alle ' + timeFmt.format(end) + ' del ' + dayFmt.format(end))
+  if (!parts.length) return ''
+  const text = parts.join(', ')
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
 export function dateRangeField (o) {
   const fromId = nextId('from')
   const toId = nextId('to')
   const feedbackId = fromId + '-feedback'
-  const from = h('input', { id: fromId, type: 'date', class: 'form-control form-control-sm', value: localDateInput(o.from), attrs: { 'aria-describedby': feedbackId } })
-  const to = h('input', { id: toId, type: 'date', class: 'form-control form-control-sm', value: localDateInput(o.to), attrs: { 'aria-describedby': feedbackId } })
+  const preciseId = fromId + '-precise'
+  const described = feedbackId + ' ' + preciseId
+  const from = h('input', { id: fromId, type: 'date', class: 'form-control form-control-sm', value: localDateInput(o.from), attrs: { 'aria-describedby': described } })
+  const to = h('input', { id: toId, type: 'date', class: 'form-control form-control-sm', value: localDateInput(o.to), attrs: { 'aria-describedby': described } })
   const feedback = h('div', { id: feedbackId, class: 'invalid-feedback d-block', hidden: true, text: 'La data iniziale è successiva a quella finale' })
+  // the exact instants of the range, when it has them, and a way back to whole days
+  const preciseText = h('span', { class: 'smr-date-precise-text' })
+  const wholeDays = h('button', { type: 'button', class: 'btn btn-link btn-sm p-0 smr-date-precise-reset', text: 'Usa i giorni interi' })
+  const precise = h('div', { id: preciseId, class: 'form-text smr-date-precise', hidden: true },
+    icon('clock'), ' ', preciseText, ' · ', wholeDays)
   const check = () => {
     const invalid = Boolean(from.value && to.value && from.value > to.value)
     for (const input of [from, to]) {
@@ -185,13 +220,22 @@ export function dateRangeField (o) {
   }
   from.addEventListener('change', check)
   to.addEventListener('change', check)
+  wholeDays.addEventListener('click', () => {
+    precise.hidden = true
+    check()
+    from.focus()
+  })
   const wrapper = h('div', { class: 'smr-field smr-date-range' },
     h('div', { class: 'smr-date-range-inputs' },
       h('div', null, h('label', { class: 'form-label', for: fromId, text: 'Dal' }), from),
       h('div', null, h('label', { class: 'form-label', for: toId, text: 'Al' }), to)),
-    feedback)
+    feedback,
+    precise)
   wrapper.setValue = (value) => {
     const v = value || {}
+    const text = preciseRangeText(v)
+    preciseText.textContent = text
+    precise.hidden = !text
     from.value = localDateInput(v.from)
     // an exclusive end (next local midnight) is shown as the day before
     const end = v.to && !/^\d{4}-\d{2}-\d{2}$/.test(String(v.to)) ? new Date(new Date(v.to).getTime() - 1) : v.to
@@ -200,7 +244,7 @@ export function dateRangeField (o) {
     from.classList.remove('is-invalid')
     to.classList.remove('is-invalid')
   }
-  if (o.to && !/^\d{4}-\d{2}-\d{2}$/.test(String(o.to))) wrapper.setValue({ from: o.from, to: o.to })
+  if ((o.to && !/^\d{4}-\d{2}-\d{2}$/.test(String(o.to))) || preciseRangeText(o)) wrapper.setValue({ from: o.from, to: o.to })
   return wrapper
 }
 
