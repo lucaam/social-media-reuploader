@@ -41,19 +41,6 @@ function skeleton () {
   return h('span', { class: 'smr-skeleton smr-overview-skeleton', aria: { hidden: 'true' } })
 }
 
-/**
- * core/views.js moves the focus to the view's h1 right after show(); on the
- * first show the module loads asynchronously, so the user may already have
- * opened a menu or a dialog: give the focus back to it.
- */
-function keepFocusInPopups () {
-  const active = document.activeElement
-  if (!active || typeof active.closest !== 'function' || !active.closest('[role=menu]:not([hidden]), dialog[open]')) return
-  queueMicrotask(() => {
-    if (active.isConnected && document.activeElement !== active) active.focus()
-  })
-}
-
 /** The KPI cards: which way is good news for each delta. */
 const KPIS = [
   { key: 'total', label: 'Richieste', rise: 'neutral' },
@@ -387,7 +374,6 @@ export default function createView (ctx) {
 
   return {
     show (route) {
-      keepFocusInPopups()
       const fromQuery = windowOf(route.query.get('w'))
       const next = fromQuery || windowOf(getPref(PREF, '24h')) || WINDOWS[0]
       if (next === period) {

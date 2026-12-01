@@ -126,20 +126,6 @@
   min-width: 0;
 }
 
-/* the pill keeps its text in the card, also on phones */
-.smr-overview .smr-strip-card .smr-pill {
-  max-width: 100%;
-}
-
-.smr-overview .smr-strip-card .smr-pill .smr-pill-text {
-  position: static;
-  width: auto;
-  height: auto;
-  overflow: hidden;
-  clip: auto;
-  text-overflow: ellipsis;
-}
-
 .smr-overview .smr-strip-value {
   font-size: .875rem;
   color: var(--smr-text-muted);

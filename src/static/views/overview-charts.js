@@ -5,7 +5,8 @@
  * the "Nessun dato nel periodo" empty state (from createChart). Colours are
  * the --smr-series-* / --smr-cat-* tokens only, always the same colour for
  * the same entity (never by rank); the stacking order (Completate, Altre,
- * Rifiutate, Fallite) keeps the colour-blind-unsafe green/red pair apart,
+ * Rifiutate, Fallite) keeps the green/red pair (the closest one for
+ * colour-blind readers in the light theme) apart,
  * and the segments are separated by a 2px gap in the surface colour. The
  * provider and error charts open the filtered requests on click; the same
  * destinations are links under the chart, for keyboard and touch users.

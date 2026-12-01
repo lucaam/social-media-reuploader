@@ -251,7 +251,16 @@ async function createViewInstance (entry, def) {
   }
 }
 
-function focusTitle (entry) {
+/**
+ * Focus the view's h1 after a navigation, unless the focus has moved since
+ * it began (`before`): a lazily loaded view must not take it from a menu or
+ * a dialog the user opened meanwhile. Left on the body or in the views (the
+ * old view, now hidden) it still moves.
+ */
+function focusTitle (entry, before) {
+  const active = document.activeElement
+  const moved = active && active !== before && active !== document.body && !(container && container.contains(active))
+  if (moved) return
   const title = entry.root.querySelector('h1')
   if (title) title.focus({ preventScroll: false })
 }
@@ -263,6 +272,7 @@ export async function showView (route) {
   if (!entry || !def) return
   const token = ++showToken
   const changed = currentViewId !== route.view
+  const focusBefore = document.activeElement
   if (changed) {
     for (const other of entries.values()) {
       if (other === entry || !other.visible) continue
@@ -290,7 +300,7 @@ export async function showView (route) {
     console.error('Show of ' + entry.key + ' failed', error)
   }
   showEntryResources(entry)
-  if (changed) focusTitle(entry)
+  if (changed) focusTitle(entry, focusBefore)
   await syncOverlay(route)
 }
 

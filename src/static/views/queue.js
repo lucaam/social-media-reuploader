@@ -41,19 +41,6 @@ function elapsedText (startedMs) {
   return 'da ' + fmtSeconds(seconds)
 }
 
-/**
- * core/views.js moves the focus to the view's h1 right after show(); on the
- * first show the module loads asynchronously, so the user may already have
- * opened a menu or a dialog: give the focus back to it.
- */
-function keepFocusInPopups () {
-  const active = document.activeElement
-  if (!active || typeof active.closest !== 'function' || !active.closest('[role=menu]:not([hidden]), dialog[open]')) return
-  queueMicrotask(() => {
-    if (active.isConnected && document.activeElement !== active) active.focus()
-  })
-}
-
 export default function createView (ctx) {
   loadStylesheet('static/views/queue.css')
   ctx.root.classList.add('smr-queue')
@@ -211,37 +198,6 @@ export default function createView (ctx) {
   }
 
   // ------------------------------------------------- queued and deferred
-  /**
-   * core/menu.js positions its list absolutely, so inside the scrolling
-   * table wrapper it would be clipped: while open, the list is fixed next
-   * to its button (above it when there is no room below).
-   */
-  function floatingMenu (wrapper) {
-    const button = wrapper.querySelector('button')
-    const list = wrapper.querySelector('[role=menu]')
-    if (!button || !list) return wrapper
-    const place = () => {
-      if (list.hidden || !button.isConnected) return
-      const rect = button.getBoundingClientRect()
-      const height = list.offsetHeight
-      const below = rect.bottom + 4
-      list.style.top = (below + height > window.innerHeight && rect.top - height - 4 > 0 ? rect.top - height - 4 : below) + 'px'
-      list.style.right = Math.max(4, document.documentElement.clientWidth - rect.right) + 'px'
-    }
-    list.classList.add('smr-menu-floating')
-    new MutationObserver(() => {
-      if (list.hidden) {
-        window.removeEventListener('scroll', place, true)
-        window.removeEventListener('resize', place)
-      } else {
-        place()
-        window.addEventListener('scroll', place, { capture: true, passive: true })
-        window.addEventListener('resize', place)
-      }
-    }).observe(list, { attributes: true, attributeFilter: ['hidden'] })
-    return wrapper
-  }
-
   function rowActions (row) {
     const cancel = h('button', {
       type: 'button',
@@ -252,7 +208,7 @@ export default function createView (ctx) {
     cancel.addEventListener('click', () => cancelOne(row, cancel))
     let more = null
     if (row.chat_id !== null && row.chat_id !== undefined) {
-      more = floatingMenu(menuButton({
+      more = menuButton({
         ariaLabel: 'Altre azioni per la richiesta #' + row.id,
         icon: 'three-dots',
         align: 'end',
@@ -262,7 +218,7 @@ export default function createView (ctx) {
           danger: true,
           onSelect: () => cancelChat(row.chat_id, more.querySelector('button'))
         }]
-      }))
+      })
     }
     return h('div', { class: 'smr-row-actions' }, detailsButton(row), cancel, more)
   }
@@ -530,9 +486,7 @@ export default function createView (ctx) {
   ctx.every(1000, tick)
 
   return {
-    show () {
-      keepFocusInPopups()
-    },
+    show () {},
     dispose () {
       runningNodes.clear()
     }

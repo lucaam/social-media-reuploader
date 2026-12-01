@@ -24,7 +24,9 @@ document.addEventListener('pointerdown', (event) => {
  * Wire an existing button + panel (static markup). With role=menu panels
  * the focus moves through the [role^=menuitem] items; other panels (a
  * popover with links and buttons) only get open/close, Escape and click
- * outside. Returns { open(), close(focusButton), isOpen() }.
+ * outside. opts: onOpen() after opening, place() right after the panel is
+ * shown (before the focus moves into it), onClose(). Returns { open(),
+ * close(focusButton), isOpen() }.
  */
 export function bindMenu (button, panel, opts) {
   const o = opts || {}
@@ -39,6 +41,7 @@ export function bindMenu (button, panel, opts) {
       panel.hidden = false
       button.setAttribute('aria-expanded', 'true')
       openMenus.add(control)
+      if (o.place) o.place()
       const list = items()
       if (focus === 'last' && list.length) list[list.length - 1].focus()
       else if (focus && list.length) {
@@ -52,6 +55,7 @@ export function bindMenu (button, panel, opts) {
       panel.hidden = true
       button.setAttribute('aria-expanded', 'false')
       openMenus.delete(control)
+      if (o.onClose) o.onClose()
       if (focusButton) button.focus()
     }
   }
@@ -98,8 +102,48 @@ export function bindMenu (button, panel, opts) {
 }
 
 /**
+ * Keep an open list next to its button with position: fixed, so that a
+ * scrolling ancestor (a .table-responsive) does not clip it: below the
+ * button, or above it when there is no room below, inside the viewport. A
+ * transformed ancestor (the containing block of a fixed box) is corrected
+ * by measuring where the list ended up.
+ */
+function floating (button, panel, align) {
+  const GAP = 4
+  const place = () => {
+    if (panel.hidden || !button.isConnected) return
+    const rect = button.getBoundingClientRect()
+    const width = panel.offsetWidth
+    const height = panel.offsetHeight
+    const viewWidth = document.documentElement.clientWidth
+    const viewHeight = document.documentElement.clientHeight
+    const below = rect.bottom + GAP
+    const top = below + height > viewHeight && rect.top - height - GAP > 0 ? rect.top - height - GAP : below
+    const wanted = align === 'start' ? rect.left : rect.right - width
+    const left = Math.max(GAP, Math.min(wanted, viewWidth - width - GAP))
+    panel.style.top = top + 'px'
+    panel.style.left = left + 'px'
+    const actual = panel.getBoundingClientRect()
+    if (Math.abs(actual.top - top) > 0.5) panel.style.top = (2 * top - actual.top) + 'px'
+    if (Math.abs(actual.left - left) > 0.5) panel.style.left = (2 * left - actual.left) + 'px'
+  }
+  return {
+    place () {
+      place()
+      window.addEventListener('scroll', place, { capture: true, passive: true })
+      window.addEventListener('resize', place)
+    },
+    onClose () {
+      window.removeEventListener('scroll', place, { capture: true })
+      window.removeEventListener('resize', place)
+    }
+  }
+}
+
+/**
  * A menu button. items: { label, icon?, onSelect, danger? }. Returns the
- * wrapper element (div.smr-menu).
+ * wrapper element (div.smr-menu). The open list floats (position: fixed),
+ * so it is not clipped inside a scrolling table.
  */
 export function menuButton (o) {
   counter += 1
@@ -112,7 +156,7 @@ export function menuButton (o) {
   icon('chevron-down', { class: 'ms-1 small' }))
   const list = h('ul', {
     id,
-    class: ['smr-menu-list', o.align === 'start' ? 'smr-menu-start' : 'smr-menu-end'],
+    class: ['smr-menu-list', 'smr-menu-floating', o.align === 'start' ? 'smr-menu-start' : 'smr-menu-end'],
     role: 'menu',
     hidden: true,
     aria: { label: o.ariaLabel || o.label || null }
@@ -133,6 +177,6 @@ export function menuButton (o) {
     list.append(h('li', { role: 'none' }, entry))
   }
   const wrapper = h('div', { class: 'smr-menu' }, button, list)
-  control = bindMenu(button, list)
+  control = bindMenu(button, list, floating(button, list, o.align === 'start' ? 'start' : 'end'))
   return wrapper
 }

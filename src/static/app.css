@@ -59,11 +59,15 @@
   --smr-accent: #6ea8fe;
   --smr-nav-active-bg: #1b2a40;
   --smr-shadow-sm: none;
-  --smr-series-done: #4fbf87;
-  --smr-series-failed: #f0707c;
-  --smr-series-refused: #ffa052;
-  --smr-series-other: #7d8791;
-  --smr-series-active: #6ea8fe;
+  /* chart series, stepped for the dark surface: done / refused / failed /
+     active pass the dataviz palette checks on every pair (OKLCH L .48-.70,
+     chroma >= .10, colour-vision-deficiency dE >= 8, normal dE >= 15, 3:1 on
+     the surface); the neutral 'other' is distinct from its stack neighbours */
+  --smr-series-done: #3db07c;
+  --smr-series-failed: #cb0f45;
+  --smr-series-refused: #d6810c;
+  --smr-series-other: #6b7480;
+  --smr-series-active: #4f8fe0;
   --smr-cat-1: #6ea8fe;
   --smr-cat-2: #a98eda;
   --smr-cat-3: #e685b5;
@@ -686,6 +690,13 @@ pre {
   right: 0;
 }
 
+/* menuButton(): placed by core/menu.js next to its button (top / left) */
+.smr-menu-list.smr-menu-floating {
+  position: fixed;
+  right: auto;
+  z-index: 1060;
+}
+
 .smr-menu-start {
   left: 0;
 }
@@ -870,6 +881,13 @@ pre {
   font-size: .8125rem;
   font-weight: 500;
   white-space: nowrap;
+  max-width: 100%;
+}
+
+.smr-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .smr-pill-dot {
@@ -1025,6 +1043,13 @@ pre {
 }
 
 /* ----------------------------------------------------------------- tables */
+/* the containing block of the visually hidden texts in a table (the
+   'Azioni' header, compact labels): without it they are placed relative to
+   the page, escape the horizontal scroll and widen the whole document */
+.smr-table-wrap {
+  position: relative;
+}
+
 .smr-table {
   --bs-table-bg: transparent;
   --bs-table-hover-bg: var(--smr-surface-2);
@@ -1500,9 +1525,10 @@ pre {
     display: block;
   }
 
+  /* the top bar pills keep only their dot or icon (pills in views keep their text) */
   .smr-brand-text,
   .smr-user-name,
-  .smr-pill-text {
+  .smr-topbar .smr-pill-text {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1511,11 +1537,11 @@ pre {
     white-space: nowrap;
   }
 
-  .smr-pill {
+  .smr-topbar .smr-pill {
     padding: .35rem .45rem;
   }
 
-  .smr-pill:has(.bi) .smr-pill-dot {
+  .smr-topbar .smr-pill:has(.bi) .smr-pill-dot {
     display: none;
   }
 
@@ -1595,6 +1621,23 @@ pre {
 
   .smr-table > tbody > tr > td[data-label=""]::before {
     content: none;
+  }
+
+  /* Bootstrap shades a hovered / selected row with a box-shadow on each
+     cell: on a card only the cell rectangles would shade, so the row does */
+  .smr-table > tbody > tr > td {
+    box-shadow: none;
+    background: transparent;
+  }
+
+  .smr-table.table-hover > tbody > tr:hover {
+    background: var(--bs-table-hover-bg);
+  }
+
+  .smr-table > tbody > tr.table-active,
+  .smr-table.table-hover > tbody > tr.table-active:hover {
+    border-color: var(--smr-accent);
+    background: var(--smr-nav-active-bg);
   }
 
   .smr-table > tbody > tr > td.smr-cell-actions {

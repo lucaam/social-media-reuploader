@@ -89,19 +89,6 @@
   overflow-wrap: anywhere;
 }
 
-/* the worker pill keeps its text in the card, also on phones */
-.smr-queue .smr-worker-dl .smr-pill {
-  max-width: 100%;
-}
-
-.smr-queue .smr-worker-dl .smr-pill .smr-pill-text {
-  position: static;
-  width: auto;
-  height: auto;
-  overflow: hidden;
-  clip: auto;
-  text-overflow: ellipsis;
-}
 
 /* --------------------------------------------------------------- running */
 .smr-queue .smr-running-list {
@@ -231,13 +218,6 @@
 
 .smr-queue .smr-row-actions .btn {
   white-space: nowrap;
-}
-
-/* the row menus (see floatingMenu() in queue.js) */
-.smr-queue .smr-menu-list.smr-menu-floating {
-  position: fixed;
-  left: auto;
-  z-index: 1060;
 }
 
 .smr-queue .smr-bulkbar-text {

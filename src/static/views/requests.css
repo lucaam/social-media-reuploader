@@ -111,11 +111,6 @@
   padding: .5rem 1rem 1rem;
 }
 
-/* the visually hidden texts in the table must not overflow the page */
-.smr-vr .smr-table-wrap {
-  position: relative;
-}
-
 .smr-vr .smr-col-link {
   min-width: 9.5rem;
   max-width: 20rem;
@@ -300,17 +295,6 @@
 
   .smr-vr .smr-requests-card > .card-body {
     padding: .5rem;
-  }
-
-  /* a row is a card: the hover / selection shade the whole card */
-  .smr-vr .smr-table > tbody > tr > td {
-    box-shadow: none;
-    background: transparent;
-  }
-
-  .smr-vr .smr-table > tbody > tr.table-active {
-    border-color: var(--smr-accent);
-    background: var(--smr-nav-active-bg);
   }
 
   .smr-vr .smr-col-link {
