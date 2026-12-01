@@ -70,7 +70,10 @@ def iso(value: Any) -> str | None:
         return value
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).isoformat(timespec="microseconds")
+    try:
+        return parsed.astimezone(UTC).isoformat(timespec="microseconds")
+    except OverflowError:  # an offset that moves it out of the datetime range
+        return value
 
 
 def _iso_from_dt(value: datetime) -> str:
@@ -1448,24 +1451,44 @@ def export_rows(
     where, params = db._request_filters(status, chat_id, q, **filters)
     order_by = db._request_order(sort, order)
     columns = EXPORT_COLUMNS + (EXPORT_TEXT_COLUMNS if include_text else ())
+    # The long texts are clipped by SQLite (as _clip does), so the full ones
+    # never reach Python; the rows are read one at a time, not fetchall()ed
+    # next to the items built from them.
+    selected = [
+        _sql_clip(column, MAX_RAW) if column in EXPORT_TEXT_COLUMNS else column
+        for column in columns
+    ]
+    items = []
     with db.connect() as conn:
-        rows = conn.execute(
-            f"SELECT {', '.join(columns)} FROM requests{where}"
+        cursor = conn.execute(
+            f"SELECT {', '.join(selected)} FROM requests{where}"
             f" ORDER BY {order_by} LIMIT ?",
             (*params, max(0, int(limit))),
-        ).fetchall()
-    items = []
-    for row in rows:
-        item = {column: row[column] for column in columns}
-        for column in _EXPORT_TIMESTAMPS:
-            item[column] = iso(item[column])
-        if item["compressed"] is not None:
-            item["compressed"] = bool(item["compressed"])
-        for column in EXPORT_TEXT_COLUMNS:
-            if column in item:
-                item[column] = _clip(item[column], MAX_RAW)
-        items.append(item)
+        )
+        for row in cursor:
+            items.append(_export_item(row, columns))
     return items
+
+
+def _sql_clip(column: str, limit: int) -> str:
+    """SQL for ``_clip(column, limit)`` (column is one of ours)."""
+    return (
+        f"CASE WHEN length({column}) > {int(limit)}"
+        f" THEN substr({column}, 1, {int(limit) - 1}) || '…'"
+        f" ELSE {column} END AS {column}"
+    )
+
+
+def _export_item(row: Any, columns: tuple[str, ...]) -> dict[str, Any]:
+    item = {column: row[column] for column in columns}
+    for column in _EXPORT_TIMESTAMPS:
+        item[column] = iso(item[column])
+    if item["compressed"] is not None:
+        item["compressed"] = bool(item["compressed"])
+    for column in EXPORT_TEXT_COLUMNS:
+        if column in item:
+            item[column] = _clip(item[column], MAX_RAW)
+    return item
 
 
 def _actor_of(details: Any) -> str | None:

@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 import io
 import json
+import tracemalloc
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from starlette.responses import RedirectResponse
@@ -138,6 +140,37 @@ def test_requests_bad_parameters_are_400(client, params, detail):
     assert response.status_code == 400, response.text
     if detail:
         assert response.json() == {"detail": detail}
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "params"),
+    [
+        ("GET", "/api/requests", {"created_from": "0001-01-01T00:00:00+01:00"}),
+        ("GET", "/api/requests", {"created_to": "9999-12-31T23:59:59-01:00"}),
+        ("GET", "/api/requests", {"created_from": "9999-12-31T23:59:59-23:59"}),
+        ("GET", "/api/requests/export", {"created_to": "0001-01-01T00:00:00+23:59"}),
+        ("GET", "/api/events", {"created_from": "0001-01-01T00:30:00+01:00"}),
+        ("GET", "/api/events", {"created_from": "9999-12-31T23:59:59-23:59"}),
+        (
+            "POST",
+            "/api/requests/requeue",
+            {"status": "failed", "created_from": "0001-01-01T00:00:00+01:00"},
+        ),
+        (
+            "POST",
+            "/api/requests/requeue",
+            {"status": "failed", "created_to": "9999-12-31T23:59:59-23:59"},
+        ),
+    ],
+)
+def test_dates_outside_the_datetime_range_are_400(client, method, path, params):
+    # valid ISO values whose UTC conversion overflows (year 0 or 10000)
+    if method == "GET":
+        response = client.get(path, params=params)
+    else:
+        response = client.post(path, json=params)
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "Data non valida"}
 
 
 def test_requests_out_of_range_parameters_are_422(client):
@@ -373,6 +406,99 @@ def test_export_truncation(client, monkeypatch):
     assert len(read_csv(response)) == 3
     event = [e for e in db.list_events_after(0) if e["type"] == "gui_export"][-1]
     assert event["truncated"] is True and event["rows"] == 2
+
+
+def _fill_long_texts(rows: int, length: int) -> None:
+    text = "x" * length
+    now = db.now_iso()
+    with db.write() as conn:
+        conn.executemany(
+            "INSERT INTO requests (chat_id, url, status, created_at, updated_at,"
+            " description, error_message) VALUES (?, ?, 'failed', ?, ?, ?, ?)",
+            [
+                (1, f"https://example.com/{n}", now, now, text, text)
+                for n in range(rows)
+            ],
+        )
+
+
+def _export_body(response) -> tuple[int, bytes]:
+    """(size, first bytes) of an export response, its chunks dropped as they
+    come (as the server does when it streams them to the client)."""
+    if not hasattr(response, "body_iterator"):
+        return len(response.body), bytes(response.body[:64])
+
+    async def consume():
+        size, head = 0, b""
+        async for chunk in response.body_iterator:
+            data = chunk.encode() if isinstance(chunk, str) else chunk
+            if len(head) < 64:
+                head += bytes(data[: 64 - len(head)])
+            size += len(data)
+        return size, head
+
+    return anyio.run(consume)
+
+
+@pytest.mark.parametrize("fmt", ["csv", "json"])
+def test_export_memory_stays_close_to_the_data(fmt):
+    # 3000 rows whose two text columns are as long as the clip limit allows:
+    # the peak must stay close to the body, not 7-8 copies of it (a
+    # 10001-row export got the 256Mi GUI pod OOM-killed)
+    _fill_long_texts(3000, gui_queries.MAX_RAW)
+    principal = SimpleNamespace(actor="gui:test")
+    filters = gui.request_filters()
+    tracemalloc.start()
+    try:
+        response = gui.export_requests(
+            filters, principal, export_format=fmt, include_text=True
+        )
+        size, head = _export_body(response)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert 3000 * 2 * gui_queries.MAX_RAW < size < 3000 * 2 * gui_queries.MAX_RAW * 1.2
+    if fmt == "csv":
+        assert head.startswith(b"\xef\xbb\xbfid,created_at")
+    else:
+        assert head.startswith(b'{"generated_at"')
+    assert peak < 2.5 * size, (peak, size)
+
+
+def test_export_clips_the_texts_in_sql(client, monkeypatch):
+    long = "é" * (gui_queries.MAX_RAW + 50)
+    db.create_request(1, "https://example.com/a", description=long)
+    item = client.get(
+        "/api/requests/export", params={"format": "json", "include_text": "1"}
+    ).json()["items"][0]
+    assert item["description"] == "é" * (gui_queries.MAX_RAW - 1) + "…"
+    rows = read_csv(client.get("/api/requests/export", params={"include_text": "1"}))
+    assert rows[1][-1] == item["description"]
+    # the database returns the clipped text: the full one never reaches Python
+    monkeypatch.setattr(gui_queries, "_clip", lambda value, limit: value)
+    (row,) = gui_queries.export_rows(10, include_text=True)
+    assert row["description"] == item["description"]
+
+
+@pytest.mark.parametrize("site", ["cross-site", "same-site", "Cross-Site"])
+def test_export_refuses_a_cross_site_navigation(site):
+    # a link on another site: the SameSite=Lax cookie is sent on top-level
+    # navigations, so without this the export (and its audit event in the
+    # admin's name) would run
+    db.create_request(1, "https://example.com/a")
+    client = TestClient(make_app())
+    assert client.post("/login", json={"token": TOKEN}, headers=SAME).is_success
+    before = db.latest_event_id()
+    headers = {"Sec-Fetch-Site": site, "Sec-Fetch-Mode": "navigate"}
+    response = client.get("/api/requests/export", headers=headers)
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Richiesta da un altro sito non consentita"}
+    assert "content-disposition" not in response.headers
+    assert db.list_events_after(before) == []
+    for own in ("same-origin", "none"):
+        ok = client.get("/api/requests/export", headers={"Sec-Fetch-Site": own})
+        assert ok.status_code == 200, own
+        assert ok.headers["x-export-rows"] == "1"
 
 
 def test_export_json(client):

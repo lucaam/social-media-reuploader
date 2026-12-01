@@ -33,7 +33,7 @@ import re
 import sqlite3
 import string
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -47,7 +47,13 @@ import fastapi
 import httpx
 from authlib.common.errors import AuthlibBaseError
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from joserfc.errors import JoseError
 from pydantic import BaseModel, ConfigDict, Field
@@ -128,6 +134,7 @@ WS_CLOSE_POLICY = 1008
 WS_CLOSE_INTERNAL = 1011
 WS_CLOSE_TRY_AGAIN = 1013
 EXPORT_MAX_ROWS = 10000
+EXPORT_CHUNK_ROWS = 100  # rows per streamed chunk of an export
 MAX_LIST_ITEMS = 12
 MAX_EVENT_TYPES = 16
 _EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,255}$")
@@ -215,6 +222,17 @@ async def require_admin(
 
 
 AdminPrincipal = Annotated[Principal, Depends(require_admin)]
+
+
+def not_cross_site(request: Request) -> None:
+    """GET routes with side effects (audit event, heavy query): refuse a
+    request another site made the browser send (a link or a redirect carries
+    the SameSite=Lax cookie). ``Sec-Fetch-Site`` is set by browsers and cannot
+    be forged by a page; scripts send none, and the console's own download
+    link is ``same-origin`` (``none`` when the URL is typed or bookmarked)."""
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site in ("cross-site", "same-site"):
+        raise HTTPException(403, "Richiesta da un altro sito non consentita")
 
 
 # ---------------------------------------------------------------------------
@@ -905,7 +923,9 @@ def parse_date(raw: str | None) -> str | None:
             if parsed.tzinfo is None:
                 raise ValueError("no offset")
         return gui_queries.iso(parsed.astimezone(UTC).isoformat())
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
+        # OverflowError: a valid value near year 1 or 9999 whose UTC time
+        # falls outside the datetime range
         raise HTTPException(400, "Data non valida") from exc
 
 
@@ -993,16 +1013,48 @@ def _csv_cell(value: Any) -> Any:
     return value
 
 
-def _export_csv(rows: list[dict[str, Any]], columns: tuple[str, ...]) -> bytes:
+def _consume(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
+    """``rows`` in chunks of EXPORT_CHUNK_ROWS, in order, emptying the list
+    as it goes: a row streamed to the client is no longer held."""
+    rows.reverse()
+    while rows:
+        chunk = [rows.pop() for _ in range(min(EXPORT_CHUNK_ROWS, len(rows)))]
+        yield chunk
+
+
+def _export_csv(
+    rows: list[dict[str, Any]], columns: tuple[str, ...]
+) -> Iterator[bytes]:
+    # The body is streamed chunk by chunk: building it whole (StringIO, then
+    # BOM + text as one str, then its bytes) took 7-8 times its size.
+    yield "\ufeff".encode()
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\r\n")
     writer.writerow(columns)
-    for row in rows:
-        writer.writerow([_csv_cell(row.get(column)) for column in columns])
-    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+    for chunk in _consume(rows):
+        for row in chunk:
+            writer.writerow([_csv_cell(row.get(column)) for column in columns])
+        yield buffer.getvalue().encode("utf-8")
+        buffer.seek(0)
+        buffer.truncate()
+    tail = buffer.getvalue()
+    if tail:  # no rows: the header line only
+        yield tail.encode("utf-8")
 
 
-@api.get("/api/requests/export")
+def _export_json(meta: dict[str, Any], rows: list[dict[str, Any]]) -> Iterator[bytes]:
+    """``{**meta, "items": rows}`` as JSON, streamed like the CSV."""
+    head = json.dumps(meta, ensure_ascii=False)
+    yield (head[:-1] + (", " if meta else "") + '"items": [').encode("utf-8")
+    first = True
+    for chunk in _consume(rows):
+        text = ", ".join(json.dumps(item, ensure_ascii=False) for item in chunk)
+        yield (text if first else ", " + text).encode("utf-8")
+        first = False
+    yield b"]}"
+
+
+@api.get("/api/requests/export", dependencies=[Depends(not_cross_site)])
 def export_requests(
     filters: RequestFilters,
     principal: AdminPrincipal,
@@ -1031,23 +1083,24 @@ def export_requests(
     echoed = {name: value for name, value in filters.items() if value is not None}
     echoed.update({"sort": key, "order": direction})
     now = datetime.now(UTC)
+    count = len(rows)
+    body: Iterator[bytes]
     if fmt == "csv":
         body = _export_csv(rows, columns)
         media_type = "text/csv; charset=utf-8"
     else:
-        document = {
+        meta = {
             "generated_at": gui_queries.iso(now.isoformat()),
             "filters": echoed,
             "truncated": truncated,
-            "count": len(rows),
-            "items": rows,
+            "count": count,
         }
-        body = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        body = _export_json(meta, rows)
         media_type = "application/json"
     db.add_event(
         db.EventType.GUI_EXPORT,
         actor=principal.actor,
-        rows=len(rows),
+        rows=count,
         format=fmt,
         truncated=truncated,
         include_text=include_text,
@@ -1056,17 +1109,17 @@ def export_requests(
     logger.info(
         "%s exported %d request(s) as %s%s",
         principal.actor,
-        len(rows),
+        count,
         fmt,
         " (truncated)" if truncated else "",
     )
     filename = f"richieste-{now.strftime('%Y%m%d-%H%M%S')}.{fmt}"
-    return Response(
+    return StreamingResponse(
         body,
         media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Export-Rows": str(len(rows)),
+            "X-Export-Rows": str(count),
             "X-Export-Truncated": "true" if truncated else "false",
         },
     )
