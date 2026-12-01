@@ -1,0 +1,280 @@
+/*
+ * Panoramica (views/overview.js), scoped to the view root (.smr-overview).
+ * Tokens and Bootstrap variables only: no colour literals here (they live in
+ * the token blocks of app.css).
+ */
+
+.smr-overview p {
+  margin: 0;
+}
+
+.smr-overview .smr-overview-body {
+  margin-top: 1.5rem;
+}
+
+.smr-overview .smr-overview-body[aria-busy=true] {
+  cursor: progress;
+}
+
+.smr-overview .smr-overview-error .smr-error-state {
+  margin: 0 0 1.5rem;
+}
+
+.smr-overview .smr-overview-skeleton {
+  display: inline-block;
+  width: 4.5rem;
+  height: 1rem;
+  vertical-align: middle;
+}
+
+/* ------------------------------------------------------- window selector */
+.smr-overview .smr-window .btn {
+  min-width: 5.25rem;
+}
+
+.smr-overview .smr-window .btn[aria-pressed=true],
+.smr-overview .smr-window .btn[aria-pressed=true]:hover {
+  background: var(--smr-nav-active-bg);
+  border-color: var(--smr-accent);
+  color: var(--smr-accent);
+  font-weight: 600;
+  z-index: 1;
+}
+
+/* --------------------------------------------------------------- sections */
+.smr-overview .smr-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .25rem 1rem;
+  margin-bottom: .75rem;
+}
+
+.smr-overview .smr-section-title {
+  margin: 0 0 .75rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.smr-overview .smr-section-head .smr-section-title {
+  margin: 0;
+}
+
+.smr-overview .smr-kpi-period {
+  font-size: .8125rem;
+}
+
+.smr-overview .smr-card-description {
+  margin: -.5rem 0 .75rem;
+  font-size: .8125rem;
+}
+
+/* ---------------------------------------------------------- service strip */
+.smr-overview .smr-strip-card > .card-body {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+}
+
+.smr-overview .smr-strip-title {
+  margin: 0;
+  font-size: .8125rem;
+  font-weight: 600;
+  color: var(--smr-text-muted);
+}
+
+.smr-overview .smr-strip-title a {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+.smr-overview .smr-strip-link:hover {
+  border-color: var(--smr-accent);
+}
+
+.smr-overview .smr-strip-link:hover .smr-strip-title a,
+.smr-overview .smr-strip-title a:focus-visible {
+  color: var(--smr-accent);
+}
+
+/* the stretched link covers the card: the ring goes around the card */
+.smr-overview .smr-strip-title a:focus-visible {
+  outline: none;
+}
+
+.smr-overview .smr-strip-link:has(a:focus-visible) {
+  outline: 2px solid var(--smr-accent);
+  outline-offset: 2px;
+}
+
+.smr-overview .smr-strip-chevron {
+  font-size: .75em;
+}
+
+.smr-overview .smr-strip-body {
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+  min-width: 0;
+}
+
+.smr-overview .smr-strip-main {
+  min-width: 0;
+}
+
+/* the pill keeps its text in the card, also on phones */
+.smr-overview .smr-strip-card .smr-pill {
+  max-width: 100%;
+}
+
+.smr-overview .smr-strip-card .smr-pill .smr-pill-text {
+  position: static;
+  width: auto;
+  height: auto;
+  overflow: hidden;
+  clip: auto;
+  text-overflow: ellipsis;
+}
+
+.smr-overview .smr-strip-value {
+  font-size: .875rem;
+  color: var(--smr-text-muted);
+}
+
+.smr-overview .smr-strip-number {
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--smr-text);
+}
+
+.smr-overview .smr-strip-sub {
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+  overflow-wrap: anywhere;
+}
+
+/* -------------------------------------------------------------- attention */
+.smr-overview .smr-attention-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr));
+  gap: .5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.smr-overview .smr-attention-link {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  height: 100%;
+  padding: .5rem .75rem;
+  border: 1px solid var(--smr-border);
+  border-radius: var(--bs-border-radius);
+  background: var(--smr-surface-2);
+  color: var(--smr-text);
+  text-decoration: none;
+}
+
+.smr-overview .smr-attention-link:hover {
+  border-color: var(--smr-accent);
+  color: var(--smr-text);
+}
+
+.smr-overview .smr-attention-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.smr-overview .smr-attention-icon {
+  flex: none;
+}
+
+.smr-overview .smr-attention-chevron {
+  flex: none;
+  color: var(--smr-text-muted);
+  font-size: .75rem;
+}
+
+.smr-overview .smr-attention .smr-empty {
+  padding: 1rem;
+}
+
+.smr-overview .smr-attention .smr-empty-icon {
+  color: var(--bs-success-text-emphasis);
+}
+
+/* ------------------------------------------------------------------- KPIs */
+.smr-overview .smr-kpi .smr-kpi-label {
+  margin: 0;
+  font-weight: 500;
+}
+
+.smr-overview .smr-kpi-unit {
+  font-size: .875rem;
+  font-weight: 500;
+  color: var(--smr-text-muted);
+}
+
+.smr-overview .smr-delta.neutral {
+  color: var(--smr-text-muted);
+}
+
+/* ----------------------------------------------------------------- charts */
+.smr-overview .smr-chart-host {
+  min-width: 0;
+}
+
+.smr-overview .smr-chart-clickable {
+  cursor: pointer;
+}
+
+.smr-overview .smr-chart-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .25rem .5rem;
+  margin-top: .75rem;
+  font-size: .8125rem;
+}
+
+.smr-overview .smr-chart-links-label {
+  color: var(--smr-text-muted);
+}
+
+.smr-overview .smr-chart-links ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .375rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.smr-overview .smr-chart-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  padding: .1rem .5rem;
+  border: 1px solid var(--smr-border);
+  border-radius: var(--bs-border-radius-pill);
+  text-decoration: none;
+}
+
+.smr-overview .smr-chart-link:hover {
+  border-color: var(--smr-accent);
+}
+
+.smr-overview .smr-chart-link .bi {
+  font-size: .75em;
+}
+
+.smr-overview .smr-chart-table {
+  font-variant-numeric: tabular-nums;
+}
