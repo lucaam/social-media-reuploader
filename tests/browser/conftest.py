@@ -337,6 +337,10 @@ class Console:
         self.page.fill("#tokenInput", TOKEN)
         self.page.click("#tokenSubmit")
         expect(self.page.locator("#app")).to_be_visible(timeout=10000)
+        # the shell has loaded the worker summary (stable screenshots)
+        expect(self.page.locator("#workerPill[data-state]")).to_have_count(
+            1, timeout=10000
+        )
 
 
 def new_console(

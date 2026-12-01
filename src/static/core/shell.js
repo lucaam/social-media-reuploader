@@ -5,7 +5,7 @@
  */
 import * as api from './api.js'
 import { displayName, logout, showScreen } from './auth.js'
-import { h, icon, internalLink, refreshRelativeTimes } from './dom.js'
+import { announce, h, icon, internalLink, refreshRelativeTimes } from './dom.js'
 import { fmtAgo, fmtSeconds } from './format.js'
 import { AUTH_METHOD, LIVE_STATE, WORKER_STATE } from './labels.js'
 import { startLive, stopLive } from './live.js'
@@ -42,19 +42,20 @@ export function setBanner (id, o) {
     return
   }
   const tone = o.tone || 'info'
-  const banner = h('div', {
-    id,
-    class: ['smr-banner', 'tone-' + tone],
-    role: tone === 'danger' || tone === 'warning' ? 'alert' : 'status'
-  },
-  icon(BANNER_ICONS[tone] || 'info-circle', { class: 'smr-banner-icon' }),
-  h('div', { class: 'smr-banner-text', text: o.text }),
-  o.action ? h('div', { class: 'smr-banner-action' }, o.action) : null)
+  // No live role: a banner is announced once when it appears, not at every
+  // refresh of its text (the worker age changes every 15 s).
+  const banner = h('div', { id, class: ['smr-banner', 'tone-' + tone], data: { tone } },
+    icon(BANNER_ICONS[tone] || 'info-circle', { class: 'smr-banner-icon' }),
+    h('div', { class: 'smr-banner-text', text: o.text }),
+    o.action ? h('div', { class: 'smr-banner-action' }, o.action) : null)
   if (existing) {
     if (existing.textContent === banner.textContent && existing.className === banner.className) return
+    const announced = existing.dataset.tone === tone
     existing.replaceWith(banner)
+    if (!announced) announce(o.text)
   } else {
     container.append(banner)
+    announce(o.text)
   }
 }
 
@@ -158,10 +159,15 @@ function closeDrawer (navigating = false) {
 // ---------------------------------------------------------------------------
 // Pills and banners from the store
 // ---------------------------------------------------------------------------
+let lastWorkerState = null
+let lastLiveState = null
+
 function renderWorker (worker) {
   const pill = $('workerPill')
   const state = worker && Object.prototype.hasOwnProperty.call(WORKER_STATE, worker.state) ? worker.state : 'unknown'
   const meta = WORKER_STATE[state]
+  if (worker && lastWorkerState !== null && lastWorkerState !== state) announce(meta.label)
+  if (worker) lastWorkerState = state
   const last = worker && worker.heartbeat_at ? 'ultimo segnale ' + fmtAgo(worker.heartbeat_at) : 'nessun segnale'
   pill.className = 'smr-pill tone-' + meta.tone
   pill.dataset.state = state
@@ -192,6 +198,8 @@ function renderWorker (worker) {
 function renderLive (live) {
   const state = Object.prototype.hasOwnProperty.call(LIVE_STATE, live) ? live : 'connecting'
   const meta = LIVE_STATE[state]
+  if (lastLiveState === 'online' && state === 'offline') announce(meta.label)
+  lastLiveState = state
   const pill = $('livePill')
   pill.className = 'smr-pill tone-' + meta.tone
   pill.dataset.state = state
@@ -432,6 +440,14 @@ export function stopShell () {
   }
   disposeAll()
   navBadges.clear()
+  lastWorkerState = null
+  lastLiveState = null
+  for (const [id, text] of [['workerPill', 'Worker…'], ['livePill', 'Connessione…']]) {
+    const pill = $(id)
+    pill.className = 'smr-pill tone-secondary'
+    delete pill.dataset.state
+    pill.replaceChildren(h('span', { class: 'smr-pill-dot', aria: { hidden: 'true' } }), h('span', { class: 'smr-pill-text', text }))
+  }
   $('banners').replaceChildren()
   $('app').hidden = true
   store.reset(['publicConfig', 'me'])
