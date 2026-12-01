@@ -17,8 +17,13 @@ esterna.
   diventano un album.
 - **Foto e caroselli di Instagram**: i post di sole foto vengono pubblicati come
   foto, i caroselli come album con foto e video insieme.
-- **Limiti per chat** (rate limit, coda, duplicati) e **GUI di amministrazione**
-  (FastAPI) per vedere richieste, coda e limiti e per intervenire.
+- **Limiti per chat**: rate limit, coda e duplicati.
+- **GUI di amministrazione** (FastAPI, tema chiaro e scuro, usabile anche da
+  telefono): stato del servizio con grafici del periodo, coda in tempo reale,
+  ricerca, azioni di massa ed esportazione delle richieste, chat e limiti,
+  registro delle attività, utenti e sessioni. Nessuna risorsa esterna (CSP
+  `'self'` con Trusted Types) e sessioni lato server che scadono anche per
+  inattività.
 - Immagine Docker multi-arch (amd64/arm64) e chart Helm.
 
 Documentazione completa: <https://lucaam.github.io/social-media-reuploader/>
@@ -97,8 +102,8 @@ gruppi esistenti) oppure rendi il bot amministratore del gruppo.
   `watch?v=ID` sono lo stesso video) nella stessa chat entro
   `DUPLICATE_WINDOW_SECONDS` (90 minuti) non viene ripubblicato.
 - I link rifiutati non consumano quota e non bloccano gli altri link della chat.
-  Dalla GUI si possono azzerare i limiti di una chat e rimettere in coda le
-  richieste.
+  Dalla GUI si possono azzerare i limiti di una chat e rimettere in coda o
+  annullare le richieste, una alla volta o in blocco.
 - Contenuti che richiedono il login funzionano solo con un file di cookie
   (`YTDLP_COOKIES_PATH`, vedi [Deploy](docs/deploy.md#cookie-per-i-siti-con-login)).
   Instagram scarica i post pubblici anche senza, ma non quelli visibili solo da
@@ -134,7 +139,7 @@ python -m src.bot                     # bot: /health e /metrics su :8080
 # in un altro terminale
 export SECRET_KEY="$(openssl rand -hex 32)" ADMIN_TOKEN="$(openssl rand -hex 24)"
 export SESSION_COOKIE_SECURE=false
-uvicorn src.gui:app --host 127.0.0.1 --port 8081
+uvicorn src.gui:app --host 127.0.0.1 --port 8081 --no-server-header --ws-max-size 65536
 ```
 
 Bot e GUI devono usare lo stesso `REQUESTS_DB` (default `data/requests.db`
@@ -287,6 +292,7 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 | `ADMIN_TOKEN` | – | Token di accesso amministratore (login con token o header `Authorization: Bearer`). Necessario se OAuth non è configurato. |
 | `SESSION_COOKIE_SECURE` | `auto` | `auto`: il cookie di sessione è `Secure` quando la richiesta arriva in HTTPS (direttamente o da un reverse proxy fidato, vedi `FORWARDED_ALLOW_IPS`); `true`/`false` lo forzano. |
 | `SESSION_MAX_AGE_SECONDS` | `43200` (12 h) | Durata massima di una sessione della GUI (300-604800). |
+| `SESSION_IDLE_TIMEOUT_SECONDS` | `7200` (2 h) | Dopo quanto tempo senza attività una sessione della GUI scade (0 = mai; 300 fino a `SESSION_MAX_AGE_SECONDS`). |
 | `GUI_TRUSTED_ORIGINS` | – | Origin aggiuntive (separate da virgola, es. `https://admin.example.com`) accettate per le richieste che modificano dati e per il WebSocket, quando un proxy riscrive l'header `Host`. |
 | `OAUTH_CLIENT_ID` | – | Client ID OAuth2 / OpenID Connect. |
 | `OAUTH_CLIENT_SECRET` | – | Client secret OAuth2. |
@@ -296,7 +302,7 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 | `OAUTH_USERINFO_URL` | – | Endpoint userinfo. |
 | `OAUTH_JWKS_URI` | – | JWKS per verificare l'id_token, se non arriva dalla discovery. |
 | `OAUTH_SCOPE` | `openid profile email` | Scope richiesti al provider. |
-| `OAUTH_REDIRECT_URI` | derivato dalla richiesta | URL pubblico di callback, es. `https://admin.example.com/auth`: impostalo quando la GUI è dietro un reverse proxy. |
+| `OAUTH_REDIRECT_URI` | derivato dalla richiesta | URL pubblico di callback, es. `https://admin.example.com/auth`: impostalo quando la GUI è dietro un reverse proxy (senza, la console mostra un avviso di configurazione). |
 | `OAUTH_ADMIN_GROUPS` | – | Gruppi del provider (separati da virgola) i cui membri sono amministratori. |
 | `OAUTH_ISSUER` | – | `iss` atteso nell'id_token quando non si usa la discovery. |
 | `OAUTH_ASSUME_EMAIL_VERIFIED` | `false` | Il ruolo amministratore registrato nella GUI vale solo per e-mail con `email_verified=true`. Impostalo a `true` solo per provider che non inviano quel claim ma restituiscono esclusivamente e-mail verificate (es. GitHub). Non usarlo con Microsoft Entra ID, dove il claim `email` non è verificato: lì usa `OAUTH_ADMIN_GROUPS`. |
@@ -322,9 +328,12 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
   login. Esponila solo in HTTPS dietro un reverse proxy fidato da uvicorn
   (il cookie di sessione diventa `Secure` da solo; `SESSION_COOKIE_SECURE=true`
   lo forza); con OAuth imposta `OAUTH_REDIRECT_URI`. Le sessioni sono salvate
-  nel database: l'uscita e il pulsante "Termina" nella scheda Utenti le
-  chiudono davvero, anche se il cookie fosse stato copiato. Docker Compose
-  pubblica le porte solo su `127.0.0.1`.
+  nel database: l'uscita e il pulsante "Termina…" nella vista Accessi le
+  chiudono davvero, anche se il cookie fosse stato copiato, e una sessione
+  scade dopo `SESSION_IDLE_TIMEOUT_SECONDS` (2 ore) senza attività. Docker
+  Compose pubblica le porte solo su `127.0.0.1`. Header, limiti alle
+  richieste e flag di uvicorn sono descritti in
+  [Sicurezza della GUI](docs/deploy.md#sicurezza-della-gui).
 - **Health e metriche.** Il bot espone `/health` e `/metrics` (Prometheus) su
   `PORT` sia in polling sia in webhook; la GUI espone `/health`. Non pubblicare
   `/metrics` su Internet: in webhook instrada verso il bot solo `WEBHOOK_PATH`.
