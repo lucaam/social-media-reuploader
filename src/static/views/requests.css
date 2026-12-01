@@ -1,0 +1,341 @@
+/*
+ * Richieste (views/requests.js) and the pieces shared with Chat e limiti and
+ * the two drawers. Every rule is scoped to .smr-vr (the roots of these views
+ * and drawers): stylesheets are global once loaded, and the other views may
+ * use the same generic class names.
+ * Tokens and Bootstrap variables only: no colour literals here.
+ */
+
+/* ---------------------------------------------------------------- filters */
+.smr-vr .smr-filters {
+  margin-bottom: 1rem;
+}
+
+.smr-vr .smr-filters-toggle {
+  display: none;
+}
+
+.smr-vr .smr-filters-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+  gap: .75rem 1rem;
+  align-items: start;
+}
+
+.smr-vr .smr-filters-grid .smr-filter-q,
+.smr-vr .smr-filters-grid .smr-date-range {
+  grid-column: span 2;
+}
+
+.smr-vr .smr-filters-grid .smr-date-range-inputs > div {
+  flex: 1 1 8rem;
+}
+
+.smr-vr .smr-filters-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1.25rem;
+  margin-top: 1rem;
+  padding-top: .75rem;
+  border-top: 1px solid var(--smr-border);
+}
+
+.smr-vr .smr-filters-status-label,
+.smr-vr .smr-status-group-label,
+.smr-vr .smr-quick-label {
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+  font-weight: 600;
+}
+
+.smr-vr .smr-status-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .375rem .5rem;
+}
+
+.smr-vr .smr-filters-reset {
+  margin-left: auto;
+}
+
+/* --------------------------------------------------------------- toolbar */
+.smr-vr .smr-requests-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+  margin-bottom: .75rem;
+}
+
+.smr-vr .smr-quick-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem .75rem;
+}
+
+.smr-vr .smr-requests-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+
+.smr-vr .smr-live-pill-wrap {
+  display: flex;
+  justify-content: center;
+}
+
+.smr-vr .smr-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  margin: 0 0 .75rem;
+  padding: .3rem .9rem;
+  border: 1px solid var(--smr-accent);
+  border-radius: var(--bs-border-radius-pill);
+  background: var(--smr-nav-active-bg);
+  color: var(--smr-accent);
+  font-size: .875rem;
+  box-shadow: var(--smr-shadow-pop);
+}
+
+.smr-vr .smr-live-pill:hover {
+  background: var(--smr-surface-2);
+}
+
+/* -------------------------------------------------------------- the table */
+.smr-vr .smr-requests-card > .card-body {
+  padding: .5rem 1rem 1rem;
+}
+
+/* the visually hidden texts in the table must not overflow the page */
+.smr-vr .smr-table-wrap {
+  position: relative;
+}
+
+.smr-vr .smr-col-link {
+  min-width: 9.5rem;
+  max-width: 20rem;
+}
+
+.smr-vr .smr-col-size {
+  min-width: 5.5rem;
+}
+
+/* the chat type goes under the id */
+.smr-vr .smr-table td[data-col=chat] {
+  min-width: 5rem;
+}
+
+.smr-vr .smr-table td[data-col=chat] .smr-chat {
+  flex-wrap: wrap;
+  white-space: normal;
+}
+
+.smr-vr .smr-table td[data-col=chat] .smr-chat-type {
+  flex-basis: 100%;
+  margin-left: 0;
+}
+
+.smr-vr .smr-table td[data-col=error],
+.smr-vr .smr-table td[data-col=reason] {
+  min-width: 8rem;
+}
+
+/* long labels wrap (the status ones stay on one line, except the legacy) */
+.smr-vr .smr-table td[data-col=error] .smr-badge,
+.smr-vr .smr-table td[data-col=reason] .smr-badge,
+.smr-vr .smr-table td[data-col=status] .smr-badge[data-status=pending],
+.smr-vr .smr-table td[data-col=status] .smr-badge[data-status=unlimited] {
+  max-width: 12rem;
+  white-space: normal;
+  border-radius: var(--bs-border-radius);
+}
+
+.smr-vr .smr-link-cell {
+  min-width: 0;
+}
+
+.smr-vr .smr-cell-sub {
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+}
+
+.smr-vr .smr-cell-text {
+  /* width 0 + min-width 100%: never widens the column, ellipsis instead */
+  width: 0;
+  min-width: 100%;
+  overflow: hidden;
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.smr-vr .smr-time-cell {
+  white-space: nowrap;
+}
+
+.smr-vr .smr-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .375rem;
+}
+
+.smr-vr .smr-overlay-btn,
+.smr-vr .smr-row-actions .btn {
+  white-space: nowrap;
+}
+
+.smr-vr .smr-table-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+}
+
+.smr-vr .smr-table-footer > .smr-pager {
+  flex: 1 1 auto;
+}
+
+.smr-vr .smr-table-footer > .smr-page-size {
+  margin-top: .75rem;
+}
+
+.smr-vr .smr-blocked-badge {
+  white-space: normal;
+}
+
+/* desktop: the media type and the row actions are icons (the text is read
+   by screen readers and shown as a title); phones show the text */
+@media (min-width: 768px) {
+  .smr-vr .smr-requests-table .smr-media > span,
+  .smr-vr .smr-compact-btn .smr-btn-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .smr-vr .smr-row-actions {
+    flex-wrap: nowrap;
+  }
+}
+
+/* --------------------------------------------------------------- bulk bar */
+.smr-vr .smr-bulkbar-count {
+  font-weight: 600;
+}
+
+.smr-vr .smr-bulkbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-left: auto;
+}
+
+/* ------------------------------------------------------------ export menu */
+.smr-vr .smr-export-menu {
+  min-width: 16rem;
+}
+
+.smr-vr .smr-export-menu [role=menuitemcheckbox]::after {
+  content: none;
+}
+
+.smr-vr .smr-export-menu [role=menuitemcheckbox][aria-checked=true] {
+  color: var(--smr-text);
+  font-weight: 400;
+}
+
+.smr-vr .smr-export-menu .smr-check-icon {
+  color: var(--smr-accent);
+}
+
+.smr-vr .smr-menu-separator {
+  margin: .375rem 0;
+  border-top: 1px solid var(--smr-border);
+}
+
+.smr-vr .smr-export-note {
+  padding: .25rem .6rem 0;
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+}
+
+/* ------------------------------------------------------------------ phone */
+@media (max-width: 767.98px) {
+  .smr-vr .smr-filters-toggle {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .smr-vr .smr-filters:not(.smr-filters-open) .smr-filters-content {
+    display: none;
+  }
+
+  .smr-vr .smr-filters-content {
+    margin-top: .75rem;
+  }
+
+  .smr-vr .smr-filters-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .smr-vr .smr-filters-grid .smr-filter-q,
+  .smr-vr .smr-filters-grid .smr-date-range {
+    grid-column: auto;
+  }
+
+  .smr-vr .smr-filters-reset {
+    margin-left: 0;
+  }
+
+  .smr-vr .smr-requests-card > .card-body {
+    padding: .5rem;
+  }
+
+  /* a row is a card: the hover / selection shade the whole card */
+  .smr-vr .smr-table > tbody > tr > td {
+    box-shadow: none;
+    background: transparent;
+  }
+
+  .smr-vr .smr-table > tbody > tr.table-active {
+    border-color: var(--smr-accent);
+    background: var(--smr-nav-active-bg);
+  }
+
+  .smr-vr .smr-col-link {
+    max-width: none;
+  }
+
+  .smr-vr .smr-cell-text {
+    width: auto;
+    white-space: normal;
+  }
+
+  .smr-vr .smr-link-cell,
+  .smr-vr .smr-time-cell {
+    text-align: right;
+  }
+
+  .smr-vr .smr-row-actions {
+    justify-content: flex-start;
+  }
+
+  .smr-vr .smr-bulkbar {
+    bottom: .5rem;
+  }
+
+  .smr-vr .smr-bulkbar-actions {
+    margin-left: 0;
+  }
+}
