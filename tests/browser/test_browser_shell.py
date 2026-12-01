@@ -430,6 +430,47 @@ def test_global_search(console):
 # ---------------------------------------------------------------------------
 # 9. Phone layout
 # ---------------------------------------------------------------------------
+_OVERFLOW_JS = """
+() => {
+  const width = document.documentElement.clientWidth
+  const out = []
+  for (const el of document.querySelectorAll('.smr-topbar *')) {
+    const r = el.getBoundingClientRect()
+    if (r.width && r.right > width + 1) out.push(el.tagName + '#' + el.id + '.' + el.className + ' ' + Math.round(r.right))
+  }
+  return { scroll: document.documentElement.scrollWidth, width, out }
+}
+"""
+
+
+@pytest.mark.parametrize("width", [768, 800, 834, 900, 992, 1024])
+def test_no_page_overflow_at_tablet_widths(console_factory, width):
+    # between md and lg the top bar kept every text and the user menu was
+    # cut off (scrollWidth 831 at 768 px)
+    console = console_factory(viewport={"width": width, "height": 800})
+    page = console.page
+    page.evaluate(
+        "() => { document.getElementById('userMenuName').textContent = 'Amministratore (token di accesso)' }"
+    )
+    for route, view_id in (
+        ("#/overview", "overview"),
+        ("#/requests", "requests"),
+        ("#/chats", "chats"),
+    ):
+        console.open(route, view_id)
+        result = page.evaluate(_OVERFLOW_JS)
+        assert result["scroll"] <= result["width"] + 1, (route, result)
+        assert result["out"] == [], (route, result)
+        # the status words of the pills are not cut either
+        cut = page.evaluate(
+            "() => [...document.querySelectorAll('.smr-topbar .smr-pill-text')]"
+            ".filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent)"
+        )
+        assert cut == [], (route, cut)
+    if width == 768:
+        console.screenshot("topbar-tablet")
+
+
 def test_mobile_nav_drawer(mobile_console):
     console = mobile_console
     page = console.page
@@ -855,3 +896,117 @@ def test_automatic_reloads_do_not_keep_the_session_alive(console):
     page.wait_for_timeout(300)
     assert dashboards[0] is None, dashboards
     assert _last_seen() != seen
+
+
+# ---------------------------------------------------------------------------
+# Control boundaries have 3:1 contrast (WCAG 1.4.11)
+# ---------------------------------------------------------------------------
+_BORDER_CONTRAST_JS = """
+(selector) => {
+  const parse = (value) => {
+    const m = /rgba?\\(([^)]+)\\)/.exec(value || '')
+    if (!m) return null
+    const p = m[1].split(/[\\s,\\/]+/).filter(Boolean).map(Number)
+    return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }
+  }
+  const lum = (c) => {
+    const ch = [c.r, c.g, c.b].map((v) => {
+      const s = v / 255
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+    })
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+  }
+  const ratio = (a, b) => {
+    const x = lum(a)
+    const y = lum(b)
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+  }
+  const background = (node) => {
+    for (; node && node.nodeType === 1; node = node.parentElement) {
+      const bg = parse(getComputedStyle(node).backgroundColor)
+      if (bg && bg.a >= 1) return bg
+    }
+    return { r: 255, g: 255, b: 255, a: 1 }
+  }
+  const out = []
+  for (const el of document.querySelectorAll(selector)) {
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) continue
+    const border = parse(getComputedStyle(el).borderTopColor)
+    const outside = background(el.parentElement)
+    out.push({ el: el.outerHTML.slice(0, 80), ratio: ratio(border, outside) })
+  }
+  return out
+}
+"""
+# (disabled controls are exempt)
+CONTROLS = (
+    "input.form-control:enabled, select.form-select:enabled,"
+    " input.form-check-input:enabled:not(:checked),"
+    " .smr-chip[aria-pressed=false]:enabled, .page-link:enabled"
+)
+
+
+@pytest.mark.parametrize("route", ["#/requests", "#/chats", "#/activity"])
+def test_form_controls_have_visible_boundaries(themed_console, route):
+    console = themed_console
+    console.open(route, route[2:])
+    results = console.page.evaluate(_BORDER_CONTRAST_JS, CONTROLS)
+    assert results, "no control found"
+    low = [item for item in results if item["ratio"] < 3.0]
+    assert low == [], low
+
+
+# ---------------------------------------------------------------------------
+# Keyboard focus is visible on every button (WCAG 2.4.7)
+# ---------------------------------------------------------------------------
+_FOCUS_RING_JS = """
+() => {
+  const visible = (el) => {
+    const r = el.getBoundingClientRect()
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden'
+  }
+  const missing = []
+  for (const el of document.querySelectorAll('button.btn, a.btn')) {
+    if (!visible(el) || el.disabled) continue
+    el.focus()
+    if (document.activeElement !== el) continue
+    const style = getComputedStyle(el)
+    const outline = style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) >= 1
+    const shadow = style.boxShadow && style.boxShadow !== 'none'
+    if (!el.matches(':focus-visible') || !(outline || shadow)) {
+      missing.push((el.id ? '#' + el.id : el.className) + ' ' + (el.getAttribute('aria-label') || el.textContent.trim()).slice(0, 30))
+    }
+  }
+  document.activeElement.blur()
+  return missing
+}
+"""
+
+
+def test_every_button_shows_the_keyboard_focus(themed_console):
+    console = themed_console
+    page = console.page
+    console.open("#/overview", "overview")
+    page.locator("#globalSearchInput").focus()
+    page.keyboard.press("Tab")  # keyboard modality: focus() is focus-visible
+    for selector in ("#refreshBtn", "#userMenuBtn", "#sidebarCollapse"):
+        page.locator(selector).focus()
+        style = page.locator(selector).evaluate(
+            "(el) => [getComputedStyle(el).outlineStyle, getComputedStyle(el).outlineWidth]"
+        )
+        assert style == ["solid", "2px"], (selector, style)
+    assert page.evaluate(_FOCUS_RING_JS) == []
+    # the drawers' close button
+    request_id = next(iter(console.server.seed.requests.values()))
+    console.goto(f"#/overview?request={request_id}")
+    console.wait_overlay("request")
+    page.keyboard.press("Tab")
+    assert page.evaluate(_FOCUS_RING_JS) == []
+    page.keyboard.press("Escape")
+    # phones: the menu drawer
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.locator("#navToggle").click()
+    expect(page.locator("#navDrawerClose")).to_be_visible()
+    page.keyboard.press("Tab")
+    assert page.evaluate(_FOCUS_RING_JS) == []
