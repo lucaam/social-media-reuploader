@@ -3,7 +3,7 @@
  * drawer: unblock one chat / every chat (with the optional requeue of the
  * latest refusals) and cancel the queue of a chat.
  */
-import { cancelSummary, runAction } from '../core/actions.js'
+import { cancelSummary, requeuedText, runAction } from '../core/actions.js'
 import { get, post } from '../core/api.js'
 import { chooseDialog, confirmDialog } from '../core/dialog.js'
 import { h } from '../core/dom.js'
@@ -35,10 +35,13 @@ function dialogMessage (lead, maxAge) {
     maxAge === 0 ? h('p', { class: 'smr-dialog-message mt-2 text-body-secondary', text: DISABLED_TEXT }) : null)
 }
 
+// The server requeues the latest refusal of every link (of the chat, or of
+// every chat): say so, an operator expecting one retry got several.
 function requeueDescription (all, maxAge) {
-  const which = all ? "l'ultima richiesta rifiutata di ogni link" : "l'ultima richiesta rifiutata"
-  const age = typeof maxAge === 'number' ? ', se non è più vecchia di ' + fmtWindow(maxAge) : ' recente'
-  return 'Rimette in coda anche ' + which + age + ' (solo se il link non è stato inviato di nuovo nel frattempo).'
+  const scope = all ? 'di ogni chat' : 'della chat'
+  const age = typeof maxAge === 'number' ? ', se non è più vecchia di ' + fmtWindow(maxAge) : ', se è recente'
+  return 'Rimette in coda anche le richieste rifiutate dai limiti ' + scope + ', una per link: la più recente' + age +
+    ' (solo se il link non è stato inviato di nuovo nel frattempo).'
 }
 
 function choices (all, maxAge) {
@@ -54,9 +57,8 @@ function choices (all, maxAge) {
   return list
 }
 
-function requeuedText (result) {
-  const n = Array.isArray(result && result.requeued) ? result.requeued.length : 0
-  return 'rimesse in coda ' + fmtNumber(n)
+function requeuedOf (result) {
+  return requeuedText(Array.isArray(result && result.requeued) ? result.requeued.length : 0)
 }
 
 /**
@@ -74,7 +76,7 @@ export async function unlimitChat (chatId, opts) {
   if (!choice) return undefined
   const requeue = choice === 'requeue'
   return runAction(o.button || null, () => post('api/rate_limits/unlimit', { chat_id: Number(chatId), requeue }), {
-    success: (result) => 'Chat sbloccata' + (requeue ? ' · ' + requeuedText(result) : ''),
+    success: (result) => 'Chat sbloccata' + (requeue ? ' · ' + requeuedOf(result) : ''),
     busyText: 'Sblocco della chat in corso'
   })
 }
@@ -93,7 +95,7 @@ export async function unlimitAll (opts) {
   return runAction(o.button || null, () => post('api/rate_limits/unlimit_all', { requeue }), {
     success: (result) => {
       const n = Number(result && result.chats) || 0
-      return (n === 1 ? '1 chat sbloccata' : fmtNumber(n) + ' chat sbloccate') + (requeue ? ' · ' + requeuedText(result) : '')
+      return (n === 1 ? '1 chat sbloccata' : fmtNumber(n) + ' chat sbloccate') + (requeue ? ' · ' + requeuedOf(result) : '')
     },
     busyText: 'Sblocco delle chat in corso'
   })

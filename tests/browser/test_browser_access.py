@@ -289,6 +289,24 @@ def test_add_a_user(console, api):
     expect(email).to_have_attribute("maxlength", "320")
     expect(box.get_by_label("Utente", exact=True)).to_be_checked()
     expect(box).to_contain_text("Può accedere con OAuth ma non amministra la console.")
+    # empty: our own feedback only, not the browser's bubble on top of it
+    # (reportValidity() shows it; checkValidity() does not)
+    page.evaluate("""() => {
+          window.__bubbles = 0
+          const native = HTMLFormElement.prototype.reportValidity
+          HTMLFormElement.prototype.reportValidity = function () {
+            window.__bubbles += 1
+            return native.call(this)
+          }
+          for (const el of document.querySelectorAll('dialog.smr-dialog input')) {
+            el.reportValidity = () => { window.__bubbles += 1; return el.checkValidity() }
+          }
+        }""")
+    box.get_by_role("button", name="Aggiungi").click()
+    expect(email).to_have_attribute("aria-invalid", "true")
+    expect(box.locator(".invalid-feedback")).to_have_text("Inserisci l'e-mail")
+    expect(email).to_be_focused()
+    assert page.evaluate("() => window.__bubbles") == 0
     # invalid e-mail: inline validation, nothing sent
     email.fill("non-una-mail")
     box.get_by_role("button", name="Aggiungi").click()

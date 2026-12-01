@@ -138,7 +138,8 @@ def test_a_rate_limited_request_offers_to_unblock_the_chat(console, api):
     expect(dialog.locator("h2")).to_have_text("Sbloccare la chat?")
     expect(dialog).to_contain_text(f"La chat {group} riparte da zero")
     expect(dialog).to_contain_text(
-        "l'ultima richiesta rifiutata, se non è più vecchia di 1 giorno"
+        "le richieste rifiutate dai limiti della chat, una per link: la più recente,"
+        " se non è più vecchia di 1 giorno"
     )
     buttons = dialog.locator(".smr-dialog-footer > button")
     expect(buttons).to_have_text(
@@ -223,7 +224,9 @@ def test_requeue_from_the_footer(console, api):
     footer = drawer(page).locator(".smr-drawer-footer")
     expect(footer.get_by_role("button", name="Annulla richiesta")).to_have_count(0)
     footer.get_by_role("button", name="Rimetti in coda").click()
-    expect(page.locator("#toasts .smr-toast")).to_have_text("Rimesse in coda 1")
+    expect(page.locator("#toasts .smr-toast")).to_have_text(
+        "1 richiesta rimessa in coda"
+    )
     assert status_of(api, target) == "queued"
     expect(page_title(page).locator("[data-status]")).to_have_text("In coda")
     expect(footer.get_by_role("button", name="Annulla richiesta")).to_be_visible()
@@ -247,7 +250,7 @@ def test_cancelling_a_queued_request_asks_first(console, api):
     dialog = page.locator("dialog.smr-dialog")
     expect(dialog.locator("h2")).to_have_text(f"Annullare la richiesta #{target}?")
     buttons = dialog.locator(".smr-dialog-footer > button")
-    expect(buttons).to_have_text(["Annulla", "Annulla la richiesta"])
+    expect(buttons).to_have_text(["Indietro", "Annulla la richiesta"])
     expect(buttons.first).to_be_focused()
     page.keyboard.press("Enter")  # Enter on the focused cancel button: nothing happens
     expect(dialog).to_have_count(0)

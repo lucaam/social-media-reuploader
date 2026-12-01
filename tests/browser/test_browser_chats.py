@@ -176,7 +176,8 @@ def test_unblock_one_chat_then_requeue_its_refusals(console, api):
     dialog = page.locator("dialog.smr-dialog")
     expect(dialog.locator("h2")).to_have_text("Sbloccare la chat?")
     expect(dialog).to_contain_text(
-        "l'ultima richiesta rifiutata, se non è più vecchia di 1 giorno"
+        "le richieste rifiutate dai limiti della chat, una per link: la più recente,"
+        " se non è più vecchia di 1 giorno"
     )
     buttons = dialog.locator(".smr-dialog-footer > button")
     expect(buttons).to_have_text(
@@ -209,9 +210,11 @@ def test_unblock_one_chat_then_requeue_its_refusals(console, api):
     expect(page.locator(NAV_BADGE)).to_have_text("1")
     row.get_by_role("button", name=f"Sblocca la chat {group}").click()
     dialog.get_by_role("button", name="Sblocca e rimetti in coda").click()
-    toast = page.locator("#toasts .smr-toast").filter(has_text="rimesse in coda")
+    toast = page.locator("#toasts .smr-toast").filter(has_text="rimess")
     expect(toast).to_have_text(
-        re.compile(r"^Chat sbloccata · rimesse in coda [1-9]\d*$")
+        re.compile(
+            r"^Chat sbloccata · (1 richiesta rimessa|[2-9]\d* richieste rimesse) in coda$"
+        )
     )
     assert blocked(api, group) is False
     assert (
@@ -230,7 +233,8 @@ def test_unblock_every_chat(console, api):
     dialog = page.locator("dialog.smr-dialog")
     expect(dialog.locator("h2")).to_have_text("Sbloccare tutte le chat?")
     expect(dialog).to_contain_text(
-        "l'ultima richiesta rifiutata di ogni link, se non è più vecchia di 1 giorno"
+        "le richieste rifiutate dai limiti di ogni chat, una per link: la più recente,"
+        " se non è più vecchia di 1 giorno"
     )
     expect(dialog.locator(".smr-dialog-footer > button").first).to_be_focused()
     page.keyboard.press("Escape")
@@ -330,7 +334,9 @@ def test_recent_refusals_have_their_own_pager(console, api):
     page.get_by_role(
         "button", name=f"Rimetti in coda la richiesta {target}", exact=True
     ).click()
-    expect(page.locator("#toasts .smr-toast")).to_have_text("Rimesse in coda 1")
+    expect(page.locator("#toasts .smr-toast")).to_have_text(
+        "1 richiesta rimessa in coda"
+    )
     assert api.get(f"/api/requests/{target}").json()["status"] == "queued"
 
 

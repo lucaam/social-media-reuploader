@@ -339,7 +339,9 @@ def test_bulk_requeue_of_two_failed_rows(console, api):
     expect(bulkbar).to_contain_text("2 selezionate")
     expect(bulkbar.get_by_role("button", name="Annulla (0)")).to_be_disabled()
     bulkbar.get_by_role("button", name="Rimetti in coda (2)").click()
-    expect(page.locator("#toasts .smr-toast")).to_have_text("Rimesse in coda 2")
+    expect(page.locator("#toasts .smr-toast")).to_have_text(
+        "2 richieste rimesse in coda"
+    )
     assert status_of(api, first) == "queued"
     assert status_of(api, second) == "queued"
     expect(bulkbar).to_be_hidden()
@@ -362,7 +364,7 @@ def test_bulk_cancel_of_queued_rows(console, api):
     dialog = page.locator("dialog.smr-dialog")
     expect(dialog).to_contain_text(f"Annullare {len(queued)} richieste?")
     buttons = dialog.locator(".smr-dialog-footer > button")
-    expect(buttons).to_have_text(["Annulla", "Annulla le richieste"])
+    expect(buttons).to_have_text(["Indietro", "Annulla le richieste"])
     expect(buttons.first).to_be_focused()
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
@@ -403,7 +405,9 @@ def test_requeue_every_filtered_request(console, api):
 
     button.click()
     dialog.get_by_role("button", name="Rimetti in coda").click()
-    expect(page.locator("#toasts .smr-toast")).to_have_text(f"Rimesse in coda {failed}")
+    expect(page.locator("#toasts .smr-toast")).to_have_text(
+        f"{failed} richieste rimesse in coda"
+    )
     assert api_page(api, status="failed")["total"] == 0
     expect(button).to_be_hidden()
 

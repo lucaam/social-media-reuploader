@@ -298,3 +298,10 @@ export function announce (text) {
   node.textContent = ''
   setTimeout(() => { node.textContent = String(text) }, 50)
 }
+
+/** Empty #announcer if it still reads `text` (an announcement now outdated). */
+export function clearAnnouncement (text) {
+  const node = document.getElementById('announcer')
+  if (!node) return
+  setTimeout(() => { if (node.textContent === String(text)) node.textContent = '' }, 100)
+}

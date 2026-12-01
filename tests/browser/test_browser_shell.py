@@ -787,7 +787,7 @@ def test_view_contract(themed_console):
     dialog = page.locator("dialog.smr-dialog")
     expect(dialog).to_be_visible()
     footer = dialog.locator(".smr-dialog-footer > button")
-    expect(footer).to_have_text(["Annulla", "Annulla tutto"])
+    expect(footer).to_have_text(["Indietro", "Annulla tutto"])
     expect(footer.first).to_be_focused()
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)

@@ -246,7 +246,7 @@ def test_cancel_one_request(console, api):
         f"Annullare la richiesta #{target}?"
     )
     footer = dialog(page).locator(".smr-dialog-footer > button")
-    expect(footer).to_have_text(["Annulla", "Annulla la richiesta"])
+    expect(footer).to_have_text(["Indietro", "Annulla la richiesta"])
     expect(footer.first).to_be_focused()
     page.keyboard.press("Escape")
     expect(dialog(page)).to_have_count(0)
@@ -254,7 +254,7 @@ def test_cancel_one_request(console, api):
     assert status_of(api, target) == "queued"
     # the cancel button of the dialog changes nothing either
     cancel.click()
-    dialog(page).get_by_role("button", name="Annulla", exact=True).click()
+    dialog(page).get_by_role("button", name="Indietro", exact=True).click()
     expect(dialog(page)).to_have_count(0)
     assert status_of(api, target) == "queued"
 
@@ -346,7 +346,7 @@ def test_cancel_the_whole_queue_then_the_empty_states(console, api):
         "3 richieste in coda o differite verranno annullate."
     )
     footer = dialog(page).locator(".smr-dialog-footer > button")
-    expect(footer).to_have_text(["Annulla", "Annulla la coda"])
+    expect(footer).to_have_text(["Indietro", "Annulla la coda"])
     expect(footer.first).to_be_focused()
     page.keyboard.press("Escape")
     for role in ("queued_private", "queued_channel", "deferred"):
@@ -374,7 +374,7 @@ def test_requeue_one_row_and_the_rows_shown(console, api):
     row(view, "retryable", target).get_by_role(
         "button", name=f"Rimetti in coda la richiesta #{target}"
     ).click()
-    expect(toast(page)).to_have_text("Rimesse in coda 1")
+    expect(toast(page)).to_have_text("1 richiesta rimessa in coda")
     assert status_of(api, target) == "queued"
     expect(row(view, "retryable", target)).to_have_count(0)
     expect(row(view, "queued", target)).to_have_count(1)
@@ -400,7 +400,7 @@ def test_requeue_one_row_and_the_rows_shown(console, api):
 
     header.click()
     footer.last.click()
-    expect(toast(page)).to_have_text("Rimesse in coda 20")
+    expect(toast(page)).to_have_text("20 richieste rimesse in coda")
     assert all(status_of(api, request_id) == "queued" for request_id in shown)
     # the two oldest failures are left
     expect(retry.locator("tbody tr[data-key]")).to_have_count(2)

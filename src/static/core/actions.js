@@ -3,7 +3,7 @@
  * double submit), success and failure toasted, then re-enabled. The view
  * reloads its resources itself after runAction() resolves.
  */
-import { announce } from './dom.js'
+import { announce, clearAnnouncement } from './dom.js'
 import { fmtNumber } from './format.js'
 import { toast } from './toast.js'
 
@@ -35,6 +35,8 @@ export async function runAction (button, fn, opts) {
     if (!error || error.name !== 'ApiError') console.warn('Action failed', error)
     return undefined
   } finally {
+    // the toast says how it went: the "... in corso" text must not stay
+    if (o.busyText) clearAnnouncement(o.busyText)
     if (button) {
       delete button.dataset.busy
       button.disabled = false
@@ -50,15 +52,27 @@ function count (value) {
   return Number.isFinite(n) ? n : 0
 }
 
+/** "1 richiesta rimessa in coda" / "5 richieste rimesse in coda" / "Nessuna ...". */
+export function requeuedText (n) {
+  if (!n) return 'nessuna richiesta rimessa in coda'
+  return n === 1 ? '1 richiesta rimessa in coda' : fmtNumber(n) + ' richieste rimesse in coda'
+}
+
+function skippedText (n) {
+  return (n === 1 ? '1 saltata' : fmtNumber(n) + ' saltate') + ' (già in coda o già consegnate)'
+}
+
+function capitalized (text) {
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+
 /** Toast text of POST api/requests/requeue (and the unlimit requeues). */
 export function requeueSummary (res) {
   const requeued = count(res && res.requeued)
   const skipped = count(res && res.skipped)
-  const reason = ' (già in coda o già consegnate)'
-  if (requeued && skipped) return 'Rimesse in coda ' + fmtNumber(requeued) + ', saltate ' + fmtNumber(skipped) + reason
-  if (requeued) return 'Rimesse in coda ' + fmtNumber(requeued)
-  if (skipped) return 'Nessuna richiesta rimessa in coda: ' + fmtNumber(skipped) + ' saltate' + reason
-  return 'Nessuna richiesta rimessa in coda'
+  if (requeued && skipped) return requeuedText(requeued) + ', ' + skippedText(skipped)
+  if (skipped) return 'Nessuna richiesta rimessa in coda: ' + skippedText(skipped)
+  return capitalized(requeuedText(requeued))
 }
 
 /** Toast text of POST api/requests/cancel and api/queue/cancel. */
