@@ -30,6 +30,41 @@ REQUESTS_DB=/tmp/smr-tests/requests.db python -m pytest -q
   crea uno proprio; la variabile evita di toccare `data/requests.db`).
 - I test dei media usano ffmpeg/ffprobe del `PATH`.
 
+### Test della GUI nel browser
+
+I test in `tests/browser/` (marcatore `browser`) aprono la console in Chromium
+con Playwright, contro un server uvicorn vero su un database di prova
+(`tests/browser/seed.py`), nei temi chiaro e scuro e con lo schermo di un
+telefono. Qualsiasi errore nella console del browser, violazione della CSP o
+richiesta verso altri siti fa fallire il test.
+
+```bash
+pip install -r requirements-browser.txt
+python -m playwright install chromium            # una volta
+REQUESTS_DB=/tmp/smr-tests/requests.db python -m pytest -q -m browser tests/browser
+SMR_BROWSER_TESTS=0 python -m pytest -q          # tutto tranne i test nel browser
+```
+
+- Senza Playwright (o senza Chromium) i test vengono saltati;
+  `SMR_BROWSER_TESTS=required` (usato dalla CI, job "GUI browser tests") li
+  fa invece fallire.
+- Gli screenshot finiscono in `${SMR_SCREENSHOTS_DIR:-/tmp/smr-gui-screenshots}`
+  (nella CI: l'artefatto `gui-screenshots`).
+- Nei test si aspetta con `expect(locator)`: `page.wait_for_function` richiede
+  `unsafe-eval`, che la CSP blocca.
+
+### File di terze parti della GUI
+
+Bootstrap, Bootstrap Icons e Chart.js sono copie esatte dei pacchetti npm in
+`src/static/vendor/` (versioni e hash in `manifest.json`):
+
+```bash
+python scripts/vendor_assets.py check            # i file corrispondono al manifest
+python scripts/vendor_assets.py update --latest  # aggiorna (rete), poi i test nel browser
+```
+
+Dettagli in `src/static/vendor/README.md`.
+
 Lint (gli stessi controlli della CI):
 
 ```bash

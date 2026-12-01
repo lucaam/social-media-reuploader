@@ -1,0 +1,256 @@
+/*
+ * Coda (views/queue.js), scoped to the view root (.smr-queue). Tokens and
+ * Bootstrap variables only: no colour literals here (they live in the token
+ * blocks of app.css).
+ */
+
+.smr-queue p {
+  margin: 0;
+}
+
+.smr-queue .smr-queue-error .smr-error-state {
+  margin: 0 0 1.5rem;
+}
+
+.smr-queue .smr-queue-body[aria-busy=true] .smr-running-list {
+  opacity: .7;
+}
+
+/* ------------------------------------------------------------ card heads */
+.smr-queue .smr-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .5rem 1rem;
+  margin-bottom: .75rem;
+}
+
+.smr-queue .smr-card-head .smr-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .375rem;
+  margin: 0;
+}
+
+.smr-queue .smr-card-description {
+  margin-top: .125rem;
+  font-size: .8125rem;
+}
+
+.smr-queue .smr-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+
+.smr-queue .smr-card-actions:empty {
+  display: none;
+}
+
+.smr-queue .smr-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.smr-queue .smr-queue-pending > .card + .card {
+  margin-top: 1rem;
+}
+
+.smr-queue .smr-table-note {
+  margin-top: .5rem;
+  font-size: .8125rem;
+}
+
+/* ---------------------------------------------------------------- worker */
+.smr-queue .smr-worker-dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(8rem, 100%), 1fr));
+  gap: .75rem 1rem;
+  margin: 0;
+  font-size: .875rem;
+}
+
+.smr-queue .smr-worker-item {
+  min-width: 0;
+}
+
+.smr-queue .smr-worker-dl dt {
+  margin-bottom: .125rem;
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+  font-weight: 500;
+}
+
+.smr-queue .smr-worker-dl dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+
+/* --------------------------------------------------------------- running */
+.smr-queue .smr-running-list {
+  display: flex;
+  flex-direction: column;
+  gap: .75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.smr-queue .smr-running-item {
+  padding: .75rem;
+  border: 1px solid var(--smr-border);
+  border-radius: var(--bs-border-radius);
+  background: var(--smr-surface-2);
+}
+
+.smr-queue .smr-running-head,
+.smr-queue .smr-running-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .375rem .75rem;
+}
+
+.smr-queue .smr-running-meta {
+  margin: .5rem 0 .75rem;
+  font-size: .875rem;
+}
+
+.smr-queue .smr-running-url {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.smr-queue .smr-running-time {
+  color: var(--smr-text-muted);
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.smr-queue .smr-running-actions {
+  margin-left: auto;
+}
+
+.smr-queue .smr-running-empty .smr-empty,
+.smr-queue .smr-running-loading {
+  padding: 1.5rem 1rem;
+}
+
+/* --------------------------------------------------------------- stepper */
+.smr-queue .smr-queue-stepper > li {
+  display: flex;
+  align-items: center;
+  gap: .375rem;
+  min-width: 0;
+  background: var(--smr-surface);
+}
+
+.smr-queue .smr-queue-stepper > li.done .smr-step-icon {
+  color: var(--bs-success-text-emphasis);
+}
+
+.smr-queue .smr-queue-stepper > li[aria-current=step] .smr-step-icon {
+  color: var(--smr-accent);
+}
+
+.smr-queue .smr-step-label {
+  min-width: 0;
+  hyphens: auto;
+}
+
+.smr-queue .smr-step-note {
+  margin-top: .375rem;
+  font-size: .8125rem;
+}
+
+/* ---------------------------------------------------------------- tables */
+.smr-queue .smr-col-position {
+  width: 6rem;
+}
+
+.smr-queue .smr-position {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.smr-queue .smr-table td[data-col=created],
+.smr-queue .smr-table td[data-col=not_before],
+.smr-queue .smr-table td[data-col=when],
+.smr-queue .smr-table td[data-col=status],
+.smr-queue .smr-table td[data-col=chat] {
+  white-space: nowrap;
+}
+
+.smr-queue .smr-table td[data-col=url] .smr-external {
+  max-width: 18rem;
+}
+
+.smr-queue [data-section=retryable] .smr-table td[data-col=url] .smr-external {
+  max-width: 12rem;
+}
+
+.smr-queue .smr-table td[data-col=url] .smr-external-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* long error labels wrap inside their badge instead of squeezing the link */
+.smr-queue .smr-table td[data-col=error] .smr-badge {
+  max-width: 12rem;
+  border-radius: var(--bs-border-radius);
+  white-space: normal;
+}
+
+.smr-queue .smr-row-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: .375rem;
+}
+
+.smr-queue .smr-row-actions .btn {
+  white-space: nowrap;
+}
+
+.smr-queue .smr-bulkbar-text {
+  font-weight: 600;
+}
+
+.smr-queue .smr-bulkbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-left: auto;
+}
+
+@media (max-width: 767.98px) {
+  .smr-queue .smr-row-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .smr-queue .smr-table td[data-col] {
+    white-space: normal;
+  }
+
+  .smr-queue .smr-col-position {
+    width: auto;
+  }
+
+  .smr-queue .smr-table td[data-col=url] .smr-external {
+    max-width: 75%;
+  }
+
+  .smr-queue .smr-running-actions,
+  .smr-queue .smr-bulkbar-actions {
+    margin-left: 0;
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "packages": [
+    {
+      "files": [
+        {
+          "from": "dist/css/bootstrap.min.css",
+          "sha384": "yEPZ7jP9S0QKiUQ0m3jjsO4ProIW7wvR9gXkI7JOGa2XVsw53Yke2bsdkBbjmmiX",
+          "to": "bootstrap/bootstrap.min.css"
+        },
+        {
+          "from": "LICENSE",
+          "sha384": "jF5oIVl/s7dvYo24/ERvS7DBdto0tYPzJetZKDxM8O41LgwS9jpWsVEeIDmsSlq9",
+          "to": "bootstrap/LICENSE"
+        }
+      ],
+      "license": "MIT",
+      "name": "bootstrap",
+      "source": "npm",
+      "version": "5.3.9"
+    },
+    {
+      "files": [
+        {
+          "from": "font/bootstrap-icons.min.css",
+          "sha384": "nWN3KqaaVcbEsCjLSV+2jMjh62Iny/+mN3srM8TZeM8N6aj7eDl5wwYggjAJ4/sJ",
+          "to": "bootstrap-icons/bootstrap-icons.min.css"
+        },
+        {
+          "from": "font/fonts/bootstrap-icons.woff2",
+          "sha384": "3244+MXg/RYJtpyex6rHizzzKnMvpfOn/NclFlkM8AIgKtYHT8CLQEJx6xyDFEpr",
+          "to": "bootstrap-icons/fonts/bootstrap-icons.woff2"
+        },
+        {
+          "from": "LICENSE",
+          "sha384": "LfT9QJSWg5rdFgGpoZQZYmAgmK8qoIufiu7WaZdEtHliNaP0yBEkDhBsr0PFCk4S",
+          "to": "bootstrap-icons/LICENSE"
+        }
+      ],
+      "license": "MIT",
+      "name": "bootstrap-icons",
+      "source": "npm",
+      "version": "1.13.2"
+    },
+    {
+      "files": [
+        {
+          "from": "dist/chart.umd.min.js",
+          "sha384": "wFIO1nJgUOP2XDesMi2Xqyej8+jLnzOfBrJbdvz7Pp+UI88xOiL08fKFupi2KqR0",
+          "to": "chart.js/chart.umd.min.js"
+        },
+        {
+          "from": "LICENSE.md",
+          "sha384": "OkVNKEzJVHeD+74l3M5PpGUZo41MILTzZ1HFy8WjsWiTBQKiieUUB7mWw69IBHFS",
+          "to": "chart.js/LICENSE.md"
+        }
+      ],
+      "license": "MIT",
+      "name": "chart.js",
+      "source": "npm",
+      "version": "4.6.2"
+    }
+  ]
+}

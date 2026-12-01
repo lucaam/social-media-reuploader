@@ -90,6 +90,11 @@ spec:
             - --proxy-headers
             - --forwarded-allow-ips
             - {{ .Values.gui.forwardedAllowIps | default "127.0.0.1" | quote }}
+            # No "server: uvicorn" header; WebSocket frames up to 64 KiB (the
+            # console only receives on it).
+            - --no-server-header
+            - --ws-max-size
+            - "65536"
             {{- range .Values.gui.extraArgs }}
             - {{ . | toString | quote }}
             {{- end }}

@@ -11,7 +11,7 @@ il filesystem root in sola lettura: le uniche cartelle scritte sono `/app/data`
 | Processo | Comando | Porta |
 |---|---|---|
 | bot | `python -m src.bot` (default dell'immagine) | `PORT`, default 8080: `/health`, `/metrics`, in webhook `WEBHOOK_PATH` |
-| GUI | `uvicorn src.gui:app --host 0.0.0.0 --port 8081` | 8081: GUI e `/health` |
+| GUI | `uvicorn src.gui:app --host 0.0.0.0 --port 8081 --no-server-header --ws-max-size 65536` | 8081: GUI e `/health` |
 
 Regole valide per ogni deploy:
 
@@ -23,7 +23,8 @@ Regole valide per ogni deploy:
    sta su NFS/SMB imposta `SQLITE_JOURNAL_MODE=delete` (rollback journal); un
    database già in WAL passa al rollback journal appena nessun'altra
    connessione è aperta.
-3. **La GUI va protetta**: `SECRET_KEY` robusta, `ADMIN_TOKEN` o OAuth, HTTPS.
+3. **La GUI va protetta**: `SECRET_KEY` robusta, `ADMIN_TOKEN` o OAuth, HTTPS
+   (il resto lo fa la GUI: vedi [Sicurezza della GUI](#sicurezza-della-gui)).
 
 ## Docker
 
@@ -41,10 +42,12 @@ docker run -d --name smr-gui --restart unless-stopped \
   -v smr-data:/app/data \
   -p 127.0.0.1:8081:8081 \
   ghcr.io/lucaam/social-media-reuploader:latest \
-  uvicorn src.gui:app --host 0.0.0.0 --port 8081
+  uvicorn src.gui:app --host 0.0.0.0 --port 8081 --no-server-header --ws-max-size 65536
 ```
 
 `PORT=8081` serve solo all'HEALTHCHECK dell'immagine, che controlla `$PORT`.
+I due flag finali tolgono l'header `server` e limitano i messaggi WebSocket a
+64 KiB (vedi [Flag di uvicorn](#flag-di-uvicorn)).
 Per una versione precisa sostituisci `latest` con il numero di release.
 
 `--stop-timeout 75`: allo stop Docker manda SIGTERM e, dopo 10 secondi se non
@@ -134,7 +137,9 @@ Cosa viene creato:
 - **Deployment della GUI** sullo stesso nodo del bot (`podAffinity`
   obbligatoria su `kubernetes.io/hostname`, perché il volume è
   `ReadWriteOnce`), con uvicorn dietro proxy (`--proxy-headers`,
-  `--forwarded-allow-ips` da `gui.forwardedAllowIps`).
+  `--forwarded-allow-ips` da `gui.forwardedAllowIps`) e con
+  `--no-server-header --ws-max-size 65536`; `gui.extraArgs` aggiunge altri
+  argomenti.
 - **Secret della GUI** (`<release>-social-media-reuploader-gui-secret`) con
   `SECRET_KEY` e, senza OAuth, `ADMIN_TOKEN` generati una volta e mantenuti
   agli upgrade:
@@ -409,6 +414,151 @@ stessa versione dell'immagine: passa a quel riferimento con
 - `WORKER_REHYDRATE_ON_UNLIMIT` non esiste più;
   `WORKER_PERIODIC_REHYDRATE_SECONDS` è il vecchio nome di
   `WORKER_POLL_SECONDS`.
+
+## Sicurezza della GUI
+
+La GUI va esposta solo in HTTPS, dietro un reverse proxy fidato da uvicorn.
+Oltre al login (token o OAuth) applica da sola queste protezioni; l'unica
+impostazione è `SESSION_IDLE_TIMEOUT_SECONDS`.
+
+### Header e Content Security Policy
+
+Ogni risposta della GUI, compresi errori e file statici, ha questi header:
+
+| Header | Valore |
+|---|---|
+| `Content-Security-Policy` | vedi sotto |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `Referrer-Policy` | `same-origin` |
+| `Cross-Origin-Opener-Policy` | `same-origin` |
+| `Cross-Origin-Resource-Policy` | `same-origin` |
+| `Cross-Origin-Embedder-Policy` | `require-corp` |
+| `Origin-Agent-Cluster` | `?1` |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), midi=(), display-capture=(), sync-xhr=()` |
+| `Strict-Transport-Security` | `max-age=31536000`, solo sulle richieste arrivate in HTTPS (dietro un proxy: con `X-Forwarded-Proto` da un proxy fidato) |
+| `Cache-Control` | `no-store` per pagine e API; per i file statici `public, max-age=31536000, immutable` con la versione corrente nell'URL (`?v=`), altrimenti `no-cache` |
+
+La Content Security Policy è:
+
+```text
+default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'
+```
+
+- Il browser carica solo file della GUI stessa: Bootstrap, Bootstrap Icons e
+  Chart.js sono copiati nell'immagine (`src/static/vendor/`), senza CDN né
+  altre richieste a terzi. Niente script o stili inline.
+- `require-trusted-types-for 'script'` con `trusted-types 'none'` (Trusted
+  Types): il browser rifiuta ogni HTML assegnato come testo (`innerHTML` e
+  simili). Un dato del database (un link, la didascalia di un messaggio) non
+  può diventare markup: la console costruisce le pagine solo con nodi e testo.
+- Il reverse proxy può aggiungere header ma non deve sostituire questi.
+  `includeSubDomains` e `preload` di HSTS valgono per tutto il dominio: se
+  servono, impostali sul proxy.
+
+### Sessioni e scadenza per inattività
+
+- La sessione è salvata nel database; il cookie `smr_session` (`HttpOnly`,
+  `SameSite=Lax`, `Secure` in HTTPS) contiene solo un identificativo casuale.
+  L'uscita e "Termina…" nella vista Accessi la chiudono davvero.
+- Una sessione dura al massimo `SESSION_MAX_AGE_SECONDS` (12 ore) e scade dopo
+  `SESSION_IDLE_TIMEOUT_SECONDS` (2 ore) senza attività. `0` disattiva la
+  scadenza per inattività; gli altri valori vanno da 300 secondi alla durata
+  massima (fuori da questo intervallo vengono corretti, con un avviso in
+  Sistema).
+- Conta come attività ogni richiesta HTTP della sessione (l'ultimo accesso è
+  salvato al più una volta al minuto), tranne quelle che la console fa da sola:
+  gli aggiornamenti automatici (eventi in tempo reale, timer, ritorno sulla
+  scheda, riconnessione) hanno l'header `X-SMR-Background: 1` e non contano.
+  Una scheda nascosta non ricarica nulla finché non torna visibile. Nemmeno il
+  canale in tempo reale (WebSocket) conta: anche una console lasciata aperta,
+  in primo piano o in una scheda in background, si chiude, e al ritorno chiede
+  di accedere di nuovo. La sessione scaduta per inattività viene terminata con
+  autore `gui:idle`, visibile in Attività.
+- `GET /api/me` riporta per la sessione corrente l'inizio, l'ultima attività,
+  la scadenza (`session.expires_at`) e la scadenza per inattività
+  (`session.idle_expires_at`); con il token Bearer `session` è `null`.
+- Il WebSocket è autenticato prima di essere accettato, controlla l'origine e
+  ricontrolla l'autorizzazione ogni 30 secondi: una sessione terminata o
+  scaduta lo chiude (codice 1008).
+
+### Limiti alle richieste
+
+- **Dimensione**: il corpo delle richieste che modificano dati (`POST`, `PUT`,
+  `DELETE`, ...) può essere al massimo di 64 KiB, anche con il token Bearer;
+  oltre, la risposta è `413` "Richiesta troppo grande" prima che il JSON venga
+  letto. Il login con il token accetta al massimo 4 KiB.
+- **Frequenza**, per indirizzo del client, in una finestra mobile di 60 secondi:
+    - al massimo 120 richieste che modificano dati senza il token Bearer (la
+      console nel browser);
+    - al massimo 30 aperture di `/login` e `/auth` (inizio e ritorno del login
+      OAuth, che contattano il provider), per qualunque client, e 300 da tutti
+      gli indirizzi insieme;
+    - oltre, la risposta è `429` "Troppe richieste: riprova tra N secondi" con
+      l'header `Retry-After`.
+
+    Le richieste con `Authorization: Bearer <ADMIN_TOKEN>` (script) non hanno
+    limiti di frequenza; i token sbagliati sono frenati a parte (10 tentativi
+    falliti in 5 minuti per indirizzo, 100 da tutti gli indirizzi insieme). I
+    contatori stanno nella memoria del processo e ripartono a ogni riavvio.
+- **Tempo reale**: al massimo 50 connessioni WebSocket contemporanee; le altre
+  ricevono il codice 1013 e il browser riprova più tardi, intanto la console
+  si aggiorna ogni 15 secondi. Ogni connessione riceve un `ping` ogni 25
+  secondi, così il proxy non la chiude per inattività: tieni il timeout di
+  lettura del proxy sopra i 25 secondi (i 60 secondi di default di nginx vanno
+  bene).
+- Le richieste rifiutate finiscono nei log della GUI (per dimensione e
+  frequenza al più un messaggio al minuto per tipo).
+
+L'indirizzo del client è quello che uvicorn ricava dagli header del proxy
+solo se il proxy è fidato (`FORWARDED_ALLOW_IPS`, `gui.forwardedAllowIps`).
+Senza, tutti i client hanno l'indirizzo del proxy e condividono gli stessi
+limiti; con `*` e un proxy che aggiunge l'indirizzo a `X-Forwarded-For`, un
+client può sceglierne uno a piacere: uvicorn prende il primo indirizzo
+dell'header, quello scritto dal client. Così aggira i limiti per indirizzo
+(restano i tetti comuni a tutti gli indirizzi: 300 aperture di `/login` e
+`/auth` al minuto, 100 token sbagliati in 5 minuti) e può far bloccare per un
+minuto l'indirizzo di un altro client. Con gli indirizzi dell'ingress
+controller (o la sua rete, ad esempio `10.0.0.0/8`) al posto di `*`, uvicorn
+prende l'ultimo indirizzo aggiunto da un proxy non fidato, cioè quello vero.
+Il default resta `*` perché gli indirizzi dei pod dell'ingress cambiano da un
+cluster all'altro, e un valore sbagliato darebbe a tutti i client lo stesso
+indirizzo (e gli stessi limiti).
+
+### Flag di uvicorn
+
+Il chart, `docker-compose.yml`, `scripts/run-dev.sh` e lo smoke test
+dell'immagine avviano la GUI così:
+
+```bash
+uvicorn src.gui:app --host 0.0.0.0 --port 8081 --no-server-header --ws-max-size 65536
+```
+
+- `--no-server-header`: nessun header `server: uvicorn`, che rivelerebbe il
+  software del server;
+- `--ws-max-size 65536`: messaggi WebSocket fino a 64 KiB invece di 16 MiB (la
+  console sul WebSocket riceve soltanto);
+- dietro un proxy servono anche `--proxy-headers` (attivo di default) e
+  `--forwarded-allow-ips` (o la variabile `FORWARDED_ALLOW_IPS`) con
+  l'indirizzo del proxy: il chart li imposta da `gui.forwardedAllowIps`.
+
+Con un comando personalizzato (`gui.command` nel chart, un altro
+orchestratore, `docker run`) aggiungi gli stessi flag.
+
+### Scelte che restano così
+
+- **Nessun prefisso `__Host-` per il cookie**: richiede `Secure` anche con
+  `SESSION_COOKIE_SECURE=auto`, quindi il login in HTTP in locale smetterebbe
+  di funzionare, e cambierebbe il nome del cookie, chiudendo tutte le sessioni.
+- **Nessun `Clear-Site-Data` all'uscita**: `"cookies"` cancella i cookie di
+  tutto il dominio registrabile, anche quelli di altri servizi; l'uscita revoca
+  già la sessione nel database.
+- **Nessun token CSRF in un header dedicato**: il controllo dell'origine
+  (`Sec-Fetch-Site`, `Origin` o `Referer`) protegge già i browser, e cambierebbe
+  i codici di risposta su cui contano test e script.
+- **I tentativi falliti con il token non si azzerano dopo un accesso
+  riuscito**: altrimenti ogni login da un indirizzo condiviso (NAT, stessa
+  rete) ridarebbe tentativi a chi prova a indovinare il token da lì.
 
 ## Flux
 

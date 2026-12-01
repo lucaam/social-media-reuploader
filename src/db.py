@@ -53,7 +53,7 @@ from . import config
 logger = logging.getLogger(__name__)
 
 # Version written to ``PRAGMA user_version`` once every migration has run.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # Seconds a connection waits for a lock held by another connection before
 # raising ``sqlite3.OperationalError: database is locked``. Read on every
 # connect, so tests may lower it.
@@ -139,6 +139,7 @@ class EventType(StrEnum):
     GUI_LOGIN = "gui_login"
     GUI_LOGOUT = "gui_logout"
     GUI_SESSIONS_REVOKED = "gui_sessions_revoked"
+    GUI_EXPORT = "gui_export"
     UPDATE_CREATED = "update_created"  # legacy row whose raw text is not an event
 
 
@@ -828,11 +829,19 @@ def _migration_4_gui_sessions(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_5_created_index(conn: sqlite3.Connection) -> None:
+    """Index on ``requests.created_at``: the GUI dashboard reads time windows."""
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_created ON requests(created_at)"
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_1_legacy_baseline),
     (2, _migration_2_queue_and_limits),
     (3, _migration_3_rate_slots),
     (4, _migration_4_gui_sessions),
+    (5, _migration_5_created_index),
 )
 
 
@@ -1633,6 +1642,48 @@ def requeue_requests(ids: Iterable[int], *, actor: str | None = None) -> list[in
     return requeued
 
 
+def cancel_requests(ids: Iterable[int], *, actor: str | None = None) -> list[int]:
+    """Cancel the given ``queued`` (incl. deferred) requests, in one transaction.
+
+    Rows in any other status (e.g. already claimed by the worker) are skipped:
+    the transition re-checks the current status, so this is race-safe. One
+    ``request_status`` event per cancelled row and, only when something was
+    cancelled, one ``queue_cleared`` event with ``"selection": true``.
+    Returns the cancelled ids.
+    """
+    wanted = list(dict.fromkeys(int(request_id) for request_id in ids))
+    now = _utc_now()
+    details = f"cancelled by {actor}" if actor else "cancelled"
+    cancelled: list[int] = []
+    with write() as conn:
+        for request_id in wanted:
+            if _apply_transition(
+                conn,
+                _fetch_request(conn, request_id),
+                allowed_from=(Status.QUEUED,),
+                to_status=Status.CANCELLED,
+                now=now,
+                history=Status.CANCELLED,
+                details=details,
+                extra={"actor": actor},
+            ):
+                cancelled.append(request_id)
+        if cancelled:
+            _append_event(
+                conn,
+                EventType.QUEUE_CLEARED,
+                {
+                    "chat_id": None,
+                    "count": len(cancelled),
+                    "ids": cancelled,
+                    "actor": actor,
+                    "selection": True,
+                },
+                now,
+            )
+    return cancelled
+
+
 def get_request(request_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         return _dict(_fetch_request(conn, request_id))
@@ -1642,9 +1693,58 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+# Sort keys of list_requests() -> column (never interpolated from user input).
+REQUEST_SORT_COLUMNS: dict[str, str] = {
+    "id": "id",
+    "created_at": "created_at",
+    "updated_at": "updated_at",
+    "duration": "processing_duration_seconds",
+    "original_size": "original_size",
+    "final_size": "final_size",
+    "attempts": "attempts",
+    "not_before": "not_before",
+}
+_SORT_ORDERS = {"asc": "ASC", "desc": "DESC"}
+_FILTER_COLUMNS = ("provider", "media_type", "error_code", "chat_type")
+
+
+def _in_or_null(
+    column: str, values: str | Sequence[str | None] | None
+) -> tuple[str | None, list[Any]]:
+    """``column IN (...)``; ``None`` / ``"none"`` items mean ``IS NULL``."""
+    if values is None:
+        return None, []
+    items = [values] if isinstance(values, str) else list(values)
+    if not items:
+        return "0", []
+    named = [str(item) for item in items if item is not None and item != "none"]
+    parts: list[str] = []
+    if named:
+        parts.append(f"{column} IN ({_marks(len(named))})")
+    if len(named) != len(items):
+        parts.append(f"{column} IS NULL")
+    return "(" + " OR ".join(parts) + ")", named
+
+
 def _request_filters(
-    status: str | Sequence[str] | None, chat_id: int | None, q: str | None
+    status: str | Sequence[str] | None,
+    chat_id: int | None,
+    q: str | None,
+    *,
+    provider: str | Sequence[str | None] | None = None,
+    media_type: str | Sequence[str | None] | None = None,
+    error_code: str | Sequence[str] | None = None,
+    chat_type: str | Sequence[str] | None = None,
+    user_id: int | None = None,
+    created_from: str | datetime | None = None,
+    created_to: str | datetime | None = None,
 ) -> tuple[str, list[Any]]:
+    """WHERE clause of :func:`list_requests` / :func:`count_requests`.
+
+    ``provider``, ``media_type``, ``error_code`` and ``chat_type`` are one
+    value or a list (an item ``None`` or ``"none"`` matches NULL);
+    ``created_from`` is inclusive and ``created_to`` exclusive.
+    """
     clauses: list[str] = []
     params: list[Any] = []
     if status is not None:
@@ -1665,7 +1765,41 @@ def _request_filters(
             " OR CAST(chat_id AS TEXT) LIKE ? ESCAPE '\\')"
         )
         params.extend([pattern] * 4)
+    lists = dict(
+        zip(
+            _FILTER_COLUMNS,
+            (provider, media_type, error_code, chat_type),
+            strict=True,
+        )
+    )
+    for column, values in lists.items():  # column names are ours, not the caller's
+        clause, values_params = _in_or_null(column, values)
+        if clause is not None:
+            clauses.append(clause)
+            params.extend(values_params)
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(user_id)
+    if created_from is not None:
+        clauses.append("created_at >= ?")
+        params.append(_canonical_iso(created_from))
+    if created_to is not None:
+        clauses.append("created_at < ?")
+        params.append(_canonical_iso(created_to))
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+
+def _request_order(sort: str, order: str) -> str:
+    """ORDER BY of :func:`list_requests`: NULLs last, ``id`` as tiebreak."""
+    column = REQUEST_SORT_COLUMNS.get(sort)
+    direction = _SORT_ORDERS.get(order)
+    if column is None:
+        raise ValueError(f"unknown sort key {sort!r}")
+    if direction is None:
+        raise ValueError(f"unknown sort order {order!r}")
+    if column == "id":
+        return f"id {direction}"
+    return f"{column} IS NULL, {column} {direction}, id {direction}"
 
 
 def list_requests(
@@ -1675,18 +1809,42 @@ def list_requests(
     status: str | Sequence[str] | None = None,
     chat_id: int | None = None,
     q: str | None = None,
+    provider: str | Sequence[str | None] | None = None,
+    media_type: str | Sequence[str | None] | None = None,
+    error_code: str | Sequence[str] | None = None,
+    chat_type: str | Sequence[str] | None = None,
+    user_id: int | None = None,
+    created_from: str | datetime | None = None,
+    created_to: str | datetime | None = None,
+    sort: str = "id",
+    order: str = "desc",
 ) -> list[dict[str, Any]]:
     """Requests newest first (full rows as dicts).
 
     ``status`` is one status or a sequence of statuses; ``q`` is a
     case-insensitive (ASCII) substring of url, normalized_url, description or
-    chat id. ``limit`` is clamped to 0..MAX_PAGE_SIZE, ``offset`` to >= 0.
+    chat id; the other filters are described in :func:`_request_filters`.
+    ``sort`` is a key of :data:`REQUEST_SORT_COLUMNS` and ``order`` ``asc``
+    or ``desc`` (``ValueError`` otherwise); NULLs sort last and ``id`` breaks
+    ties. ``limit`` is clamped to 0..MAX_PAGE_SIZE, ``offset`` to >= 0.
     """
-    where, params = _request_filters(status, chat_id, q)
+    where, params = _request_filters(
+        status,
+        chat_id,
+        q,
+        provider=provider,
+        media_type=media_type,
+        error_code=error_code,
+        chat_type=chat_type,
+        user_id=user_id,
+        created_from=created_from,
+        created_to=created_to,
+    )
+    order_by = _request_order(sort, order)
     page, skip = _page(limit, offset)
     with connect() as conn:
         rows = conn.execute(
-            f"SELECT * FROM requests{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM requests{where} ORDER BY {order_by} LIMIT ? OFFSET ?",
             (*params, page, skip),
         ).fetchall()
     return _dicts(rows)
@@ -1697,9 +1855,27 @@ def count_requests(
     status: str | Sequence[str] | None = None,
     chat_id: int | None = None,
     q: str | None = None,
+    provider: str | Sequence[str | None] | None = None,
+    media_type: str | Sequence[str | None] | None = None,
+    error_code: str | Sequence[str] | None = None,
+    chat_type: str | Sequence[str] | None = None,
+    user_id: int | None = None,
+    created_from: str | datetime | None = None,
+    created_to: str | datetime | None = None,
 ) -> int:
     """Number of requests matching the :func:`list_requests` filters."""
-    where, params = _request_filters(status, chat_id, q)
+    where, params = _request_filters(
+        status,
+        chat_id,
+        q,
+        provider=provider,
+        media_type=media_type,
+        error_code=error_code,
+        chat_type=chat_type,
+        user_id=user_id,
+        created_from=created_from,
+        created_to=created_to,
+    )
     with connect() as conn:
         return int(
             conn.execute(f"SELECT COUNT(*) FROM requests{where}", params).fetchone()[0]
@@ -2307,20 +2483,32 @@ def touch_gui_session(session_id: int, *, now_iso: str | None = None) -> None:
         )
 
 
+def _gui_sessions_where(active_only: bool) -> tuple[str, tuple[Any, ...]]:
+    if not active_only:
+        return "", ()
+    return "WHERE revoked_at IS NULL AND expires_at > ?", (_utc_now(),)
+
+
 def list_gui_sessions(
-    *, active_only: bool = True, limit: int = 100
+    *, active_only: bool = True, limit: int = 100, offset: int = 0
 ) -> list[dict[str, Any]]:
     """Sessions, newest first (never their token hash)."""
-    now = _utc_now()
-    where = "WHERE revoked_at IS NULL AND expires_at > ?" if active_only else ""
-    params: tuple[Any, ...] = (now,) if active_only else ()
+    where, params = _gui_sessions_where(active_only)
     with connect() as conn:
         rows = conn.execute(
             f"""SELECT {_GUI_SESSION_PUBLIC_COLUMNS} FROM gui_sessions {where}
-                ORDER BY id DESC LIMIT ?""",
-            (*params, max(0, min(int(limit), 1000))),
+                ORDER BY id DESC LIMIT ? OFFSET ?""",
+            (*params, max(0, min(int(limit), 1000)), max(0, int(offset))),
         ).fetchall()
     return [view for row in rows if (view := _gui_session_view(row)) is not None]
+
+
+def count_gui_sessions(*, active_only: bool = True) -> int:
+    """Number of sessions that :func:`list_gui_sessions` pages through."""
+    where, params = _gui_sessions_where(active_only)
+    with connect() as conn:
+        row = conn.execute(f"SELECT COUNT(*) FROM gui_sessions {where}", params)
+        return int(row.fetchone()[0])
 
 
 def revoke_gui_sessions(

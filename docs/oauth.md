@@ -14,11 +14,12 @@ che, o in aggiunta a, `ADMIN_TOKEN`.
 | `OAUTH_AUTHORIZE_URL`, `OAUTH_TOKEN_URL`, `OAUTH_USERINFO_URL` | Endpoint espliciti, per provider senza discovery (es. GitHub). |
 | `OAUTH_JWKS_URI` | Chiavi per verificare l'id_token quando si usano endpoint espliciti con un provider OpenID. |
 | `OAUTH_SCOPE` | Scope richiesti (default `openid profile email`). |
-| `OAUTH_REDIRECT_URI` | URL pubblico di callback, es. `https://admin.example.com/auth`. Impostalo sempre dietro un reverse proxy. |
+| `OAUTH_REDIRECT_URI` | URL pubblico di callback, es. `https://admin.example.com/auth`. Impostalo sempre dietro un reverse proxy: senza, la console mostra un avviso in Sistema (vedi [Dietro un reverse proxy](#dietro-un-reverse-proxy)). |
 | `OAUTH_ADMIN_GROUPS` | Gruppi del provider (separati da virgola) i cui membri sono amministratori. Gli altri utenti sono amministratori solo se registrati con ruolo `admin` nella GUI. |
 | `OAUTH_ASSUME_EMAIL_VERIFIED` | Il ruolo `admin` registrato nella GUI vale solo per e-mail con `email_verified=true`. Con provider che non inviano il claim ma restituiscono solo e-mail verificate (GitHub) imposta `true`. Non con Microsoft Entra ID, il cui claim `email` non è verificato: usa i gruppi (`OAUTH_ADMIN_GROUPS`). |
 | `SECRET_KEY` | Chiave dei cookie di sessione, almeno 32 caratteri casuali. |
 | `SESSION_COOKIE_SECURE` | `auto` (default): `Secure` quando la richiesta arriva in HTTPS tramite il proxy fidato; `true` lo forza. |
+| `SESSION_MAX_AGE_SECONDS`, `SESSION_IDLE_TIMEOUT_SECONDS` | Durata massima della sessione della GUI (default 12 ore) e scadenza dopo un periodo senza attività (default 2 ore, `0` = mai). Valgono anche per le sessioni OAuth: alla scadenza la GUI chiede un nuovo login, che il provider può concedere senza password se la sua sessione è ancora aperta. |
 
 ## Registrare il client
 
@@ -99,7 +100,23 @@ schema e host pubblici:
 - lascia `SESSION_COOKIE_SECURE=auto` (il cookie diventa `Secure` appena
   uvicorn si fida del proxy) o forzalo con `true`.
 
-Il login usa PKCE (S256) oltre al client secret.
+Senza `OAUTH_REDIRECT_URI` la GUI ricava l'indirizzo di ritorno dagli header
+della richiesta (`X-Forwarded-Proto`, `X-Forwarded-Host`,
+`X-Forwarded-Prefix` o `Forwarded`): dipende da come il proxy li imposta, e un
+client può scriverli a mano. Il provider rifiuta un indirizzo che non ha
+registrato, ma con un valore fisso il login non dipende dagli header. Per
+questo, quando OAuth è configurato senza `OAUTH_REDIRECT_URI`, la vista Sistema
+della console mostra l'avviso "OAUTH_REDIRECT_URI non impostato: l'indirizzo
+di ritorno è ricavato dagli header della richiesta; impostalo quando la console
+è dietro un proxy". Senza proxy (in locale) l'avviso si può ignorare.
+
+Il login usa PKCE (S256) oltre al client secret. `/login` e `/auth` accettano
+al massimo 30 richieste al minuto per indirizzo del client (vedi
+[Sicurezza della GUI](deploy.md#limiti-alle-richieste)).
 
 Senza questi accorgimenti il provider riceve un redirect URI `http://...` e
 rifiuta il login con "redirect_uri mismatch".
+
+L'uscita dalla GUI chiude la sessione della GUI, non quella sul provider: chi
+usa lo stesso browser può accedere di nuovo senza password finché la sessione
+del provider è aperta.

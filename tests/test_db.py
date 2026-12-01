@@ -2091,3 +2091,159 @@ def test_rows_are_plain_dicts(db_file):
         user[0]  # no positional access: rows are keyed by column name
     with pytest.raises(KeyError):
         user["missing"]
+
+
+# ---------------------------------------------------------------------------
+# Admin console redesign: migration 5, cancel by ids, filters and sort
+# ---------------------------------------------------------------------------
+def test_migration_5_adds_the_created_at_index(db_file):
+    assert db.SCHEMA_VERSION == 5
+    with db.connect() as conn:
+        assert db._user_version(conn) == 5
+        assert db._index_exists(conn, "idx_requests_created")
+    conn = raw_conn(db_file)  # back to a version 4 database
+    try:
+        conn.execute("DROP INDEX idx_requests_created")
+        conn.execute("PRAGMA user_version = 4")
+    finally:
+        conn.close()
+    db.init_db()
+    with db.connect() as conn:
+        assert db._user_version(conn) == 5
+        assert db._index_exists(conn, "idx_requests_created")
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM requests WHERE created_at >= ?",
+            ("2026-01-01",),
+        ).fetchall()
+    assert any("idx_requests_created" in str(tuple(row)) for row in plan)
+
+
+def test_gui_export_event_type(db_file):
+    assert db.EventType.GUI_EXPORT == "gui_export"
+    db.add_event(db.EventType.GUI_EXPORT, actor="gui:token", rows=3)
+    assert events("gui_export")[0]["rows"] == 3
+
+
+def test_cancel_requests_by_id(db_file):
+    queued = make(1, "https://example.com/q")
+    deferred = make(2, "https://example.com/d", not_before=ago(-600))
+    claimed = processing(3, "https://example.com/p")
+    done = processing(3, "https://example.com/done")
+    assert db.mark_done(done)
+    untouched = make(1, "https://example.com/keep")
+    before = db.latest_event_id()
+    cancelled = db.cancel_requests(
+        [queued, claimed, deferred, done, queued, 424242], actor="gui:token"
+    )
+    assert cancelled == [queued, deferred]
+    assert status_of(queued) == status_of(deferred) == "cancelled"
+    assert status_of(claimed) == "processing" and status_of(done) == "done"
+    assert status_of(untouched) == "queued"
+    assert history(queued)[-1] == "cancelled"
+    assert db.get_request_events(queued)[0]["details"] == "cancelled by gui:token"
+    new = db.list_events_after(before)
+    assert [item["type"] for item in new] == [
+        "request_status",
+        "request_status",
+        "queue_cleared",
+    ]
+    assert all(item["actor"] == "gui:token" for item in new)
+    assert new[-1] == {
+        "id": new[-1]["id"],
+        "created_at": new[-1]["created_at"],
+        "type": "queue_cleared",
+        "chat_id": None,
+        "count": 2,
+        "ids": [queued, deferred],
+        "actor": "gui:token",
+        "selection": True,
+    }
+    # nothing to cancel: no event at all
+    before = db.latest_event_id()
+    assert db.cancel_requests([queued, claimed], actor="gui:token") == []
+    assert db.cancel_requests([]) == []
+    assert db.list_events_after(before) == []
+
+
+def test_list_requests_new_filters(db_file):
+    now = datetime.now(UTC)
+    a = make(-1, "https://a/1", provider="instagram", chat_type="group", user_id=5)
+    b = make(2, "https://a/2", provider="tiktok", chat_type="private", user_id=6)
+    c = make(3, "https://a/3", chat_type="channel")
+    d = make(4, "https://a/4", status="rate_limited", error_code="rate_limited")
+    db.set_request_fields(a, media_type="photo", error_code="too_large")
+    db.set_request_fields(b, media_type="album")
+    force(a, created_at=db._canonical_iso(now - timedelta(days=3)))
+    force(b, created_at=db._canonical_iso(now - timedelta(days=1)))
+
+    def got(**filters):
+        rows = db.list_requests(100, **filters)
+        assert db.count_requests(**filters) == len(rows)
+        return sorted(row["id"] for row in rows)
+
+    assert got() == sorted([a, b, c, d])
+    assert got(provider=["instagram"]) == [a]
+    assert got(provider="tiktok") == [b]
+    assert got(provider=["none"]) == sorted([c, d])
+    assert got(provider=[None, "tiktok"]) == sorted([b, c, d])
+    assert got(provider=[]) == []
+    assert got(media_type=["photo", "album"]) == sorted([a, b])
+    assert got(media_type=["none"]) == sorted([c, d])
+    assert got(error_code=["too_large", "rate_limited"]) == sorted([a, d])
+    assert got(chat_type=["group", "channel"]) == sorted([a, c])
+    assert got(user_id=6) == [b]
+    since = now - timedelta(days=2)
+    assert got(created_from=db._canonical_iso(since)) == sorted([b, c, d])
+    assert got(created_from=since) == sorted([b, c, d])  # a datetime works too
+    assert got(created_to=since.isoformat()) == [a]
+    assert got(status=["queued"], provider=["instagram", "tiktok"]) == sorted([a, b])
+
+
+def test_list_requests_sort_keys(db_file):
+    small = processing(1, "https://a/small")
+    assert db.mark_done(small, final_size=10)
+    big = processing(1, "https://a/big")
+    assert db.mark_done(big, final_size=99)
+    none = make(1, "https://a/none")
+    tie = processing(1, "https://a/tie")
+    assert db.mark_done(tie, final_size=10)
+
+    def order(**kwargs):
+        return [row["id"] for row in db.list_requests(10, **kwargs)]
+
+    assert order() == [tie, none, big, small]  # the default: id desc
+    assert order(sort="final_size", order="asc") == [small, tie, big, none]
+    assert order(sort="final_size", order="desc") == [big, tie, small, none]
+    assert order(sort="id", order="asc") == [small, big, none, tie]
+    assert set(db.REQUEST_SORT_COLUMNS) == {
+        "id",
+        "created_at",
+        "updated_at",
+        "duration",
+        "original_size",
+        "final_size",
+        "attempts",
+        "not_before",
+    }
+    for key in db.REQUEST_SORT_COLUMNS:
+        assert len(order(sort=key, order="asc")) == 4
+    with pytest.raises(ValueError):
+        db.list_requests(10, sort="url; DROP TABLE requests")
+    with pytest.raises(ValueError):
+        db.list_requests(10, order="sideways")
+
+
+def test_gui_sessions_paging_and_count(db_file):
+    expires = ago(-3600)
+    ids = [
+        db.create_gui_session(f"h{n}", auth="token", expires_at=expires)
+        for n in range(4)
+    ]
+    db.revoke_gui_sessions(session_ids=[ids[1]], actor="gui:token")
+    assert db.count_gui_sessions() == 3
+    assert db.count_gui_sessions(active_only=False) == 4
+    assert [row["id"] for row in db.list_gui_sessions(limit=2)] == [ids[3], ids[2]]
+    assert [row["id"] for row in db.list_gui_sessions(limit=2, offset=2)] == [ids[0]]
+    every = db.list_gui_sessions(active_only=False, limit=10, offset=1)
+    assert [row["id"] for row in every] == [ids[2], ids[1], ids[0]]
+    assert every[1]["revoked_by"] == "gui:token"

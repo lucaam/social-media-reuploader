@@ -69,3 +69,14 @@ def test_gui_can_trust_the_reverse_proxy():
 
     assert "FORWARDED_ALLOW_IPS" in service["environment"]
     assert "--forwarded-allow-ips" not in str(service["command"])
+
+
+def test_gui_hides_the_server_header_and_caps_websocket_frames():
+    service = compose_services()["gui"]
+    command = str(service["command"]).split()
+
+    assert command[:2] == ["uvicorn", "src.gui:app"]
+    assert "--no-server-header" in command
+    assert command[command.index("--ws-max-size") + 1] == "65536"
+    # the idle timeout can be set from .env like the other GUI settings
+    assert "SESSION_IDLE_TIMEOUT_SECONDS" in service["environment"]
