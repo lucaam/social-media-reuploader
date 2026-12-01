@@ -198,7 +198,7 @@ export default function createOverlay (ctx) {
   loadStylesheet('static/views/requests.css')
   loadStylesheet('static/views/request-detail.css')
   const drawer = ctx.drawer
-  drawer.el.classList.add('smr-request-drawer')
+  drawer.el.classList.add('smr-vr', 'smr-request-drawer')
 
   let currentId = null
   let built = false

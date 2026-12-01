@@ -72,7 +72,7 @@ export function limitSentences (limits) {
 export default function createView (ctx) {
   loadStylesheet('static/views/requests.css')
   loadStylesheet('static/views/chats.css')
-  ctx.root.classList.add('smr-chats')
+  ctx.root.classList.add('smr-vr', 'smr-chats')
 
   let state = parseState(ctx.route().query)
   let key = null

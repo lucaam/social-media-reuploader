@@ -157,6 +157,29 @@ def test_a_rate_limited_request_offers_to_unblock_the_chat(console, api):
     assert status_of(api, seed.requests["rate_limited_0"]) == "rate_limited"
 
 
+def test_a_long_message_text_is_collapsed(console):
+    page = console.page
+    seed = console.server.seed
+    text = "\n".join(f"riga {n}" for n in range(1, 11))
+    target = db.create_request(
+        seed.chats["private"], "https://example.com/long-text", description=text
+    )
+    open_request(console, target)
+    body = drawer(page).locator(".smr-rd-text")
+    expect(body).to_have_class(re.compile(r"\bsmr-collapsed-text\b"))
+    expect(body).to_have_class(re.compile(r"\bsmr-pii\b"))
+    more = drawer(page).get_by_role("button", name="Mostra tutto")
+    expect(more).to_have_attribute("aria-expanded", "false")
+    collapsed = body.evaluate("(el) => el.clientHeight")
+    more.click()
+    expect(drawer(page).get_by_role("button", name="Mostra meno")).to_have_attribute(
+        "aria-expanded", "true"
+    )
+    expect(body).not_to_have_class(re.compile(r"\bsmr-collapsed-text\b"))
+    assert body.evaluate("(el) => el.clientHeight") > collapsed
+    expect(body).to_have_text(text)
+
+
 def test_the_timeline_is_oldest_first_with_the_actor(console):
     page = console.page
     seed = console.server.seed

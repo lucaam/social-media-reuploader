@@ -27,7 +27,7 @@ export default function createOverlay (ctx) {
   loadStylesheet('static/views/request-detail.css')
   loadStylesheet('static/views/chats.css')
   const drawer = ctx.drawer
-  drawer.el.classList.add('smr-chat-drawer')
+  drawer.el.classList.add('smr-vr', 'smr-chat-drawer')
 
   let currentId = null
   let rendered = ''

@@ -40,7 +40,7 @@ function plural (n, one, many) {
 
 export default function createView (ctx) {
   loadStylesheet('static/views/requests.css')
-  ctx.root.classList.add('smr-requests')
+  ctx.root.classList.add('smr-vr', 'smr-requests')
 
   let state = parseState(ctx.route().query)
   let key = null // stateKey of the state on screen

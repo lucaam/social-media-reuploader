@@ -1,41 +1,42 @@
 /*
- * Request detail drawer (views/request-detail.js); also the blocked-until
- * badge used by the chat drawer. Tokens only: no colour literals.
+ * Request detail drawer (views/request-detail.js); the chat drawer reuses its
+ * sections and summary rows. Scoped to .smr-vr like requests.css. Tokens
+ * only: no colour literals.
  */
-.smr-rd-title {
+.smr-vr .smr-rd-title {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .5rem;
 }
 
-.smr-rd-title .smr-badge {
+.smr-vr .smr-rd-title .smr-badge {
   font-size: .8125rem;
 }
 
-.smr-rd-meta {
+.smr-vr .smr-rd-meta {
   margin: 0 0 1rem;
   color: var(--smr-text-muted);
   font-size: .875rem;
 }
 
-.smr-rd-section {
+.smr-vr .smr-rd-section {
   margin-top: 1.5rem;
 }
 
-.smr-rd-section-title {
+.smr-vr .smr-rd-section-title {
   margin: 0 0 .75rem;
   font-size: 1rem;
   font-weight: 600;
 }
 
 /* "Perché non è andata a buon fine" */
-.smr-rd-callout {
+.smr-vr .smr-rd-callout {
   padding: 1rem;
   border-radius: var(--bs-border-radius-lg);
 }
 
-.smr-rd-callout-title {
+.smr-vr .smr-rd-callout-title {
   display: flex;
   align-items: center;
   gap: .4rem;
@@ -44,17 +45,17 @@
   font-weight: 600;
 }
 
-.smr-rd-reason,
-.smr-rd-hint {
+.smr-vr .smr-rd-reason,
+.smr-vr .smr-rd-hint {
   margin: 0 0 .5rem;
 }
 
-.smr-rd-message {
+.smr-vr .smr-rd-message {
   margin-top: .75rem;
 }
 
-.smr-rd-message-head,
-.smr-rd-json-head {
+.smr-vr .smr-rd-message-head,
+.smr-vr .smr-rd-json-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -64,16 +65,16 @@
   font-weight: 600;
 }
 
-.smr-rd-callout-action {
+.smr-vr .smr-rd-callout-action {
   margin-top: .75rem;
 }
 
 /* Riepilogo */
-.smr-rd-summary {
+.smr-vr .smr-rd-summary {
   margin: 0;
 }
 
-.smr-rd-row {
+.smr-vr .smr-rd-row {
   display: grid;
   grid-template-columns: minmax(8rem, 11rem) minmax(0, 1fr);
   gap: .25rem 1rem;
@@ -81,41 +82,41 @@
   border-bottom: 1px solid var(--smr-border);
 }
 
-.smr-rd-row:last-child {
+.smr-vr .smr-rd-row:last-child {
   border-bottom: 0;
 }
 
-.smr-rd-row > dt {
+.smr-vr .smr-rd-row > dt {
   color: var(--smr-text-muted);
   font-size: .875rem;
   font-weight: 600;
 }
 
-.smr-rd-row > dd {
+.smr-vr .smr-rd-row > dd {
   min-width: 0;
   margin: 0;
   overflow-wrap: anywhere;
 }
 
-.smr-rd-link,
-.smr-rd-inline {
+.smr-vr .smr-rd-link,
+.smr-vr .smr-rd-inline {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .375rem .5rem;
 }
 
-.smr-rd-link .smr-external-text {
+.smr-vr .smr-rd-link .smr-external-text {
   font-family: var(--bs-font-monospace);
   font-size: .8125rem;
 }
 
-.smr-rd-text {
+.smr-vr .smr-rd-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.smr-rd-text.smr-collapsed-text {
+.smr-vr .smr-rd-text.smr-collapsed-text {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
@@ -123,26 +124,26 @@
   line-clamp: 6;
 }
 
-.smr-rd-more {
+.smr-vr .smr-rd-more {
   margin-top: .25rem;
 }
 
 /* Cronologia */
-.smr-rd-timeline {
+.smr-vr .smr-rd-timeline {
   margin-top: .25rem;
 }
 
-.smr-tl-item {
+.smr-vr .smr-tl-item {
   min-width: 0;
 }
 
-.smr-tl-item .smr-timeline-icon {
+.smr-vr .smr-tl-item .smr-timeline-icon {
   width: 1.25rem;
   height: 1.25rem;
   left: -1.6rem;
 }
 
-.smr-tl-head {
+.smr-vr .smr-tl-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -150,52 +151,52 @@
   gap: .25rem 1rem;
 }
 
-.smr-tl-label {
+.smr-vr .smr-tl-label {
   font-weight: 600;
 }
 
-.smr-tl-head time {
+.smr-vr .smr-tl-head time {
   color: var(--smr-text-muted);
   font-size: .8125rem;
   font-variant-numeric: tabular-nums;
 }
 
-.smr-tl-sub,
-.smr-tl-meta {
+.smr-vr .smr-tl-sub,
+.smr-vr .smr-tl-meta {
   margin-top: .2rem;
   color: var(--smr-text-muted);
   font-size: .8125rem;
 }
 
-.smr-tl-details {
+.smr-vr .smr-tl-details {
   margin-top: .2rem;
   font-size: .875rem;
   overflow-wrap: anywhere;
 }
 
-.smr-tl-meta {
+.smr-vr .smr-tl-meta {
   display: flex;
   flex-wrap: wrap;
   gap: .25rem .75rem;
 }
 
-.smr-tl-actor {
+.smr-vr .smr-tl-actor {
   font-family: var(--bs-font-monospace);
 }
 
-.smr-rd-note {
+.smr-vr .smr-rd-note {
   margin: .5rem 0 0;
   font-size: .8125rem;
 }
 
 /* Altre richieste con lo stesso link */
-.smr-rd-list {
+.smr-vr .smr-rd-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.smr-rd-list > li {
+.smr-vr .smr-rd-list > li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -204,31 +205,31 @@
   border-bottom: 1px solid var(--smr-border);
 }
 
-.smr-rd-list > li:last-child {
+.smr-vr .smr-rd-list > li:last-child {
   border-bottom: 0;
 }
 
 /* Dati tecnici */
-.smr-rd-tech {
+.smr-vr .smr-rd-tech {
   margin-top: 1.5rem;
 }
 
-.smr-rd-details > summary {
+.smr-vr .smr-rd-details > summary {
   color: var(--smr-accent);
   font-weight: 600;
   cursor: pointer;
 }
 
-.smr-rd-details[open] > summary {
+.smr-vr .smr-rd-details[open] > summary {
   margin-bottom: .5rem;
 }
 
-.smr-rd-json {
+.smr-vr .smr-rd-json {
   max-height: 24rem;
 }
 
 /* first load */
-.smr-rd-loading {
+.smr-vr .smr-rd-loading {
   display: flex;
   flex-direction: column;
   gap: .75rem;
@@ -241,7 +242,7 @@
 .smr-rd-skeleton-90 { width: 90%; }
 
 @media (max-width: 575.98px) {
-  .smr-rd-row {
+  .smr-vr .smr-rd-row {
     grid-template-columns: minmax(0, 1fr);
   }
 }

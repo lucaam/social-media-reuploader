@@ -1,37 +1,37 @@
 /*
- * Richieste (views/requests.js) and the cells shared with Chat e limiti.
+ * Richieste (views/requests.js) and the pieces shared with Chat e limiti and
+ * the two drawers. Every rule is scoped to .smr-vr (the roots of these views
+ * and drawers): stylesheets are global once loaded, and the other views may
+ * use the same generic class names.
  * Tokens and Bootstrap variables only: no colour literals here.
  */
 
 /* ---------------------------------------------------------------- filters */
-.smr-filters {
+.smr-vr .smr-filters {
   margin-bottom: 1rem;
 }
 
-.smr-filters-toggle {
+.smr-vr .smr-filters-toggle {
   display: none;
 }
 
-.smr-filters-grid {
+.smr-vr .smr-filters-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
   gap: .75rem 1rem;
   align-items: start;
 }
 
-.smr-filters-grid .smr-filter-q {
+.smr-vr .smr-filters-grid .smr-filter-q,
+.smr-vr .smr-filters-grid .smr-date-range {
   grid-column: span 2;
 }
 
-.smr-filters-grid .smr-date-range {
-  grid-column: span 2;
-}
-
-.smr-filters-grid .smr-date-range-inputs > div {
+.smr-vr .smr-filters-grid .smr-date-range-inputs > div {
   flex: 1 1 8rem;
 }
 
-.smr-filters-status {
+.smr-vr .smr-filters-status {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -41,27 +41,27 @@
   border-top: 1px solid var(--smr-border);
 }
 
-.smr-filters-status-label,
-.smr-status-group-label,
-.smr-quick-label {
+.smr-vr .smr-filters-status-label,
+.smr-vr .smr-status-group-label,
+.smr-vr .smr-quick-label {
   color: var(--smr-text-muted);
   font-size: .8125rem;
   font-weight: 600;
 }
 
-.smr-status-group {
+.smr-vr .smr-status-group {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .375rem .5rem;
 }
 
-.smr-filters-reset {
+.smr-vr .smr-filters-reset {
   margin-left: auto;
 }
 
 /* --------------------------------------------------------------- toolbar */
-.smr-requests-toolbar {
+.smr-vr .smr-requests-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -70,25 +70,25 @@
   margin-bottom: .75rem;
 }
 
-.smr-quick-filters {
+.smr-vr .smr-quick-filters {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .5rem .75rem;
 }
 
-.smr-requests-toolbar-actions {
+.smr-vr .smr-requests-toolbar-actions {
   display: flex;
   flex-wrap: wrap;
   gap: .5rem;
 }
 
-.smr-live-pill-wrap {
+.smr-vr .smr-live-pill-wrap {
   display: flex;
   justify-content: center;
 }
 
-.smr-live-pill {
+.smr-vr .smr-live-pill {
   display: inline-flex;
   align-items: center;
   gap: .4rem;
@@ -102,45 +102,69 @@
   box-shadow: var(--smr-shadow-pop);
 }
 
-.smr-live-pill:hover {
+.smr-vr .smr-live-pill:hover {
   background: var(--smr-surface-2);
 }
 
 /* -------------------------------------------------------------- the table */
-.smr-requests-card > .card-body {
+.smr-vr .smr-requests-card > .card-body {
   padding: .5rem 1rem 1rem;
 }
 
-.smr-col-link {
+/* the visually hidden texts in the table must not overflow the page */
+.smr-vr .smr-table-wrap {
+  position: relative;
+}
+
+.smr-vr .smr-col-link {
   min-width: 9.5rem;
   max-width: 20rem;
 }
 
+.smr-vr .smr-col-size {
+  min-width: 5.5rem;
+}
+
 /* the chat type goes under the id */
-.smr-view .smr-table td[data-col=chat] {
+.smr-vr .smr-table td[data-col=chat] {
   min-width: 5rem;
 }
 
-.smr-view .smr-table td[data-col=chat] .smr-chat {
+.smr-vr .smr-table td[data-col=chat] .smr-chat {
   flex-wrap: wrap;
   white-space: normal;
 }
 
-.smr-view .smr-table td[data-col=chat] .smr-chat-type {
+.smr-vr .smr-table td[data-col=chat] .smr-chat-type {
   flex-basis: 100%;
   margin-left: 0;
 }
 
-.smr-link-cell {
+.smr-vr .smr-table td[data-col=error],
+.smr-vr .smr-table td[data-col=reason] {
+  min-width: 8rem;
+}
+
+/* long labels wrap (the status ones stay on one line, except the legacy) */
+.smr-vr .smr-table td[data-col=error] .smr-badge,
+.smr-vr .smr-table td[data-col=reason] .smr-badge,
+.smr-vr .smr-table td[data-col=status] .smr-badge[data-status=pending],
+.smr-vr .smr-table td[data-col=status] .smr-badge[data-status=unlimited] {
+  max-width: 12rem;
+  white-space: normal;
+  border-radius: var(--bs-border-radius);
+}
+
+.smr-vr .smr-link-cell {
   min-width: 0;
 }
 
-.smr-cell-sub {
+.smr-vr .smr-cell-sub {
   color: var(--smr-text-muted);
   font-size: .8125rem;
 }
 
-.smr-cell-text {
+.smr-vr .smr-cell-text {
   /* width 0 + min-width 100%: never widens the column, ellipsis instead */
   width: 0;
   min-width: 100%;
@@ -151,27 +175,23 @@
   white-space: nowrap;
 }
 
-.smr-time-cell {
+.smr-vr .smr-time-cell {
   white-space: nowrap;
 }
 
-.smr-nowrap {
-  white-space: nowrap;
-}
-
-.smr-row-actions {
+.smr-vr .smr-row-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: .375rem;
 }
 
-.smr-overlay-btn,
-.smr-row-actions .btn {
+.smr-vr .smr-overlay-btn,
+.smr-vr .smr-row-actions .btn {
   white-space: nowrap;
 }
 
-.smr-table-footer {
+.smr-vr .smr-table-footer {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -179,43 +199,23 @@
   gap: .5rem 1rem;
 }
 
-.smr-table-footer > .smr-pager {
+.smr-vr .smr-table-footer > .smr-pager {
   flex: 1 1 auto;
 }
 
-.smr-table-footer > .smr-page-size {
+.smr-vr .smr-table-footer > .smr-page-size {
   margin-top: .75rem;
 }
 
-/* the visually hidden texts in the table must not overflow the page */
-.smr-view .smr-table-wrap {
-  position: relative;
-}
-
-.smr-col-size {
-  min-width: 5.5rem;
-}
-
-.smr-view .smr-table td[data-col=error],
-.smr-view .smr-table td[data-col=reason] {
-  min-width: 8rem;
-}
-
-/* long labels wrap (the status ones stay on one line, except the legacy) */
-.smr-view .smr-table td[data-col=error] .smr-badge,
-.smr-view .smr-table td[data-col=reason] .smr-badge,
-.smr-view .smr-table td[data-col=status] .smr-badge[data-status=pending],
-.smr-view .smr-table td[data-col=status] .smr-badge[data-status=unlimited] {
-  max-width: 12rem;
+.smr-vr .smr-blocked-badge {
   white-space: normal;
-  border-radius: var(--bs-border-radius);
 }
 
 /* desktop: the media type and the row actions are icons (the text is read
    by screen readers and shown as a title); phones show the text */
 @media (min-width: 768px) {
-  .smr-requests-table .smr-media > span,
-  .smr-view .smr-compact-btn .smr-btn-label {
+  .smr-vr .smr-requests-table .smr-media > span,
+  .smr-vr .smr-compact-btn .smr-btn-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -224,21 +224,17 @@
     white-space: nowrap;
   }
 
-  .smr-row-actions {
+  .smr-vr .smr-row-actions {
     flex-wrap: nowrap;
   }
 }
 
-.smr-blocked-badge {
-  white-space: normal;
-}
-
 /* --------------------------------------------------------------- bulk bar */
-.smr-bulkbar-count {
+.smr-vr .smr-bulkbar-count {
   font-weight: 600;
 }
 
-.smr-bulkbar-actions {
+.smr-vr .smr-bulkbar-actions {
   display: flex;
   flex-wrap: wrap;
   gap: .5rem;
@@ -246,29 +242,29 @@
 }
 
 /* ------------------------------------------------------------ export menu */
-.smr-export-menu {
+.smr-vr .smr-export-menu {
   min-width: 16rem;
 }
 
-.smr-export-menu [role=menuitemcheckbox]::after {
+.smr-vr .smr-export-menu [role=menuitemcheckbox]::after {
   content: none;
 }
 
-.smr-export-menu [role=menuitemcheckbox][aria-checked=true] {
+.smr-vr .smr-export-menu [role=menuitemcheckbox][aria-checked=true] {
   color: var(--smr-text);
   font-weight: 400;
 }
 
-.smr-export-menu .smr-check-icon {
+.smr-vr .smr-export-menu .smr-check-icon {
   color: var(--smr-accent);
 }
 
-.smr-menu-separator {
+.smr-vr .smr-menu-separator {
   margin: .375rem 0;
   border-top: 1px solid var(--smr-border);
 }
 
-.smr-export-note {
+.smr-vr .smr-export-note {
   padding: .25rem .6rem 0;
   color: var(--smr-text-muted);
   font-size: .8125rem;
@@ -276,59 +272,70 @@
 
 /* ------------------------------------------------------------------ phone */
 @media (max-width: 767.98px) {
-  .smr-filters-toggle {
+  .smr-vr .smr-filters-toggle {
     display: inline-flex;
     align-items: center;
   }
 
-  .smr-filters:not(.smr-filters-open) .smr-filters-content {
+  .smr-vr .smr-filters:not(.smr-filters-open) .smr-filters-content {
     display: none;
   }
 
-  .smr-filters-content {
+  .smr-vr .smr-filters-content {
     margin-top: .75rem;
   }
 
-  .smr-filters-grid {
+  .smr-vr .smr-filters-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .smr-requests-card > .card-body {
-    padding: .5rem;
-  }
-
-  .smr-filters-grid .smr-filter-q,
-  .smr-filters-grid .smr-date-range {
+  .smr-vr .smr-filters-grid .smr-filter-q,
+  .smr-vr .smr-filters-grid .smr-date-range {
     grid-column: auto;
   }
 
-  .smr-filters-reset {
+  .smr-vr .smr-filters-reset {
     margin-left: 0;
   }
 
-  .smr-col-link {
+  .smr-vr .smr-requests-card > .card-body {
+    padding: .5rem;
+  }
+
+  /* a row is a card: the hover / selection shade the whole card */
+  .smr-vr .smr-table > tbody > tr > td {
+    box-shadow: none;
+    background: transparent;
+  }
+
+  .smr-vr .smr-table > tbody > tr.table-active {
+    border-color: var(--smr-accent);
+    background: var(--smr-nav-active-bg);
+  }
+
+  .smr-vr .smr-col-link {
     max-width: none;
   }
 
-  .smr-cell-text {
+  .smr-vr .smr-cell-text {
     width: auto;
     white-space: normal;
   }
 
-  .smr-link-cell,
-  .smr-time-cell {
+  .smr-vr .smr-link-cell,
+  .smr-vr .smr-time-cell {
     text-align: right;
   }
 
-  .smr-row-actions {
+  .smr-vr .smr-row-actions {
     justify-content: flex-start;
   }
 
-  .smr-bulkbar {
+  .smr-vr .smr-bulkbar {
     bottom: .5rem;
   }
 
-  .smr-bulkbar-actions {
+  .smr-vr .smr-bulkbar-actions {
     margin-left: 0;
   }
 }
