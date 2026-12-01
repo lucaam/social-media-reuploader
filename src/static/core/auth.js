@@ -3,10 +3,11 @@
  * form and/or OAuth button), the not-admin screen, logout and the reaction
  * to 401/403 responses.
  */
-import { ApiError, get, post } from './api.js'
+import { ApiError, closeSession, get, openSession, post } from './api.js'
 import { startShell, stopShell } from './shell.js'
 import * as store from './state.js'
 import { toast } from './toast.js'
+import { refreshCurrent } from './views.js'
 
 const SCREENS = ['boot', 'loginScreen', 'notAdminScreen', 'app']
 const BOOT_RETRY_MS = 10000
@@ -143,9 +144,14 @@ async function askServer () {
 }
 
 export async function logout () {
+  // Stop the reads of the views first: one answered after the server ended
+  // the session would be a 401 (and a console error) for nothing.
+  const aborted = closeSession()
   try {
     await post('logout', {}, { quiet: true, authHandling: false })
   } catch (error) {
+    openSession()
+    if (aborted) refreshCurrent()
     toast('Uscita non riuscita: ' + ((error && error.detail) || 'errore'), { tone: 'danger' })
     return
   }

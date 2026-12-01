@@ -388,6 +388,7 @@ async function loadWorker () {
 
 /** Build and start the console for an administrator (me = api/me). */
 export async function startShell (me) {
+  api.openSession()
   store.set('me', me)
   showScreen('app')
   renderUser(me)
@@ -423,6 +424,7 @@ export async function startShell (me) {
 
 /** Logout or 401: close the socket, the overlays and the dialogs; dispose the views. */
 export function stopShell () {
+  api.closeSession() // no request of the old session after this point
   if (!running) return
   running = false
   stopRouter()

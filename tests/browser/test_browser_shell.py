@@ -107,6 +107,45 @@ def test_logout_then_a_revoked_session_returns_to_the_login(console, api):
     expect(page.locator("#loginMessage")).to_contain_text("accedi di nuovo")
 
 
+def test_nothing_is_requested_while_the_logout_is_on_the_way(console_factory):
+    """The overview module arrives after the server has ended the session but
+    before the page has the logout answer: the view sends nothing (it would
+    be answered 401, a console error)."""
+    console = console_factory("light", login=False)
+    page = console.page
+    module: list = []
+    logout: list = []
+    page.route(
+        re.compile(r".*/static/views/overview\.js$"),
+        lambda route: module.append(route),
+    )
+    page.route(
+        re.compile(r".*/logout$"), lambda route: logout.append((route, route.fetch()))
+    )
+    console.login()
+    for _ in range(100):
+        if module:
+            break
+        page.wait_for_timeout(50)
+    assert module, "the overview module was never requested"
+    sent: list[str] = []
+    page.on("request", lambda request: sent.append(request.url))
+    page.click("#userMenuBtn")
+    page.click("#logoutBtn")
+    for _ in range(100):
+        if logout:
+            break
+        page.wait_for_timeout(50)
+    assert logout, "no logout request"
+    module[0].continue_()  # the server has already ended the session
+    page.wait_for_timeout(500)
+    route, answer = logout[0]
+    route.fulfill(response=answer)
+    expect(page.locator("#loginScreen")).to_be_visible()
+    page.wait_for_timeout(300)
+    assert [url for url in sent if "/api/" in url] == []
+
+
 def test_startup_fetches_each_resource_once(console):
     page = console.page
     seen: list[str] = []

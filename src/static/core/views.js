@@ -75,6 +75,7 @@ function makeEntry (kind, key, root) {
     instance: null,
     loading: null,
     visible: false,
+    disposed: false, // set by disposeEntry (logout): a late module import must not start it
     resources: new Set(),
     eventHandlers: new Set(),
     disposers: [],
@@ -146,6 +147,8 @@ function baseContext (entry) {
 }
 
 function disposeEntry (entry) {
+  entry.disposed = true
+  entry.visible = false
   try {
     if (entry.instance && typeof entry.instance.dispose === 'function') entry.instance.dispose()
   } catch (error) {
@@ -232,6 +235,9 @@ async function createViewInstance (entry, def) {
     placeholder(entry, def)
     return
   }
+  // Logout (disposeAll) while the module was loading: starting the view now
+  // would send its first requests without a session.
+  if (entry.disposed) return
   const ctx = baseContext(entry)
   ctx.header = (o) => pageHeader(entry, o)
   ctx.setNavBadge = (viewId, value, tone) => setNavBadge(viewId, value, tone)
@@ -422,6 +428,7 @@ async function createOverlayInstance (entry, kind) {
     unavailable()
     return
   }
+  if (entry.disposed) return // see createViewInstance
   const ctx = baseContext(entry)
   ctx.drawer = entry.drawer
   ctx.close = () => closeOverlay()
@@ -445,7 +452,13 @@ function overlayEntry (kind) {
   drawer.el.addEventListener('close', () => {
     const opener = entry.opener
     entry.opener = null
-    if (opener && opener.isConnected && typeof opener.focus === 'function') opener.focus()
+    // The 'close' event is queued after dialog.close(), which has already
+    // returned the focus to the opener. Restore it only if it was lost (body)
+    // or is still in the drawer: by now the user (or the next view) may have
+    // moved it elsewhere, and taking it back would steal it.
+    const active = document.activeElement
+    const lost = !active || active === document.body || entry.drawer.el.contains(active)
+    if (lost && opener && opener.isConnected && typeof opener.focus === 'function') opener.focus()
   })
   overlays.set(kind, entry)
   return entry

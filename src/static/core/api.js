@@ -92,6 +92,31 @@ function toastText (error) {
   return error.detail
 }
 
+// The session gate. stopShell() (logout, 401, lost privilege) closes it:
+// the reads in flight are aborted and new session requests are refused
+// without touching the network, so nothing answered by a 401 after the
+// logout reaches the browser console. startShell() opens it again. The
+// requests with authHandling: false (config, api/me, login, logout) pass.
+let sessionOpen = true
+const inFlightReads = new Set() // AbortControllers of the GETs in flight
+
+function closedError () {
+  return new DOMException('Sessione terminata', 'AbortError')
+}
+
+/** Abort the reads in flight and refuse new requests; returns how many were aborted. */
+export function closeSession () {
+  sessionOpen = false
+  const aborted = inFlightReads.size
+  for (const controller of inFlightReads) controller.abort(closedError())
+  inFlightReads.clear()
+  return aborted
+}
+
+export function openSession () {
+  sessionOpen = true
+}
+
 /**
  * fetch() wrapper. opts: method, query, body (JSON), quiet (no toast),
  * authHandling (default true), timeoutMs (default 30000), signal.
@@ -107,6 +132,8 @@ export async function request (path, opts) {
     headers['Content-Type'] = 'application/json'
     init.body = JSON.stringify(o.body)
   }
+  const gated = o.authHandling !== false
+  if (gated && !sessionOpen) throw closedError()
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), o.timeoutMs || 30000)
   const onAbort = () => controller.abort(o.signal.reason)
@@ -115,6 +142,8 @@ export async function request (path, opts) {
     else o.signal.addEventListener('abort', onAbort, { once: true })
   }
   init.signal = controller.signal
+  const tracked = gated && method === 'GET'
+  if (tracked) inFlightReads.add(controller)
 
   let response
   let body = null
@@ -132,6 +161,8 @@ export async function request (path, opts) {
     }
   } catch (e) {
     if (o.signal && o.signal.aborted) throw e // the caller cancelled: no toast
+    const reason = controller.signal.aborted ? controller.signal.reason : null
+    if (reason && reason.name === 'AbortError') throw reason // closeSession(): no toast
     const error = new ApiError(0, 'Server non raggiungibile')
     if (!o.quiet) {
       toast(error.detail, { tone: 'danger' })
@@ -140,8 +171,12 @@ export async function request (path, opts) {
     throw error
   } finally {
     clearTimeout(timeout)
+    if (tracked) inFlightReads.delete(controller)
     if (o.signal) o.signal.removeEventListener('abort', onAbort)
   }
+  // aborted while the body was read: the caller or closeSession() cancelled
+  const late = controller.signal.aborted ? controller.signal.reason : null
+  if (late && late.name === 'AbortError') throw late
   if (response.ok) return body
   const error = new ApiError(response.status, detailText(body, response.status), {
     retryAfter: retryAfterSeconds(response),
