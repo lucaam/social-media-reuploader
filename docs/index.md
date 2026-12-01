@@ -2,7 +2,7 @@
 
 Bot Telegram che, quando in una chat viene incollato il link di un post social,
 scarica il media con [yt-dlp](https://github.com/yt-dlp/yt-dlp) e lo ripubblica
-nella chat come video, audio o album.
+nella chat come video, audio, foto o album.
 
 - **Tutti i siti supportati da yt-dlp**: YouTube (anche Shorts), TikTok,
   Instagram, Facebook, X (Twitter), Reddit, Vimeo, Twitch, Dailymotion,
@@ -10,7 +10,8 @@ nella chat come video, audio o album.
   mai usato.
 - **Media pronti per Telegram**: formato H.264/AAC MP4 entro il limite di
   upload (50 MB con la Bot API cloud), conversione e compressione con ffmpeg
-  quando servono, album per i post con più media.
+  quando servono, album per i post con più media (foto e caroselli di
+  Instagram compresi).
 - **Coda persistente** in SQLite: le richieste sopravvivono ai riavvii e la GUI
   le vede in tempo reale.
 - **Limiti per chat**: rate limit a finestre scorrevoli, massimo di richieste in

@@ -48,8 +48,14 @@ Se un messaggio viene modificato vengono elaborati solo i link nuovi.
 
 Per ogni link accettato il bot mette la reazione 👀 sul messaggio, scarica il
 media, lo converte se serve (MP4 H.264/AAC entro `TELEGRAM_MAX_FILE_SIZE`) e lo
-invia in risposta al messaggio: video, audio, oppure un album per i post con
-più media. La reazione diventa 🏆 a lavoro finito o 🍌 in caso di errore. Se il
+invia in risposta al messaggio: video, audio, foto, oppure un album per i
+post con più media. Di Instagram si scaricano anche i post di sole foto e i
+caroselli: una foto viene inviata come foto, un carosello come album con foto e
+video insieme (al massimo 10 elementi per album, `MAX_ITEMS_PER_LINK` in tutto).
+Le foto restano nel formato originale se sono JPEG o PNG ed entrano nei limiti
+di Telegram (10 MB, larghezza + altezza fino a 10000 px). Altrimenti vengono
+convertite in JPEG. Se Telegram rifiuta ancora la foto, la manda come
+documento. La reazione diventa 🏆 a lavoro finito o 🍌 in caso di errore. Se il
 messaggio originale è stato cancellato nel frattempo, il media viene inviato lo
 stesso.
 
@@ -108,7 +114,8 @@ dalla GUI.
 Alcuni contenuti funzionano solo con un account: per quelli serve un file di
 cookie esportato dal browser (`YTDLP_COOKIES_PATH`, vedi [Deploy](deploy.md)).
 Con yt-dlp 2026.11.23 non sono supportati, ad esempio, Threads e i post di sole
-foto di TikTok.
+foto di TikTok. Le foto dei post degli altri siti (per esempio X) non vengono
+pubblicate: yt-dlp ne fornisce solo i video.
 
 ## GUI di amministrazione
 

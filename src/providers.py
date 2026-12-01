@@ -575,6 +575,7 @@ class _SiteParams:
     domains: tuple[str, ...]
     names: frozenset[str]
     prefixes: tuple[str, ...] = ()
+    keep: frozenset[str] | None = None  # set: every other parameter is tracking
 
 
 _TRACKING_PREFIXES = ("utm_",)
@@ -604,7 +605,9 @@ _SITE_TRACKING = (
         ),
         ("__cft__", "__tn__"),
     ),
-    _SiteParams(("instagram.com",), _words("gwpx")),  # added by /share/ links
+    # Instagram's share links add a parameter whose name changes (gwpx, cnvx,
+    # ...); only img_index (the item of a carousel) means something.
+    _SiteParams(("instagram.com",), frozenset(), keep=_words("img_index")),
     _SiteParams(("x.com", "twitter.com"), _words("s t ref_src ref_url")),
     _SiteParams(("reddit.com",), _words("share_id rdt ref ref_source")),
     _SiteParams(("soundcloud.com", "spotify.com"), _words("si ref")),
@@ -641,11 +644,14 @@ def _is_tracking_param(host: str, name: str) -> bool:
     key = name.lower()
     if key.startswith(_TRACKING_PREFIXES) or key in _GLOBAL_TRACKING:
         return True
-    return any(
-        _host_in(host, site.domains)
-        and (key in site.names or key.startswith(site.prefixes))
-        for site in _SITE_TRACKING
-    )
+    for site in _SITE_TRACKING:
+        if not _host_in(host, site.domains):
+            continue
+        if site.keep is not None and key not in site.keep:
+            return True
+        if key in site.names or key.startswith(site.prefixes):
+            return True
+    return False
 
 
 def _youtube_video_id(parsed: _Url) -> str | None:

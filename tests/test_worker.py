@@ -43,7 +43,13 @@ URL2 = "https://www.instagram.com/reel/BBB/"
 URL3 = "https://www.instagram.com/reel/CCC/"
 URL4 = "https://www.instagram.com/reel/DDD/"
 DIRECT = "https://cdn.example.com/video.mp4"
-UPLOADS = ("send_video", "send_audio", "send_document", "send_media_group")
+UPLOADS = (
+    "send_video",
+    "send_audio",
+    "send_document",
+    "send_photo",
+    "send_media_group",
+)
 DEFAULT = object()  # FakeTelegram.respond(): use the default answer
 
 
@@ -58,6 +64,7 @@ class FakeTelegram:
         "send_video",
         "send_audio",
         "send_document",
+        "send_photo",
         "send_media_group",
         "set_message_reaction",
         "delete_message",
@@ -170,12 +177,14 @@ class FakeSite:
         self.sizes = {}  # item index -> downloaded size
         self.extensions = {}  # item index -> file extension
         self.fetches = []
+        self.images = []  # the images flag of every fetch_info call
         self.downloads = []
         self.gate = None  # asyncio.Event: downloads wait for it
         self.started = None  # asyncio.Event set when a download starts
 
-    async def fetch_info(self, url, workdir, *, timeout=None):
+    async def fetch_info(self, url, workdir, *, timeout=None, images=False):
         self.fetches.append((url, workdir))
+        self.images.append(images)
         if self.fetch_errors:
             raise self.fetch_errors.pop(0)
         return MediaInfo(
@@ -247,6 +256,28 @@ class FakeMedia:
         action = "compress" if compressed else "none"
         return media.PreparedMedia(out, probe, compressed, action, size)
 
+    async def prepare_image(self, path, workdir):
+        self.prepared.append(path)
+        index = int(os.path.basename(path)[5:7])
+        if index in self.errors:
+            raise self.errors[index]
+        size = await asyncio.to_thread(os.path.getsize, path)
+        probe = media.ProbeResult(
+            has_video=True,
+            has_audio=False,
+            duration=None,
+            width=1080,
+            height=1350,
+            display_width=1080,
+            display_height=1350,
+            vcodec="mjpeg",
+            acodec=None,
+            container="image2",
+            size=size,
+            rotation=0,
+        )
+        return media.PreparedMedia(path, probe, False, "none", size)
+
     async def make_thumbnail(self, path, out_dir, *, duration=None):
         if not self.thumbnails:
             return None
@@ -303,6 +334,7 @@ def env(tmp_path, monkeypatch):
     fake_media = FakeMedia()
     monkeypatch.setattr(media, "prepare_for_telegram", fake_media.prepare_for_telegram)
     monkeypatch.setattr(media, "make_thumbnail", fake_media.make_thumbnail)
+    monkeypatch.setattr(media, "prepare_image", fake_media.prepare_image)
 
     async def unknown_provider(url, **kwargs):
         return None
@@ -518,6 +550,89 @@ def test_albums_hold_ten_items_and_audio_is_not_mixed_with_videos(env):
     assert len(caption_holders) == 1
     assert result.sent == {"video": 11, "audio": 1}
     assert row["status"] == "done"
+
+
+def photo_items(*kinds):
+    """MediaItems of a post, "image" ones get a .jpg download."""
+    items = []
+    for index, kind in enumerate(kinds, start=1):
+        if kind == "image":
+            items.append(make_item(index, "image", duration=None, filesize=None))
+        else:
+            items.append(make_item(index, kind))
+    return items
+
+
+def test_photo_post_is_sent_with_send_photo(env):
+    env.site.items = photo_items("image")
+    env.site.extensions[1] = "jpg"
+    result, row = process_new(description="una foto")
+    [(_, chat_id, args, kwargs)] = env.tg.of("send_photo")
+    assert chat_id == 42
+    assert args[0].endswith("item-01.jpg")
+    assert kwargs["caption"] == "una foto"
+    assert kwargs["reply_to_message_id"] == 7
+    assert env.tg.of("send_video", "send_media_group") == []
+    assert row["media_type"] == "photo" and row["status"] == "done"
+    assert result.sent == {"photo": 1}
+    assert env.site.images == [True]  # Instagram: pictures were asked for
+
+
+def test_carousel_of_photos_and_videos_is_one_album(env):
+    env.site.items = photo_items("image", "video", "image")
+    env.site.extensions.update({1: "jpg", 3: "jpg"})
+    result, row = process_new(description="carosello")
+    [(_, _, args, _)] = env.tg.of("send_media_group")
+    entries = args[0]
+    assert [entry["type"] for entry in entries] == ["photo", "video", "photo"]
+    assert entries[0]["caption"] == "carosello"
+    assert "duration" not in entries[0] and "width" not in entries[0]
+    assert entries[1]["width"] == 720 and entries[1]["duration"] == 12.0
+    assert row["media_type"] == "album"
+    assert result.sent == {"photo": 2, "video": 1}
+
+
+def test_photos_and_videos_share_albums_but_audio_does_not(env):
+    env.site.items = photo_items(*(["image", "video"] * 6), "audio")
+    env.site.extensions.update({i: "jpg" for i in range(1, 13, 2)})
+    env.site.extensions[13] = "m4a"
+    process_new()
+    groups = [[e["type"] for e in call[2][0]] for call in env.tg.of("send_media_group")]
+    assert groups == [["photo", "video"] * 5, ["photo", "video"], ["audio"]]
+
+
+def test_refused_photo_is_sent_as_a_document(env):
+    env.site.items = photo_items("image")
+    env.site.extensions[1] = "jpg"
+    env.tg.respond(
+        "send_photo",
+        {
+            "ok": False,
+            "error_code": 400,
+            "description": "Bad Request: PHOTO_INVALID_DIMENSIONS",
+        },
+    )
+    _result, row = process_new()
+    [(_, _, args, _)] = env.tg.of("send_document")
+    assert args[0].endswith("item-01.jpg")
+    assert row["media_type"] == "document" and row["status"] == "done"
+
+
+def test_a_picture_that_cannot_be_prepared_is_skipped(env):
+    env.site.items = photo_items("image", "image")
+    env.site.extensions.update({1: "jpg", 2: "jpg"})
+    env.media.errors[1] = downloader.ConversionFailed("broken picture")
+    result, _row = process_new()
+    [(_, _, args, _)] = env.tg.of("send_photo")
+    assert args[0].endswith("item-02.jpg")
+    assert result.sent == {"photo": 1}
+
+
+def test_pictures_are_asked_for_only_for_image_providers(env):
+    env.site.extractor_key = "Youtube"
+    process_new(provider="Youtube")
+    process_new(url="https://www.instagram.com/p/other/", provider="Instagram")
+    assert env.site.images == [False, True]
 
 
 def test_album_part_failure_after_a_delivery_still_counts_as_done(env):

@@ -1278,3 +1278,84 @@ def test_concurrent_transcodes_are_limited(gen, monkeypatch, tmp_path):
     peak = 0
     run(scenario(3))
     assert peak == 3
+
+
+# ---------------------------------------------------------------------------
+# Pictures (photo posts, the photos of carousels)
+# ---------------------------------------------------------------------------
+LAVFI_PICTURE = ["-f", "lavfi", "-i", "testsrc=size=1080x1350:rate=1", "-frames:v", "1"]
+
+
+def _has_encoder(name: str) -> bool:
+    if not HAVE_FFMPEG:
+        return False
+    listed = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return f" {name} " in listed.stdout
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", ["photo.jpg", "photo.png"])
+def test_jpeg_and_png_pictures_are_sent_as_they_are(gen, tmp_path, name):
+    src = gen(name, *LAVFI_PICTURE)
+    prepared = run(media.prepare_image(src, _workdir(tmp_path)))
+    assert prepared.path == src
+    assert prepared.action == Action.NONE and prepared.compressed is False
+    assert (prepared.probe.display_width, prepared.probe.display_height) == (
+        1080,
+        1350,
+    )
+    assert prepared.original_size == os.path.getsize(src)
+
+
+@needs_ffmpeg
+@pytest.mark.skipif(not _has_encoder("libwebp"), reason="ffmpeg without libwebp")
+def test_other_picture_formats_become_a_jpeg_of_the_same_size(gen, tmp_path):
+    src = gen("photo.webp", *LAVFI_PICTURE, "-c:v", "libwebp")
+    prepared = run(media.prepare_image(src, _workdir(tmp_path)))
+    assert prepared.path.endswith("photo.tg.jpg")
+    assert prepared.action == Action.TRANSCODE
+    assert prepared.probe.vcodec == "mjpeg"
+    assert (prepared.probe.display_width, prepared.probe.display_height) == (
+        1080,
+        1350,
+    )
+
+
+@needs_ffmpeg
+def test_pictures_over_the_sendphoto_limits_are_shrunk(gen, tmp_path):
+    src = gen(
+        "huge.png",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=6000x4500:rate=1",
+        "-frames:v",
+        "1",
+    )
+    prepared = run(media.prepare_image(src, _workdir(tmp_path)))
+    probe = prepared.probe
+    assert prepared.path.endswith("huge.tg.jpg")
+    assert (probe.display_width, probe.display_height) == (media.PHOTO_MAX_SIDE, 1920)
+    assert probe.size <= media.PHOTO_MAX_BYTES
+
+
+@needs_ffmpeg
+def test_a_file_that_is_not_a_picture_is_refused(gen, tmp_path):
+    audio = gen("sound.m4a", *LAVFI_AUDIO, "-t", "1", "-c:a", "aac")
+    with pytest.raises(NoMedia):
+        run(media.prepare_image(audio, _workdir(tmp_path)))
+
+
+def test_picture_argv_fits_the_longest_side():
+    argv = media.picture_argv("ffmpeg", "/w/in.webp", "/w/out.jpg", max_side=2560)
+    assert argv[argv.index("-i") + 1] == "file:/w/in.webp"
+    assert argv[argv.index("-frames:v") + 1] == "1"
+    assert "min(2560,iw)" in argv[argv.index("-vf") + 1]
+    assert "force_original_aspect_ratio=decrease" in argv[argv.index("-vf") + 1]
+    assert argv[-3:] == ["-update", "1", "file:/w/out.jpg"]

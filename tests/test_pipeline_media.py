@@ -132,7 +132,7 @@ def env(tmp_path, monkeypatch, samples):
     telegram.install(monkeypatch)
     source = {"path": samples["h264"], "kind": "video"}
 
-    async def fetch_info(url, workdir, *, timeout=None):
+    async def fetch_info(url, workdir, *, timeout=None, images=False):
         item = MediaItem(
             index=1,
             id="x",

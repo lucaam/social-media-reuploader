@@ -256,7 +256,7 @@ class PreparedItem:
 
     file: DownloadedFile
     prepared: media.PreparedMedia
-    kind: str  # "video" | "audio"
+    kind: str  # "video" | "audio" | "photo" (Telegram's media types)
     thumbnail: str | None = None
 
     @property
@@ -270,17 +270,15 @@ class PreparedItem:
     def group_entry(self, caption: str | None) -> dict[str, Any]:
         """Item of ``telegram_api.send_media_group``."""
         probe = self.prepared.probe
-        entry: dict[str, Any] = {
-            "type": self.kind,
-            "path": self.prepared.path,
-            "duration": probe.duration,
-        }
+        entry: dict[str, Any] = {"type": self.kind, "path": self.prepared.path}
         if caption:
             entry["caption"] = caption
         if self.kind == "video":
+            entry["duration"] = probe.duration
             entry["width"] = probe.display_width
             entry["height"] = probe.display_height
-        else:
+        elif self.kind == "audio":
+            entry["duration"] = probe.duration
             entry["title"] = self.file.item.title
             entry["performer"] = self.file.item.uploader
         if self.thumbnail:
@@ -450,13 +448,21 @@ def retry_delay(attempt: int, retry_after: float | None = None) -> float:
     return max(delay, retry_after or 0.0)
 
 
+# Telegram albums mix photos and videos; audio only goes with audio.
+_ALBUM_FAMILY = {"photo": "visual", "video": "visual"}
+
+
+def _album_family(item: PreparedItem) -> str:
+    return _ALBUM_FAMILY.get(item.kind, item.kind)
+
+
 def album_groups(items: Sequence[PreparedItem]) -> list[list[PreparedItem]]:
-    """Consecutive items of the same kind, at most 10 per album."""
+    """Consecutive items that can share an album, at most 10 per album."""
     groups: list[list[PreparedItem]] = []
     for item in items:
         if (
             groups
-            and groups[-1][0].kind == item.kind
+            and _album_family(groups[-1][0]) == _album_family(item)
             and len(groups[-1]) < MAX_ALBUM_ITEMS
         ):
             groups[-1].append(item)
@@ -481,7 +487,7 @@ def is_tiktok_slideshow(info: MediaInfo, provider: str | None = None) -> bool:
 
 
 def common_kind(kinds: Iterable[str]) -> str | None:
-    """The one media kind of ``kinds`` ("video"/"audio"), None if mixed or empty."""
+    """The one media kind of ``kinds`` ("video"/"audio"/...), None if mixed or empty."""
     found = set(kinds)
     return found.pop() if len(found) == 1 else None
 
@@ -675,7 +681,8 @@ class RequestProcessor:
         self._delivered = False  # something was posted: never retry or fail it
         self._delivery: Delivery | None = None  # what was posted, once known
         self._method = "local"  # how the media reaches Telegram
-        self._kind: str | None = None  # "video"/"audio" (None: not known yet/mixed)
+        # "video"/"audio"/"image"/"photo" (None: not known yet, or mixed)
+        self._kind: str | None = None
 
     @property
     def maybe_posted(self) -> bool:
@@ -727,7 +734,11 @@ class RequestProcessor:
     async def _process(self) -> JobResult:
         workdir = await self._workdir()
         self._stage(Stage.EXTRACTING)
-        info = await downloader.fetch_info(self.request.url, workdir)
+        info = await downloader.fetch_info(
+            self.request.url,
+            workdir,
+            images=downloader.images_supported(self.request.provider),
+        )
         if not await asyncio.to_thread(
             providers.extractor_allowed, info.extractor_key, self.request.url
         ):
@@ -884,6 +895,9 @@ class RequestProcessor:
     async def _prepare(
         self, downloaded: DownloadedFile, workdir: str, max_bytes: int
     ) -> PreparedItem:
+        if downloaded.item.kind == "image":
+            picture = await media.prepare_image(downloaded.path, workdir)
+            return PreparedItem(downloaded, picture, "photo")
         # A too slow conversion raises downloader.ConversionTimeout (code
         # conversion_timeout, not retryable: a retry would repeat the same
         # encode); media does not count the wait for an encoder slot.
@@ -992,6 +1006,17 @@ class RequestProcessor:
             )
             return _first_message_id(result), "audio"
         try:
+            if item.kind == "photo":
+                result = await self._upload(
+                    lambda: telegram_api.send_photo(
+                        self.token,
+                        self.request.chat_id,
+                        item.prepared.path,
+                        caption=caption,
+                        reply_to_message_id=reply_to,
+                    )
+                )
+                return _first_message_id(result), "photo"
             result = await self._upload(
                 lambda: telegram_api.send_video(
                     self.token,
@@ -1010,8 +1035,9 @@ class RequestProcessor:
             if failure.error_code != 400:
                 raise
             logger.info(
-                "Request %s: sendVideo refused (%s); sending it as a document",
+                "Request %s: %s refused (%s); sending it as a document",
                 self.request.id,
+                "sendPhoto" if item.kind == "photo" else "sendVideo",
                 failure.detail,
             )
         result = await self._upload(

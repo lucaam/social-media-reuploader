@@ -1217,3 +1217,115 @@ async def prepare_for_telegram(
     if p.has_video:
         return await job.video()
     return await job.audio()
+
+
+# ---------------------------------------------------------------------------
+# Pictures (photo posts, the photos of carousels)
+# ---------------------------------------------------------------------------
+# sendPhoto limits (Bot API): at most 10 MB, width + height at most 10000.
+PHOTO_MAX_BYTES = 10 * MIB
+PHOTO_MAX_SIDES = 10000
+# Longest side of a picture that has to be shrunk (Telegram shows at most this).
+PHOTO_MAX_SIDE = 2560
+PICTURE_TIMEOUT = 60.0
+# Sent as they are; anything else (WebP, HEIC, AVIF, ...) becomes a JPEG.
+_PHOTO_CODECS = frozenset({"mjpeg", "png"})
+
+
+def picture_argv(ffmpeg: str, src: str, dst: str, *, max_side: int) -> list[str]:
+    """One JPEG frame of ``src``, its longest side at most ``max_side``."""
+    fit = (
+        f"scale='min({max_side},iw)':'min({max_side},ih)'"
+        ":force_original_aspect_ratio=decrease"
+    )
+    return [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-v",
+        "error",
+        "-y",
+        "-threads",
+        str(encode_threads()),
+        "-i",
+        _ff_path(src),
+        "-frames:v",
+        "1",
+        "-vf",
+        fit,
+        "-q:v",
+        "2",
+        "-f",
+        "image2",
+        "-update",
+        "1",
+        _ff_path(dst),
+    ]
+
+
+async def prepare_image(path: str, workdir: str) -> PreparedMedia:
+    """Return a picture that sendPhoto accepts.
+
+    JPEG and PNG pictures within the sendPhoto limits are used as they are.
+    Other formats (WebP, HEIC, AVIF, ...) become a JPEG of the same size,
+    and pictures over the limits a JPEG whose longest side is
+    :data:`PHOTO_MAX_SIDE`. An extreme aspect ratio is left alone: the caller
+    sends such a picture as a document when sendPhoto refuses it. Raises
+    :class:`NoMedia` when the file is not a picture and
+    :class:`ConversionFailed` when ffmpeg cannot convert it.
+    """
+    original_size = await asyncio.to_thread(os.path.getsize, path)
+    p = await probe(path)
+    if p is None:
+        if shutil.which("ffprobe") is None:
+            return _unprobed(path, original_size, PHOTO_MAX_BYTES)
+        raise ConversionFailed(f"ffprobe cannot read {os.path.basename(path)}")
+    if p.size != original_size:
+        p = replace(p, size=original_size)
+    width = p.display_width or p.width
+    height = p.display_height or p.height
+    if not p.has_video or not width or not height:
+        raise NoMedia("the downloaded file is not a picture")
+    fits = original_size <= PHOTO_MAX_BYTES and width + height <= PHOTO_MAX_SIDES
+    if fits and (p.vcodec or "") in _PHOTO_CODECS:
+        return PreparedMedia(path, p, False, Action.NONE, original_size)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ConversionFailed(
+            "ffmpeg is not installed: cannot convert the picture for Telegram"
+        )
+    stem = os.path.splitext(os.path.basename(path))[0]
+    dst = os.path.join(workdir, f"{stem}.tg.jpg")
+    max_side = max(width, height) if fits else PHOTO_MAX_SIDE
+    argv = picture_argv(ffmpeg, path, dst, max_side=max_side)
+    try:
+        result = await run_command(
+            argv, time_limit=PICTURE_TIMEOUT, label="picture conversion"
+        )
+    except DownloadTimeout as exc:
+        _unlink(dst)
+        raise ConversionFailed(f"picture conversion: {exc.detail}") from exc
+    except BaseException:
+        _unlink(dst)
+        raise
+    if result.returncode != 0:
+        _unlink(dst)
+        raise ConversionFailed(
+            f"picture conversion failed: {_last_lines(result.stderr)}",
+            stderr_tail=result.stderr,
+        )
+    out = await probe(dst)
+    if out is None or not out.has_video:
+        _unlink(dst)
+        raise ConversionFailed("picture conversion: the output cannot be read back")
+    logger.info(
+        "picture %s -> %s: %.1f MiB -> %.1f MiB (%sx%s)",
+        os.path.basename(path),
+        os.path.basename(dst),
+        original_size / MIB,
+        out.size / MIB,
+        out.display_width,
+        out.display_height,
+    )
+    return PreparedMedia(dst, out, False, Action.TRANSCODE, original_size)
