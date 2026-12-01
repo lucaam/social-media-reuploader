@@ -392,6 +392,41 @@ def test_privacy_toggle_persists(console):
     expect(html).not_to_have_attribute("data-privacy", "on")
 
 
+_PII_TITLES_JS = """
+() => [...document.querySelectorAll('.smr-pii[title], .smr-pii [title]')]
+  .map((el) => el.getAttribute('title'))
+"""
+
+
+def test_privacy_mode_hides_the_tooltips_of_personal_data(console):
+    # hovering a blurred link or description showed it in the native tooltip
+    page = console.page
+    toggle = page.locator("#privacyToggle")
+    console.open("#/requests", "requests")
+    titled = page.evaluate(_PII_TITLES_JS)
+    assert any(text.startswith("https://") for text in titled), titled
+    toggle.click()
+    expect(page.locator("html")).to_have_attribute("data-privacy", "on")
+    assert page.evaluate(_PII_TITLES_JS) == []
+    # rows rendered while the mode is on (a reload, another view, a drawer)
+    page.click("#refreshBtn")
+    console.wait_view("requests")
+    page.wait_for_timeout(300)
+    assert page.evaluate(_PII_TITLES_JS) == []
+    for route, view_id in (("#/chats", "chats"), ("#/access", "access")):
+        console.open(route, view_id)
+        assert page.evaluate(_PII_TITLES_JS) == [], route
+    console.open("#/requests", "requests")
+    link = page.locator("#view-requests .smr-pii.smr-external").first
+    link.hover()
+    assert link.get_attribute("title") is None
+    # off again: the tooltips are back
+    toggle.click()
+    expect(page.locator("html")).not_to_have_attribute("data-privacy", "on")
+    assert link.get_attribute("title", timeout=2000).startswith("https://")
+    assert page.locator("[data-pii-title]").count() == 0
+
+
 # ---------------------------------------------------------------------------
 # 8. Global search
 # ---------------------------------------------------------------------------

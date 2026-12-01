@@ -102,9 +102,58 @@ export function getPrivacy () {
   return document.documentElement.getAttribute('data-privacy') === 'on'
 }
 
+// Privacy mode and tooltips: a native title on a blurred element (or inside
+// one) would show the personal data on hover. While the mode is on, the
+// titles of .smr-pii elements and of their descendants are moved to
+// data-pii-title (also those added later: a MutationObserver), and put back
+// when it is turned off.
+const PII_TITLED = '.smr-pii[title], .smr-pii [title]'
+const TITLE_STASH = 'data-pii-title'
+let piiObserver = null
+
+function stashTitles (root) {
+  const found = root.nodeType === 1 && root.matches(PII_TITLED) ? [root] : []
+  if (root.querySelectorAll) found.push(...root.querySelectorAll(PII_TITLED))
+  for (const el of found) {
+    el.setAttribute(TITLE_STASH, el.getAttribute('title'))
+    el.removeAttribute('title')
+  }
+}
+
+function restoreTitles () {
+  for (const el of document.querySelectorAll('[' + TITLE_STASH + ']')) {
+    if (!el.hasAttribute('title')) el.setAttribute('title', el.getAttribute(TITLE_STASH))
+    el.removeAttribute(TITLE_STASH)
+  }
+}
+
+function guardTitles (on) {
+  if (!on) {
+    if (piiObserver) piiObserver.disconnect()
+    piiObserver = null
+    restoreTitles()
+    return
+  }
+  stashTitles(document)
+  if (piiObserver || typeof MutationObserver === 'undefined') return
+  piiObserver = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'attributes') stashTitles(record.target)
+      else for (const node of record.addedNodes) if (node.nodeType === 1) stashTitles(node)
+    }
+  })
+  piiObserver.observe(document.documentElement, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ['title', 'class']
+  })
+}
+
 function renderPrivacy (on) {
   if (on) document.documentElement.setAttribute('data-privacy', 'on')
   else document.documentElement.removeAttribute('data-privacy')
+  guardTitles(on)
   for (const toggle of document.querySelectorAll('[data-privacy-toggle], #privacyToggle')) {
     toggle.setAttribute('aria-pressed', on ? 'true' : 'false')
   }
