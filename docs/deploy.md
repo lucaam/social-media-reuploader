@@ -467,10 +467,14 @@ default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; f
   massima (fuori da questo intervallo vengono corretti, con un avviso in
   Sistema).
 - Conta come attività ogni richiesta HTTP della sessione (l'ultimo accesso è
-  salvato al più una volta al minuto). Il canale in tempo reale (WebSocket) non
-  conta: anche una console lasciata aperta in una scheda in background si
-  chiude, e al ritorno chiede di accedere di nuovo. La sessione scaduta per
-  inattività viene terminata con autore `gui:idle`, visibile in Attività.
+  salvato al più una volta al minuto), tranne quelle che la console fa da sola:
+  gli aggiornamenti automatici (eventi in tempo reale, timer, ritorno sulla
+  scheda, riconnessione) hanno l'header `X-SMR-Background: 1` e non contano.
+  Una scheda nascosta non ricarica nulla finché non torna visibile. Nemmeno il
+  canale in tempo reale (WebSocket) conta: anche una console lasciata aperta,
+  in primo piano o in una scheda in background, si chiude, e al ritorno chiede
+  di accedere di nuovo. La sessione scaduta per inattività viene terminata con
+  autore `gui:idle`, visibile in Attività.
 - `GET /api/me` riporta per la sessione corrente l'inizio, l'ultima attività,
   la scadenza (`session.expires_at`) e la scadenza per inattività
   (`session.idle_expires_at`); con il token Bearer `session` è `null`.

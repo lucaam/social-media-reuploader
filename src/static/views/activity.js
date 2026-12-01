@@ -593,7 +593,7 @@ export default function createView (ctx) {
   ctx.onEvents(onLive)
 
   const onVisibility = () => {
-    if (document.visibilityState === 'visible' && ctx.isVisible() && loadedOnce) resource.load()
+    if (document.visibilityState === 'visible' && ctx.isVisible() && loadedOnce) resource.load({ background: true })
   }
   document.addEventListener('visibilitychange', onVisibility)
 

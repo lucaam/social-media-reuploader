@@ -9,7 +9,14 @@
  *
  * Views create resources through ctx.resource(loader, opts), which wires
  * reloadOn (live events), visibility, polling, resync and disposal.
+ *
+ * Background loads: a load the resource starts by itself (invalidate(), the
+ * minIntervalMs wait), one asked with load({ background: true }) or inside
+ * api.inBackground() is not user activity. Its signal is marked
+ * (api.markBackground), so the loader's requests made with it carry the
+ * background header; one user load() in the same cycle makes it a user load.
  */
+import { inBackgroundNow, markBackground } from './api.js'
 
 let sequence = 0
 
@@ -38,6 +45,7 @@ export function createResource (loader, opts) {
   let lastStart = 0
   let seq = 0
   let controller = null
+  let userAsked = false // a load() of the user is pending (not background)
   const id = ++sequence
 
   function setLoading (value) {
@@ -54,6 +62,8 @@ export function createResource (loader, opts) {
   async function runOnce () {
     const mine = ++seq
     controller = new AbortController()
+    if (!userAsked) markBackground(controller.signal)
+    userAsked = false
     lastStart = Date.now()
     try {
       const result = await loader(controller.signal)
@@ -102,10 +112,14 @@ export function createResource (loader, opts) {
     get name () { return o.name || null },
     get primary () { return Boolean(o.primary) },
 
-    /** Load now (force skips minIntervalMs); resolves with the data. */
+    /**
+     * Load now (force skips minIntervalMs; background: not user activity);
+     * resolves with the data.
+     */
     load (loadOpts) {
       if (disposed) return Promise.resolve(undefined)
       const force = Boolean(loadOpts && loadOpts.force)
+      if (!(loadOpts && loadOpts.background) && !inBackgroundNow()) userAsked = true
       clearTimeout(timer)
       timer = null
       if (current) {
@@ -114,7 +128,7 @@ export function createResource (loader, opts) {
       }
       const wait = minIntervalMs - (Date.now() - lastStart)
       if (!force && lastStart && wait > 0) {
-        timer = setTimeout(() => { timer = null; resource.load({ force: true }) }, wait)
+        timer = setTimeout(() => { timer = null; resource.load({ force: true, background: true }) }, wait)
         return Promise.resolve(data)
       }
       return cycle()
@@ -128,13 +142,16 @@ export function createResource (loader, opts) {
         return
       }
       if (timer) return
-      timer = setTimeout(() => { timer = null; resource.load() }, coalesceMs)
+      timer = setTimeout(() => { timer = null; resource.load({ background: true }) }, coalesceMs)
     },
 
-    /** Called by core/views.js when the owner is shown. */
-    showOwner () {
+    /**
+     * Called by core/views.js when the owner is shown (by the user, or with
+     * { background: true } when the browser tab becomes visible again).
+     */
+    showOwner (showOpts) {
       if (disposed) return
-      if ((dirty || !loaded) && !current && !timer) resource.load()
+      if ((dirty || !loaded) && !current && !timer) resource.load(showOpts)
     },
 
     /** Does this event batch concern the resource (reloadOn)? */

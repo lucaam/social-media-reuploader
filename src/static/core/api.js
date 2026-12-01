@@ -117,21 +117,53 @@ export function openSession () {
   sessionOpen = true
 }
 
-// This tab's last API answer: every authenticated request moves the idle
-// deadline of the session on the server (core/shell.js computes the
-// "La sessione scade" banner from it, without asking api/me again: that
-// request would itself be activity). skewMs = server clock - this clock,
-// from the Date header (whole seconds).
+// Background requests: the ones the console makes by itself (timer,
+// live-event, resync and polling reloads, reconnection checks). They carry
+// BACKGROUND_HEADER, so the server does not count them as session activity:
+// a tab left open, even in the background, must not keep an unattended
+// session alive. A request is background when opts.background is set, when
+// its signal was marked (core/resource.js does it for the loads it starts by
+// itself), or when it starts inside inBackground(fn).
+export const BACKGROUND_HEADER = 'X-SMR-Background'
+const backgroundSignals = new WeakSet()
+let backgroundDepth = 0
+
+/** Mark an AbortSignal: the requests made with it are background. */
+export function markBackground (signal) {
+  if (signal) backgroundSignals.add(signal)
+  return signal
+}
+
+/** Run fn(): the requests (and resource loads) it starts synchronously are background. */
+export function inBackground (fn) {
+  backgroundDepth += 1
+  try {
+    return fn()
+  } finally {
+    backgroundDepth -= 1
+  }
+}
+
+/** Is the code running now inside inBackground()? */
+export function inBackgroundNow () {
+  return backgroundDepth > 0
+}
+
+// This tab's last user request: every authenticated request that is not
+// background moves the idle deadline of the session on the server
+// (core/shell.js computes the "La sessione scade" banner from it, without
+// asking api/me again: that request would itself be activity). skewMs =
+// server clock - this clock, from the Date header (whole seconds).
 let lastActivityAt = 0
 let skewMs = 0
 
-/** { at: ms (this clock) of the last successful api/ answer or 0, skewMs }. */
+/** { at: ms (this clock) of the last successful api/ user answer or 0, skewMs }. */
 export function activity () {
   return { at: lastActivityAt, skewMs }
 }
 
-function noteActivity (path, response) {
-  if (!response.ok || !path.startsWith('api/')) return
+function noteActivity (path, response, background) {
+  if (background || !response.ok || !path.startsWith('api/')) return
   const now = Date.now()
   lastActivityAt = now
   const date = Date.parse(response.headers.get('Date') || '')
@@ -140,7 +172,8 @@ function noteActivity (path, response) {
 
 /**
  * fetch() wrapper. opts: method, query, body (JSON), quiet (no toast),
- * authHandling (default true), timeoutMs (default 30000), signal.
+ * authHandling (default true), timeoutMs (default 30000), signal,
+ * background (not user activity, see BACKGROUND_HEADER).
  * Resolves with the parsed JSON (null for an empty or non-JSON body).
  */
 export async function request (path, opts) {
@@ -148,6 +181,8 @@ export async function request (path, opts) {
   const o = opts || {}
   const method = o.method || 'GET'
   const headers = { Accept: 'application/json' }
+  const background = Boolean(o.background) || backgroundDepth > 0 || Boolean(o.signal && backgroundSignals.has(o.signal))
+  if (background) headers[BACKGROUND_HEADER] = '1'
   const init = { method, credentials: 'same-origin', cache: 'no-store', headers }
   if (o.body !== undefined) {
     headers['Content-Type'] = 'application/json'
@@ -170,7 +205,7 @@ export async function request (path, opts) {
   let body = null
   try {
     response = await fetch(path + buildQuery(o.query), init)
-    noteActivity(path, response)
+    noteActivity(path, response, background)
     const type = response.headers.get('Content-Type') || ''
     if (type.includes('json')) {
       try {

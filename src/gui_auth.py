@@ -119,6 +119,9 @@ LOGIN_FAILURE_WINDOW_SECONDS = 300.0
 # X-Forwarded-For, the client chooses the address the per-address limit sees.
 LOGIN_MAX_TOTAL_FAILURES = 100
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Sent by the console on the requests it makes by itself (timer, live-event
+# and resync reloads): they are not activity for the idle timeout.
+BACKGROUND_HEADER = "X-SMR-Background"
 
 _GROUP_CLAIMS = ("groups", "memberOf", "member_of")
 _MAX_CLAIM_LENGTH = 256
@@ -623,8 +626,9 @@ def resolve_principal(
 
     Raises :class:`AuthError` for a wrong/throttled bearer token and lets DB
     errors propagate (they are not "not admin"). Only HTTP requests count as
-    session activity: the periodic re-checks of an open WebSocket must not
-    keep an unattended console logged in.
+    session activity, and not those marked :data:`BACKGROUND_HEADER` (the
+    console's own automatic reloads): neither they nor the periodic re-checks
+    of an open WebSocket may keep an unattended console logged in.
     """
     if settings.token_enabled:
         token = bearer_token(conn.headers)
@@ -641,8 +645,14 @@ def resolve_principal(
         lookup_session=lookup_session,
         touch_session=touch_session,
         revoke_session=revoke_session,
-        record_activity=conn.scope.get("type") == "http",
+        record_activity=conn.scope.get("type") == "http"
+        and not is_background(conn.headers),
     )
+
+
+def is_background(headers: Headers) -> bool:
+    """A request the console made by itself (see :data:`BACKGROUND_HEADER`)."""
+    return (headers.get(BACKGROUND_HEADER) or "").strip() == "1"
 
 
 def _bearer_principal(

@@ -129,6 +129,31 @@ def test_a_session_used_in_time_stays_and_is_touched():
     assert me["session"]["last_seen_at"] == row["last_seen_at"]
 
 
+def test_background_refreshes_are_not_activity():
+    # the console marks its own timer / live-event / resync reloads: a tab
+    # left open must not keep the session alive by itself
+    client = logged_in()
+    seen = ago(gui_auth.DEFAULT_SESSION_IDLE_TIMEOUT - 120)
+    set_session_times(last_seen_at=seen)
+    background = {gui_auth.BACKGROUND_HEADER: "1"}
+    for path in ("/api/dashboard", "/api/requests", "/api/me", "/api/worker"):
+        response = client.get(path, headers=background)
+        assert response.status_code == 200, path
+    assert session_rows()[0]["last_seen_at"] == seen
+    assert client.get("/api/me", headers=background).json()["session"][
+        "last_seen_at"
+    ] == (seen)
+    # still checked: once idle for too long, a background request ends it
+    set_session_times(last_seen_at=ago(gui_auth.DEFAULT_SESSION_IDLE_TIMEOUT + 1))
+    assert client.get("/api/requests", headers=background).status_code == 401
+    assert session_rows()[0]["revoked_by"] == "gui:idle"
+    # any other value, or none, is a user request
+    client = logged_in()
+    set_session_times(last_seen_at=seen)
+    assert client.get("/api/me", headers={gui_auth.BACKGROUND_HEADER: "0"}).is_success
+    assert session_rows()[-1]["last_seen_at"] != seen
+
+
 def test_the_idle_timeout_can_be_disabled():
     app = gui.create_app(settings(session_idle_timeout=0.0))
     client = logged_in(app)

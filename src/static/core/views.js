@@ -49,6 +49,7 @@ let openKind = null
 let liveUnsubscribers = []
 let pollTimer = null
 let showToken = 0
+let visibilityListening = false
 
 /** The view modules present on the server (<html data-views>). */
 export function availableModules () {
@@ -109,7 +110,9 @@ function baseContext (entry) {
     resource (loader, opts) {
       const resource = createResource(loader, {
         ...(opts || {}),
-        owner: { isVisible: () => entry.visible, onPrimary: entry.onPrimary }
+        // A hidden browser tab only marks its resources dirty: onVisibility()
+        // reloads them when it is shown again.
+        owner: { isVisible: () => entry.visible && documentVisible(), onPrimary: entry.onPrimary }
       })
       entry.resources.add(resource)
       return resource
@@ -132,7 +135,7 @@ function baseContext (entry) {
       const timer = setInterval(() => {
         if (entry.visible && documentVisible()) {
           try {
-            fn()
+            api.inBackground(fn) // a timer reload is not user activity
           } catch (error) {
             console.error('Timer of ' + entry.key + ' failed', error)
           }
@@ -218,6 +221,10 @@ export function mountViews (target) {
       onResync(resyncAll),
       store.subscribe('live', updatePolling)
     ]
+  }
+  if (!visibilityListening) {
+    document.addEventListener('visibilitychange', onVisibility)
+    visibilityListening = true
   }
   updatePolling(store.get('live'))
 }
@@ -319,9 +326,9 @@ export async function refreshCurrent () {
   await Promise.allSettled(loads)
 }
 
-async function refreshWorker () {
+async function refreshWorker (background) {
   try {
-    const worker = await api.get('api/worker', null, { quiet: true })
+    const worker = await api.get('api/worker', null, { quiet: true, background: Boolean(background) })
     store.set('worker', worker)
   } catch (error) { /* the pill keeps the last state */ }
 }
@@ -335,7 +342,20 @@ export function resyncAll () {
   for (const entry of allEntries()) {
     for (const resource of entry.resources) resource.invalidate()
   }
-  refreshWorker()
+  refreshWorker(true)
+}
+
+/**
+ * The browser tab is visible again: reload what changed while it was hidden
+ * (the invalidations then only marked the resources dirty). Not user
+ * activity: the user may not be there.
+ */
+function onVisibility () {
+  if (!documentVisible()) return
+  for (const entry of allEntries()) {
+    if (!entry.visible) continue
+    for (const resource of entry.resources) resource.showOwner({ background: true })
+  }
 }
 
 function dispatchEvents (events) {
@@ -347,7 +367,7 @@ function dispatchEvents (events) {
     if (!entry.visible || !documentVisible()) continue
     for (const fn of [...entry.eventHandlers]) {
       try {
-        fn(events)
+        api.inBackground(() => fn(events))
       } catch (error) {
         console.error('Event handler of ' + entry.key + ' failed', error)
       }
@@ -369,7 +389,7 @@ function updatePolling (live) {
       if (!entry.visible) continue
       for (const resource of entry.resources) resource.invalidate()
     }
-    refreshWorker()
+    refreshWorker(true)
   }, POLL_MS)
 }
 
@@ -533,6 +553,8 @@ export async function syncOverlay (route) {
 export function disposeAll () {
   clearInterval(pollTimer)
   pollTimer = null
+  document.removeEventListener('visibilitychange', onVisibility)
+  visibilityListening = false
   for (const off of liveUnsubscribers) off()
   liveUnsubscribers = []
   for (const entry of overlays.values()) {

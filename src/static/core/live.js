@@ -102,7 +102,7 @@ function connect () {
     setLive('offline')
     if (!wanted) return
     if (event.code === CLOSE_POLICY) {
-      recheck().then((result) => {
+      recheck({ background: true }).then((result) => {
         if (result === 'admin' && wanted) scheduleReconnect()
       })
       return
@@ -120,7 +120,7 @@ function scheduleReconnect () {
     timer = null
     if (!wanted || socket) return
     // A refused handshake looks like a network error: check the session first.
-    const result = await recheck()
+    const result = await recheck({ background: true })
     if (result === 'admin' && wanted) connect()
   }, delay)
 }
@@ -129,7 +129,7 @@ function onVisibility () {
   if (document.visibilityState !== 'visible' || !wanted || socket) return
   clearTimeout(timer)
   timer = null
-  recheck().then((result) => {
+  recheck({ background: true }).then((result) => {
     if (result === 'admin' && wanted) connect()
   })
 }

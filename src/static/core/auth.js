@@ -115,15 +115,16 @@ let rechecking = null
  * Ask the server who we are and switch screen accordingly. On a network
  * error nothing changes (the answer is then the current state).
  */
-export function recheck () {
-  if (!rechecking) rechecking = askServer().finally(() => { rechecking = null })
+export function recheck (opts) {
+  const background = Boolean(opts && opts.background)
+  if (!rechecking) rechecking = askServer(background).finally(() => { rechecking = null })
   return rechecking
 }
 
-async function askServer () {
+async function askServer (background) {
   let me
   try {
-    me = await get('api/me', null, { quiet: true, authHandling: false })
+    me = await get('api/me', null, { quiet: true, authHandling: false, background })
   } catch (error) {
     const current = store.get('me')
     if (current && current.is_admin) return 'admin'

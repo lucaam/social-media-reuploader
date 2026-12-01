@@ -777,3 +777,81 @@ def test_view_contract_error_state(console_factory):
     view.get_by_role("button", name="Riprova").click()
     expect(view).to_have_attribute("data-state", "ready")
     expect(view.locator("table.smr-table tbody tr")).to_have_count(5)
+
+
+# ---------------------------------------------------------------------------
+# Idle timeout: the console's own reloads are not activity
+# ---------------------------------------------------------------------------
+_SET_VISIBILITY_JS = """
+(state) => {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state })
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => state === 'hidden' })
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+"""
+DASHBOARD_REQUEST = re.compile(r"/api/dashboard\?")
+
+
+def _last_seen() -> str | None:
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT last_seen_at FROM gui_sessions WHERE revoked_at IS NULL"
+            " ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return row["last_seen_at"] if row else None
+
+
+def _set_last_seen(value: str) -> None:
+    with db.write() as conn:
+        conn.execute("UPDATE gui_sessions SET last_seen_at = ?", (value,))
+
+
+def test_automatic_reloads_do_not_keep_the_session_alive(console):
+    # SESSION_IDLE_TIMEOUT_SECONDS must end a console left open (even in a
+    # background tab): live-event, timer and visibility reloads carry the
+    # background header, and the server does not touch last_seen_at for them
+    page = console.page
+    seed = console.server.seed
+    console.open("#/overview", "overview")
+    dashboards: list[str | None] = []
+
+    def on_request(request):
+        if DASHBOARD_REQUEST.search(request.url):
+            dashboards.append(request.headers.get("x-smr-background"))
+
+    page.on("request", on_request)
+    seen = db.iso_from_ts(datetime.now(UTC).timestamp() - 300)
+    _set_last_seen(seen)
+
+    # a live event on a visible tab: reloaded in the background
+    with page.expect_request(DASHBOARD_REQUEST, timeout=15000):
+        db.create_request(seed.chats["private"], "https://example.com/idle-1")
+    page.wait_for_timeout(300)
+    assert dashboards and set(dashboards) == {"1"}, dashboards
+    assert _last_seen() == seen
+
+    # a hidden tab only marks the dashboard dirty
+    page.evaluate(_SET_VISIBILITY_JS, "hidden")
+    dashboards.clear()
+    page.wait_for_timeout(5500)  # past the overview's minIntervalMs
+    for n in range(2):
+        db.create_request(seed.chats["private"], f"https://example.com/idle-h{n}")
+        page.wait_for_timeout(3000)
+    assert dashboards == []
+    assert _last_seen() == seen
+
+    # shown again: one reload of what changed, still not activity
+    with page.expect_request(DASHBOARD_REQUEST, timeout=10000):
+        page.evaluate(_SET_VISIBILITY_JS, "visible")
+    page.wait_for_timeout(300)
+    assert dashboards == ["1"], dashboards
+    assert _last_seen() == seen
+
+    # a user request is activity
+    dashboards.clear()
+    with page.expect_request(DASHBOARD_REQUEST, timeout=10000):
+        page.click("#refreshBtn")
+    expect(page.locator("#view-overview")).to_have_attribute("data-state", "ready")
+    page.wait_for_timeout(300)
+    assert dashboards[0] is None, dashboards
+    assert _last_seen() != seen
