@@ -34,6 +34,17 @@ def assert_route(locator, view: str, start: str, **query: str) -> None:
     assert abs(delta.total_seconds()) < 30, (moment, start)
 
 
+def click_bar(page, selector: str) -> None:
+    """Click the middle of the first bar of a Chart.js canvas."""
+    canvas = page.locator(selector)
+    canvas.scroll_into_view_if_needed()
+    point = canvas.evaluate("""(canvas) => {
+          const bar = window.Chart.getChart(canvas).getDatasetMeta(0).data[0]
+          return { x: (bar.x + bar.base) / 2, y: bar.y }
+        }""")
+    canvas.click(position=point)
+
+
 def window_counts(seed, hours: int) -> Counter:
     """Statuses of the requests created in the last ``hours`` hours (from the DB)."""
     since = (seed.now - timedelta(hours=hours)).isoformat(timespec="microseconds")
@@ -264,6 +275,18 @@ def test_overview_attention_and_chart_links(console, api):
         "[data-chart-card=providers] .smr-chart-link", has_text="Sconosciuto"
     )
     assert_route(unknown, "requests", start, provider="none")
+    # clicking a bar of the provider chart opens the filtered requests
+    first = data["providers"][0]["provider"] or "none"
+    click_bar(page, "#view-overview [data-chart=providers] canvas")
+    expect(page).to_have_url(re.compile(rf"#/requests\?provider={first}&from="))
+    page.go_back()
+    console.wait_view("overview")
+    top = data["error_codes"][0]["error_code"]
+    click_bar(page, "#view-overview [data-chart=errors] canvas")
+    expect(page).to_have_url(re.compile(rf"#/requests\?error_code={top}&from="))
+    page.go_back()
+    console.wait_view("overview")
+
     view.locator("[data-attention=failed] a").click()
     expect(page).to_have_url(re.compile(r"#/requests\?status=failed&from="))
     expect(page.locator("#view-requests")).to_be_visible()
