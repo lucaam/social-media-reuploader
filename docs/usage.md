@@ -119,17 +119,33 @@ pubblicate: yt-dlp ne fornisce solo i video.
 
 ## GUI di amministrazione
 
-La GUI mostra le richieste (con filtro e ricerca), la coda, lo stato del worker,
-le chat limitate e gli utenti, e permette di:
+La console ha una barra in alto (ricerca, stato del worker e degli
+aggiornamenti in tempo reale, aggiorna, tema, modalità riservata, utente), un
+menu laterale (un pannello a scomparsa sul telefono) e queste sezioni:
 
-- annullare le richieste in coda;
-- rimettere in coda richieste fallite, annullate o rifiutate;
-- azzerare i limiti di una chat o di tutte;
-- gestire gli utenti amministratori;
-- ripulire lo storico (le richieste attive non vengono toccate).
+| Sezione | A cosa serve |
+|---|---|
+| **Panoramica** | Lo stato del servizio (worker, coda, chat bloccate, connessione), l'elenco "Da controllare" e i numeri del periodo (24 ore, 7 o 30 giorni) con il confronto con il periodo precedente, i grafici e la durata mediana. |
+| **Coda** | I job in esecuzione con la fase (analisi, download, conversione, invio), le richieste in coda e differite (annullabili una per una o in blocco) e quelle da riprovare. |
+| **Richieste** | Tutte le richieste, con filtri per stato, sito, tipo di contenuto, errore, chat e date (conservati nell'indirizzo, che si può condividere), ordinamento, selezione multipla per rimettere in coda o annullare ed esportazione CSV/JSON. |
+| **Chat e limiti** | Ogni chat con i suoi numeri e lo stato del limite di frequenza; sblocco di una chat o di tutte, con o senza rimessa in coda dei link rifiutati. |
+| **Attività** | Il registro: chi ha fatto cosa e quando (azioni amministrative, accessi, richieste, limiti, manutenzione). |
+| **Accessi** | La tua sessione, le sessioni attive (anche quelle concluse) da terminare, gli utenti e i loro ruoli. |
+| **Sistema** | Versioni, avvisi di configurazione, impostazioni di accesso, limiti effettivi, impostazioni del bot, preferenze della console e pulizia dello storico. |
 
-Ogni azione è una scrittura nel database: il bot la vede al controllo successivo
-della coda (`WORKER_POLL_SECONDS`).
+Il dettaglio di una richiesta (con il motivo di un errore, l'azione consigliata e
+la cronologia) e quello di una chat si aprono in un pannello laterale e hanno un
+indirizzo proprio (per esempio `#/requests?request=123`).
+
+Scorciatoie: `/` porta alla ricerca (accetta `#123` per una richiesta,
+`chat:-100…` o un id negativo per una chat, qualsiasi altro testo cerca tra le
+richieste); `Esc` chiude pannelli, finestre e menu. Il tema (chiaro, scuro o
+automatico) e la modalità riservata (sfoca i dati personali quando condividi lo
+schermo; non è una protezione) restano salvati nel browser.
+
+Le azioni distruttive chiedono conferma (per le più pericolose bisogna scrivere
+una parola, per esempio `ELIMINA`). Ogni azione è una scrittura nel database: il
+bot la vede al controllo successivo della coda (`WORKER_POLL_SECONDS`).
 
 Accesso:
 
@@ -143,8 +159,11 @@ La GUI richiede sempre una `SECRET_KEY` robusta (firma i cookie di sessione).
 Servita in HTTPS il cookie diventa `Secure` da solo (`SESSION_COOKIE_SECURE=auto`,
 il default, quando uvicorn si fida del reverse proxy); `true` lo forza.
 Le sessioni sono salvate nel database: l'uscita le termina davvero e dalla
-scheda Utenti puoi vedere le sessioni attive e chiuderle (anche tutte tranne
+sezione Accessi puoi vedere le sessioni attive e chiuderle (anche tutte tranne
 la tua).
+
+Tutti i file della console (Bootstrap, Bootstrap Icons, Chart.js compresi) sono
+serviti dalla GUI stessa: il browser non contatta nessun altro sito.
 
 ## Health check e metriche
 

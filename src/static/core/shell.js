@@ -329,10 +329,6 @@ function bindOnce () {
   })
   $('logoutBtn').addEventListener('click', () => { logout() })
   $('privacyToggle').addEventListener('click', () => setPrivacy(!getPrivacy()))
-  for (const button of document.querySelectorAll('[data-theme-menu-button]')) {
-    const panel = document.getElementById(button.getAttribute('aria-controls'))
-    if (panel) bindMenu(button, panel)
-  }
   bindMenu($('userMenuBtn'), $('userMenu'))
   $('navToggle').addEventListener('click', openDrawer)
   $('navDrawerClose').addEventListener('click', closeDrawer)

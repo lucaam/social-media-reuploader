@@ -37,6 +37,8 @@ function openDialog (build) {
     }
     const parts = build({ titleId, finish, dialog })
     dialog.append(...parts.nodes)
+    // closed by the browser itself (e.g. a repeated Escape): still resolve
+    dialog.addEventListener('close', () => { if (!done) finish(parts.cancelValue) })
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault()
       if (!parts.busy || !parts.busy()) finish(parts.cancelValue)

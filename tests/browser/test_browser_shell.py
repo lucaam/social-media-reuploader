@@ -79,6 +79,15 @@ def test_spa_login_screen_in_dark_mode(console_factory):
     expect(console.page.locator("html")).to_have_attribute("data-bs-theme", "dark")
     console.assert_contrast("label[for=tokenInput]")
     console.screenshot("spa-login")
+    # the theme menu in the corner of the login screen
+    corner = console.page.locator("#loginScreen [data-theme-menu-button]")
+    corner.click()
+    menu = console.page.locator("#authThemeMenu")
+    expect(menu).to_be_visible()
+    menu.get_by_role("menuitemradio", name="Chiaro").click()
+    expect(console.page.locator("html")).to_have_attribute("data-bs-theme", "light")
+    expect(menu).to_be_hidden()
+    expect(corner).to_be_focused()
 
 
 def test_logout_then_a_revoked_session_returns_to_the_login(console, api):

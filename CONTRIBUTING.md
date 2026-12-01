@@ -36,6 +36,21 @@ REQUESTS_DB=/tmp/smr-tests/requests.db python -m pytest -q
 I test non usano la rete né Telegram; i test dei media vengono saltati se
 ffmpeg manca. Ogni nuova funzionalità o correzione arriva con i suoi test.
 
+La console di amministrazione si prova anche in un browser vero (Playwright e
+Chromium, `tests/browser/`; senza Playwright quei test vengono saltati):
+
+```bash
+pip install -r requirements-browser.txt && python -m playwright install chromium
+REQUESTS_DB=/tmp/smr-tests/requests.db python -m pytest -q -m browser tests/browser
+```
+
+Ogni vista va provata in entrambi i temi e sul telefono, senza errori nella
+console del browser. Il JavaScript della console non usa mai `innerHTML` e
+simili (la CSP impone Trusted Types): il DOM si costruisce con
+`src/static/core/dom.js`. Gli screenshot finiscono in
+`${SMR_SCREENSHOTS_DIR:-/tmp/smr-gui-screenshots}`. I file di terze parti in
+`src/static/vendor/` si aggiornano solo con `scripts/vendor_assets.py`.
+
 Per il chart Helm:
 
 ```bash
@@ -108,7 +123,7 @@ Riscrivi la storia solo sui tuoi branch di feature.
 
 | Workflow | Quando | Cosa |
 |---|---|---|
-| `ci.yml` | PR; su `main` richiamato da `release.yml` | test con ffmpeg (job `build`), pre-commit e `check_docs.py`, Helm lint + unittest + kubeconform, actionlint + zizmor, build della documentazione, build e smoke test dell'immagine (`scripts/smoke_test_image.sh`); solo sulle PR che toccano immagine o release, la *Release dry run* (piano, chart e immagine `linux/amd64` e `linux/arm64` costruiti come nella release, su un registry locale; check non obbligatori) |
+| `ci.yml` | PR; su `main` richiamato da `release.yml` | test con ffmpeg (job `build`), pre-commit e `check_docs.py`, Helm lint + unittest + kubeconform, actionlint + zizmor, build della documentazione, build e smoke test dell'immagine (`scripts/smoke_test_image.sh`), test della console nel browser (job "GUI browser tests", con gli screenshot come artefatto); solo sulle PR che toccano immagine o release, la *Release dry run* (piano, chart e immagine `linux/amd64` e `linux/arm64` costruiti come nella release, su un registry locale; check non obbligatori) |
 | `pr-title.yml` | PR | titolo della PR (job `commitlint`) e release che produrrà |
 | `release.yml` | push su `main`, avvio manuale | stessi controlli di `ci.yml`, poi versione, immagine (amd64 e arm64 su runner nativi), indice firmato e chart; infine un solo job pubblica tag dell'immagine, chart, tag e release ([RELEASE.md](RELEASE.md)) |
 | `docs-deploy.yml` | push su `main` che tocca la documentazione | sito su GitHub Pages |

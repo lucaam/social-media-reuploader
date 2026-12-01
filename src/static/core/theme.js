@@ -6,6 +6,8 @@
  * setting in auto mode, syncs other tabs (storage event) and lets charts
  * rebuild on changes (onThemeChange).
  */
+import { bindMenu } from './menu.js'
+
 const THEME_KEY = 'smr-theme'
 const PRIVACY_KEY = 'smr-privacy'
 const PREF_PREFIX = 'smr-pref:'
@@ -125,7 +127,8 @@ export function setPref (name, value) {
   storageSet(PREF_PREFIX + name, value === null || value === undefined ? null : String(value))
 }
 
-/** Bind the [data-theme-value] items, the OS listener and cross-tab sync. */
+/** Bind the theme menus ([data-theme-menu-button] + [data-theme-value]
+ * items), the OS listener and the cross-tab sync. */
 export function initTheme () {
   if (initialized) return
   initialized = true
@@ -143,6 +146,11 @@ export function initTheme () {
     const item = event.target instanceof Element ? event.target.closest('[data-theme-value]') : null
     if (item) setPreference(item.dataset.themeValue)
   })
+  // the theme menus of the top bar and of the login screen
+  for (const button of document.querySelectorAll('[data-theme-menu-button]')) {
+    const panel = document.getElementById(button.getAttribute('aria-controls'))
+    if (panel) bindMenu(button, panel)
+  }
   apply()
   renderPrivacy(getPrivacy())
 }

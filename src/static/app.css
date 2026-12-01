@@ -245,6 +245,13 @@ pre {
   color: var(--smr-text-muted) !important;
 }
 
+/* inputs sit on cards: the surface, not the page background */
+.form-control,
+.form-select,
+.form-check-input {
+  --bs-body-bg: var(--smr-surface);
+}
+
 /* ------------------------------------------------------------------ logo */
 .smr-logo {
   display: inline-flex;
@@ -308,7 +315,8 @@ pre {
   color: var(--smr-text-muted);
 }
 
-.smr-auth-corner {
+.smr-auth-corner,
+.smr-auth-corner.smr-menu {
   position: absolute;
   top: 1rem;
   right: 1rem;

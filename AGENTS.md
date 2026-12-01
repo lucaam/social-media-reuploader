@@ -26,11 +26,16 @@ Prompt suggerito:
 Comandi utili per l'agente umano o per esecuzione automatica:
 
 ```bash
-# dipendenze (servono anche ffmpeg/ffprobe nel PATH; deno arriva con requirements.txt)
+# dipendenze (servono anche ffmpeg/ffprobe nel PATH; deno, per yt-dlp, arriva con requirements.txt)
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
-# test (database usa-e-getta, nessuna rete)
+pip install -r requirements.txt -r requirements-dev.txt -r requirements-browser.txt
+python -m playwright install chromium   # test della GUI nel browser (una volta)
+# test (database usa-e-getta, nessuna rete); SMR_BROWSER_TESTS=0 salta quelli nel browser
 REQUESTS_DB=/tmp/smr-tests/requests.db python -m pytest -q
+# solo la GUI nel browser (Playwright; screenshot in ${SMR_SCREENSHOTS_DIR:-/tmp/smr-gui-screenshots})
+SMR_BROWSER_TESTS=required REQUESTS_DB=/tmp/smr-tests/requests.db python -m pytest -q -m browser tests/browser
+# file di terze parti della GUI (src/static/vendor)
+python scripts/vendor_assets.py check
 # lint
 pre-commit run --all-files && python scripts/check_docs.py
 # avvia il bot in locale (MODE=polling è il default; webhook richiede WEBHOOK_URL)
@@ -52,6 +57,9 @@ scripts/smoke_test_image.sh your-registry/social-media-reuploader:dev 0.0.0-dev
 - `src/config.py` è l'unica fonte delle impostazioni: una nuova impostazione va anche nella tabella del README e
   nella mappa `env` di `charts/social-media-reuploader/values.yaml` (`scripts/check_docs.py` lo verifica).
 - Bot e GUI sono processi separati che condividono solo il database SQLite: una sola istanza del bot per token.
+- GUI: moduli ES senza bundler (`src/static/core/` + una vista per file in `src/static/views/`, registrate in
+  `core/views.js`), nessuna CDN (`src/static/vendor/`), CSP `'self'` con Trusted Types: mai `innerHTML` & co., il
+  DOM si costruisce con `core/dom.js`. I test della GUI sono in Playwright (`tests/browser/`), non più in deno.
 - Nessun commit di versione: il tag `vX.Y.Z` è l'unica fonte della versione, iniettata in fase di build (immagine:
   `--build-arg VERSION` → `SMR_VERSION`; chart: `helm package --version --app-version`; `Chart.yaml` resta `0.0.0`).
   Regole e workflow in `RELEASE.md`; lo script è `scripts/release/version.py` (test in
