@@ -41,6 +41,19 @@ function elapsedText (startedMs) {
   return 'da ' + fmtSeconds(seconds)
 }
 
+/**
+ * core/views.js moves the focus to the view's h1 right after show(); on the
+ * first show the module loads asynchronously, so the user may already have
+ * opened a menu or a dialog: give the focus back to it.
+ */
+function keepFocusInPopups () {
+  const active = document.activeElement
+  if (!active || typeof active.closest !== 'function' || !active.closest('[role=menu]:not([hidden]), dialog[open]')) return
+  queueMicrotask(() => {
+    if (active.isConnected && document.activeElement !== active) active.focus()
+  })
+}
+
 export default function createView (ctx) {
   loadStylesheet('static/views/queue.css')
   ctx.root.classList.add('smr-queue')
@@ -517,7 +530,9 @@ export default function createView (ctx) {
   ctx.every(1000, tick)
 
   return {
-    show () {},
+    show () {
+      keepFocusInPopups()
+    },
     dispose () {
       runningNodes.clear()
     }

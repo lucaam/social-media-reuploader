@@ -413,6 +413,30 @@ def test_overview_error_state_and_retry(console_factory):
     )
 
 
+def test_focus_stays_in_a_menu_opened_while_the_view_loads(console_factory):
+    """The view module loads after the login: a menu opened meanwhile keeps
+    the focus (core/views.js focuses the h1 after show()); navigating still
+    moves the focus to the new view's title."""
+    console = console_factory("light")
+    page = console.page
+    page.click("#themeMenuBtn")
+    menu = page.locator("#themeMenu")
+    checked = menu.locator("[aria-checked=true]")
+    expect(checked).to_be_focused()
+    console.wait_view("overview")
+    page.wait_for_timeout(300)
+    expect(checked).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(page.locator("#themeMenuBtn")).to_be_focused()
+
+    page.locator("#navList .smr-nav-link[data-view=queue]").click()
+    console.wait_view("queue")
+    expect(page.locator("#view-queue-title")).to_be_focused()
+    page.locator("#navList .smr-nav-link[data-view=overview]").click()
+    expect(page.locator("#view-overview-title")).to_be_focused()
+
+
 def test_overview_startup_fetches_the_dashboard_once(console):
     page = console.page
     seen: list[str] = []
