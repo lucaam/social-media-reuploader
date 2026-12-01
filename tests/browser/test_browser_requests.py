@@ -464,6 +464,34 @@ def test_export_csv_and_json(console, api):
     assert events["total"] == 2
 
 
+def test_the_export_menu_works_with_the_keyboard(console):
+    page = console.page
+    console.open("#/requests?status=failed", "requests")
+    button = page.locator("#requestsExportBtn")
+    button.focus()
+    page.keyboard.press("ArrowDown")
+    menu = page.get_by_role("menu", name="Esporta le richieste filtrate")
+    expect(menu).to_be_visible()
+    expect(button).to_have_attribute("aria-expanded", "true")
+    csv_item = menu.get_by_role("menuitem", name="CSV")
+    expect(csv_item).to_be_focused()
+    expect(csv_item).to_have_attribute(
+        "href", re.compile(r"^api/requests/export\?format=csv&status=failed")
+    )
+    page.keyboard.press("ArrowDown")
+    expect(menu.get_by_role("menuitem", name="JSON")).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    include = menu.get_by_role("menuitemcheckbox", name="Includi testo dei messaggi")
+    expect(include).to_be_focused()
+    page.keyboard.press("Space")
+    expect(include).to_have_attribute("aria-checked", "true")
+    expect(menu).to_be_visible()  # a checkbox does not close the menu
+    expect(csv_item).to_have_attribute("href", re.compile(r"include_text=1"))
+    page.keyboard.press("Escape")
+    expect(menu).to_be_hidden()
+    expect(button).to_be_focused()
+
+
 # ---------------------------------------------------------------------------
 # Live updates
 # ---------------------------------------------------------------------------
@@ -480,6 +508,7 @@ def test_new_requests_show_a_pill_on_page_2_and_refresh_page_1(console, api):
     db.create_request(seed.chats["private"], "https://example.com/live-1")
     expect(pill).to_have_text("1 nuova richiesta · Aggiorna", timeout=10000)
     assert row_ids(page) == before  # rows never move under the user
+    console.assert_contrast("#requestsLivePill")
     db.create_request(seed.chats["private"], "https://example.com/live-2")
     expect(pill).to_have_text("2 nuove richieste · Aggiorna", timeout=10000)
     pill.click()
