@@ -230,6 +230,54 @@ def test_queue_live_reload_and_details(console):
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
+def test_the_focus_stays_in_the_table_after_a_cancel(console):
+    # the row (and its button) goes away: the focus moved to <body> and the
+    # next Tab restarted from the skip link
+    page = console.page
+    seed = console.server.seed
+    first, second = seed.requests["queued_private"], seed.requests["queued_channel"]
+    view = open_queue(console)
+    ids = [
+        int(key)
+        for key in section(view, "queued")
+        .locator("tbody tr[data-key]")
+        .evaluate_all("(rows) => rows.map((r) => r.dataset.key)")
+    ]
+    target, other = (
+        (first, second) if ids.index(first) < ids.index(second) else (second, first)
+    )
+    button = row(view, "queued", target).get_by_role(
+        "button", name=f"Annulla la richiesta #{target}"
+    )
+    button.focus()
+    page.keyboard.press("Enter")
+    dialog(page).get_by_role("button", name="Annulla la richiesta").focus()
+    page.keyboard.press("Enter")
+    expect(toast(page)).to_have_text("Annullata 1 richiesta")
+    expect(row(view, "queued", target)).to_have_count(0)
+    # the row now in its place, same column
+    expect(
+        row(view, "queued", other).get_by_role(
+            "button", name=f"Annulla la richiesta #{other}"
+        )
+    ).to_be_focused()
+    assert active(page)["label"] == f"Annulla la richiesta #{other}"
+
+
+ACTIVE_JS = """
+() => {
+  const a = document.activeElement
+  if (!a || a === document.body) return null
+  return { label: a.getAttribute('aria-label') || a.textContent.trim(), tag: a.tagName }
+}
+"""
+
+
+def active(page):
+    """The focused element (aria-label or text), None when it is <body>."""
+    return page.evaluate(ACTIVE_JS)
+
+
 def test_cancel_one_request(console, api):
     page = console.page
     seed = console.server.seed

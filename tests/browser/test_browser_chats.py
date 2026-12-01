@@ -224,6 +224,36 @@ def test_unblock_one_chat_then_requeue_its_refusals(console, api):
     expect(page.locator("#unlimitAllBtn")).to_be_disabled()
 
 
+def test_the_focus_stays_on_the_row_after_an_unblock(console):
+    # the "Sblocca" button of the row goes away once the chat is free
+    page = console.page
+    group = console.server.seed.chats["group"]
+    console.open("#/chats", "chats")
+    chat_row = page.locator(f"{CHAT_ROWS}[data-key='{group}']")
+    chat_row.get_by_role("button", name=f"Sblocca la chat {group}").focus()
+    page.keyboard.press("Enter")
+    page.locator("dialog.smr-dialog").get_by_role("button", name="Solo sblocca").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#toasts .smr-toast")).to_have_text("Chat sbloccata")
+    expect(chat_row.locator("td[data-col=limit]")).to_have_text("Libera")
+    expect(chat_row.locator(":focus")).to_have_count(1)
+    assert active(page) is not None
+
+
+ACTIVE_JS = """
+() => {
+  const a = document.activeElement
+  if (!a || a === document.body) return null
+  return { label: a.getAttribute('aria-label') || a.textContent.trim(), tag: a.tagName }
+}
+"""
+
+
+def active(page):
+    """The focused element (aria-label or text), None when it is <body>."""
+    return page.evaluate(ACTIVE_JS)
+
+
 def test_unblock_every_chat(console, api):
     page = console.page
     seed = console.server.seed

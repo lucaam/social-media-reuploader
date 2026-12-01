@@ -125,20 +125,25 @@ export function dataTable (o) {
     return td
   }
 
+  const CELL_FOCUSABLE = 'a[href], button, input, select, [tabindex]'
+
   function focusInfo () {
     const active = document.activeElement
     if (!active || !tbody.contains(active)) return null
     const tr = active.closest('tr[data-key]')
     const td = active.closest('td')
     if (!tr || !td) return null
-    return { key: tr.dataset.key, cell: [...tr.children].indexOf(td) }
+    // the same control of the cell (a cell may hold several buttons)
+    const item = [...td.querySelectorAll(CELL_FOCUSABLE)].indexOf(active)
+    return { key: tr.dataset.key, cell: [...tr.children].indexOf(td), item: Math.max(0, item) }
   }
 
   function restoreFocus (info) {
     if (!info) return
     const tr = [...tbody.querySelectorAll('tr[data-key]')].find((row) => row.dataset.key === info.key)
     const td = tr && tr.children[info.cell]
-    const target = td && td.querySelector('a[href], button, input, select, [tabindex]')
+    const items = td ? [...td.querySelectorAll(CELL_FOCUSABLE)] : []
+    const target = items[info.item] || items[0]
     if (target) target.focus()
   }
 

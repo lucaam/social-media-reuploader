@@ -173,6 +173,36 @@ def test_terminate_one_session(console, api):
     ).to_be_disabled()
 
 
+def test_the_focus_stays_in_the_sessions_after_a_revoke(console):
+    page = console.page
+    console.open("#/access", "access")
+    anna = sessions_table(page).locator("tbody tr", has_text="anna@example.com")
+    anna.get_by_role("button", name="Termina…").focus()
+    page.keyboard.press("Enter")
+    dialog(page).locator(".smr-dialog-footer > button").last.focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#toasts .smr-toast")).to_contain_text("Sessione terminata")
+    expect(anna).to_have_count(0)
+    # the only other session (this one) has no action: the card's title
+    card = page.locator("#view-access .card", has=page.locator(".smr-access-sessions"))
+    expect(card.locator(".smr-card-title, h2").first).to_be_focused()
+    assert active(page) is not None
+
+
+ACTIVE_JS = """
+() => {
+  const a = document.activeElement
+  if (!a || a === document.body) return null
+  return { label: a.getAttribute('aria-label') || a.textContent.trim(), tag: a.tagName }
+}
+"""
+
+
+def active(page):
+    """The focused element (aria-label or text), None when it is <body>."""
+    return page.evaluate(ACTIVE_JS)
+
+
 def test_terminate_all_the_others_needs_the_typed_word(console, api):
     page = console.page
     console.open("#/access", "access")

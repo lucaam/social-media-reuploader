@@ -216,6 +216,38 @@ def test_related_requests_link_to_each_other(console):
     expect(related.get_by_role("link", name=f"#{first}", exact=True)).to_be_visible()
 
 
+def test_the_focus_stays_in_the_drawer_after_a_requeue(console):
+    # "Rimetti in coda" disappears with the new status: the focus goes to the
+    # new primary action of the footer, not to <body>
+    page = console.page
+    target = console.server.seed.requests["failed_live"]
+    open_request(console, target)
+    footer = drawer(page).locator(".smr-drawer-footer")
+    footer.get_by_role("button", name="Rimetti in coda").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#toasts .smr-toast")).to_have_text(
+        "1 richiesta rimessa in coda"
+    )
+    expect(footer.get_by_role("button", name="Rimetti in coda")).to_have_count(0)
+    # the drawer keeps it (its title, or the new primary action)
+    expect(drawer(page).locator(":focus")).to_have_count(1)
+    assert active(page) is not None
+
+
+ACTIVE_JS = """
+() => {
+  const a = document.activeElement
+  if (!a || a === document.body) return null
+  return { label: a.getAttribute('aria-label') || a.textContent.trim(), tag: a.tagName }
+}
+"""
+
+
+def active(page):
+    """The focused element (aria-label or text), None when it is <body>."""
+    return page.evaluate(ACTIVE_JS)
+
+
 def test_requeue_from_the_footer(console, api):
     page = console.page
     seed = console.server.seed
