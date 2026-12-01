@@ -375,7 +375,12 @@ gui:
   # Trust X-Forwarded-* headers from these addresses (uvicorn
   # --forwarded-allow-ips), so the GUI sees the real scheme/host/client behind
   # the ingress. "*" is fine while the Service is only reachable inside the
-  # cluster; narrow it to the ingress controller addresses otherwise.
+  # cluster; narrow it to the ingress controller addresses otherwise. With "*"
+  # uvicorn takes the left-most X-Forwarded-For address, which the client
+  # writes: the per-address request limits can then be bypassed (only the
+  # limits shared by all addresses hold) or spent on another client's address.
+  # Narrowing it (e.g. "10.0.0.0/8", the ingress pod network) makes uvicorn
+  # take the address the ingress appended (docs/deploy.md).
   forwardedAllowIps: "*"
   # Extra uvicorn arguments, e.g. ["--log-level", "warning"].
   extraArgs: []

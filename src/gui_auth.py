@@ -100,6 +100,10 @@ MAX_REQUEST_BODY = 65536
 REQUEST_RATE_WINDOW_SECONDS = 60.0
 MAX_UNSAFE_REQUESTS = 120
 MAX_LOGIN_PAGE_REQUESTS = 30
+# ... and from all addresses together: with a proxy trusted for any address
+# ("*"), the client chooses the address the per-address limit sees, and each
+# GET /login or /auth may cost a round-trip to the identity provider.
+MAX_TOTAL_LOGIN_PAGE_REQUESTS = 300
 THROTTLED_PAGES = frozenset({"/login", "/auth"})
 OAUTH_REDIRECT_WARNING = (
     "OAUTH_REDIRECT_URI non impostato: l'indirizzo di ritorno è ricavato dagli"
@@ -1107,8 +1111,12 @@ class RequestRateLimiter:
     as soon as its oldest request leaves the window. At most ``max_keys``
     addresses are remembered (least recently seen dropped first), each with
     at most ``max_requests`` timestamps: memory stays bounded whatever the
-    clients send. There is deliberately no budget shared by all addresses:
-    one noisy client must not lock the others out.
+    clients send.
+
+    ``max_total_requests`` (optional) is a budget shared by all addresses,
+    for the pages where a client rotating spoofed addresses must not get an
+    unbounded rate; it is left out for the authenticated requests, where one
+    noisy client must not lock the others out.
     """
 
     def __init__(
@@ -1117,18 +1125,24 @@ class RequestRateLimiter:
         max_requests: int,
         window_seconds: float = REQUEST_RATE_WINDOW_SECONDS,
         max_keys: int = 4096,
+        max_total_requests: int | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.max_requests = max(1, int(max_requests))
         self.window_seconds = float(window_seconds)
         self.max_keys = max(1, int(max_keys))
+        self.max_total_requests = (
+            None if max_total_requests is None else max(1, int(max_total_requests))
+        )
         self._clock = clock
         self._lock = threading.Lock()
         self._requests: OrderedDict[str, deque[float]] = OrderedDict()
+        self._all: deque[float] = deque()
 
     def hit(self, key: str) -> float | None:
-        """Count a request from ``key``; when it is over the limit, the
-        seconds until it may try again (the request is then not counted)."""
+        """Count a request from ``key``; when it is over the limit (its own
+        or the shared one), the seconds until it may try again (the request
+        is then not counted)."""
         now = self._clock()
         with self._lock:
             stamps = self._requests.get(key)
@@ -1139,10 +1153,28 @@ class RequestRateLimiter:
             self._requests.move_to_end(key)
             if len(stamps) >= self.max_requests:
                 return max(0.0, stamps[0] + self.window_seconds - now)
+            if self.max_total_requests is not None:
+                while self._all and self._all[0] <= now - self.window_seconds:
+                    self._all.popleft()
+                if len(self._all) >= self.max_total_requests:
+                    if not stamps:
+                        del self._requests[key]
+                    return max(0.0, self._all[0] + self.window_seconds - now)
+                self._all.append(now)
             stamps.append(now)
             while len(self._requests) > self.max_keys:
                 self._requests.popitem(last=False)
             return None
+
+    def shared_budget_spent(self) -> bool:
+        """True when the budget shared by all addresses is used up now."""
+        if self.max_total_requests is None:
+            return False
+        now = self._clock()
+        with self._lock:
+            while self._all and self._all[0] <= now - self.window_seconds:
+                self._all.popleft()
+            return len(self._all) >= self.max_total_requests
 
     def __len__(self) -> int:
         """How many client addresses are remembered."""
@@ -1294,6 +1326,7 @@ class CSRFMiddleware:
         max_body: int | None = None,
         max_unsafe_requests: int | None = None,
         max_page_requests: int | None = None,
+        max_total_page_requests: int | None = None,
         window_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -1321,6 +1354,11 @@ class CSRFMiddleware:
                 else max_page_requests
             ),
             window_seconds=window,
+            max_total_requests=(
+                MAX_TOTAL_LOGIN_PAGE_REQUESTS
+                if max_total_page_requests is None
+                else max_total_page_requests
+            ),
             clock=clock,
         )
         self._clock = clock
@@ -1377,15 +1415,26 @@ class CSRFMiddleware:
         if retry is None:
             return False
         seconds = max(1, math.ceil(retry))
-        self._warn_once(
-            "throttle",
-            "Throttled %s %s from %s: more than %d requests in %.0f s",
-            scope["method"],
-            scope.get("path"),
-            key,
-            limiter.max_requests,
-            limiter.window_seconds,
-        )
+        if limiter.shared_budget_spent():
+            self._warn_once(
+                "throttle-all",
+                "Throttled %s %s: more than %d requests in %.0f s from all client"
+                " addresses (spoofed X-Forwarded-For addresses?)",
+                scope["method"],
+                scope.get("path"),
+                limiter.max_total_requests,
+                limiter.window_seconds,
+            )
+        else:
+            self._warn_once(
+                "throttle",
+                "Throttled %s %s from %s: more than %d requests in %.0f s",
+                scope["method"],
+                scope.get("path"),
+                key,
+                limiter.max_requests,
+                limiter.window_seconds,
+            )
         response = JSONResponse(
             {"detail": f"Troppe richieste: riprova tra {seconds} secondi"},
             status_code=429,

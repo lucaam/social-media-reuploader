@@ -488,7 +488,8 @@ default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; f
     - al massimo 120 richieste che modificano dati senza il token Bearer (la
       console nel browser);
     - al massimo 30 aperture di `/login` e `/auth` (inizio e ritorno del login
-      OAuth, che contattano il provider), per qualunque client;
+      OAuth, che contattano il provider), per qualunque client, e 300 da tutti
+      gli indirizzi insieme;
     - oltre, la risposta è `429` "Troppe richieste: riprova tra N secondi" con
       l'header `Retry-After`.
 
@@ -509,7 +510,16 @@ L'indirizzo del client è quello che uvicorn ricava dagli header del proxy
 solo se il proxy è fidato (`FORWARDED_ALLOW_IPS`, `gui.forwardedAllowIps`).
 Senza, tutti i client hanno l'indirizzo del proxy e condividono gli stessi
 limiti; con `*` e un proxy che aggiunge l'indirizzo a `X-Forwarded-For`, un
-client può sceglierne uno a piacere.
+client può sceglierne uno a piacere: uvicorn prende il primo indirizzo
+dell'header, quello scritto dal client. Così aggira i limiti per indirizzo
+(restano i tetti comuni a tutti gli indirizzi: 300 aperture di `/login` e
+`/auth` al minuto, 100 token sbagliati in 5 minuti) e può far bloccare per un
+minuto l'indirizzo di un altro client. Con gli indirizzi dell'ingress
+controller (o la sua rete, ad esempio `10.0.0.0/8`) al posto di `*`, uvicorn
+prende l'ultimo indirizzo aggiunto da un proxy non fidato, cioè quello vero.
+Il default resta `*` perché gli indirizzi dei pod dell'ingress cambiano da un
+cluster all'altro, e un valore sbagliato darebbe a tutti i client lo stesso
+indirizzo (e gli stessi limiti).
 
 ### Flag di uvicorn
 

@@ -523,6 +523,60 @@ def test_throttling_is_per_client_address(monkeypatch):
     assert page("198.51.100.2").status_code == 200
 
 
+def test_login_pages_have_a_budget_shared_by_all_addresses(monkeypatch, caplog):
+    # forwardedAllowIps "*": the client chooses its X-Forwarded-For address,
+    # so rotating it must not give unbounded IdP round-trips
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    monkeypatch.setattr(gui_auth, "MAX_LOGIN_PAGE_REQUESTS", 2)
+    monkeypatch.setattr(gui_auth, "MAX_TOTAL_LOGIN_PAGE_REQUESTS", 5)
+    client = TestClient(
+        ProxyHeadersMiddleware(gui.create_app(settings()), trusted_hosts="*")
+    )
+
+    def page(address, path="/login"):
+        return client.get(path, headers={"X-Forwarded-For": address})
+
+    codes = [page(f"198.51.100.{n}").status_code for n in range(5)]
+    assert codes == [200] * 5
+    with caplog.at_level("WARNING", logger="src.gui_auth"):
+        throttled(page("198.51.100.99"))
+        throttled(page("198.51.100.98", "/auth"))
+    assert "from all client addresses" in caplog.text
+    # the other routes are not affected
+    assert page("198.51.100.99", "/health").status_code == 200
+
+
+def test_request_rate_limiter_shared_budget():
+    now = [1000.0]
+    limiter = gui_auth.RequestRateLimiter(
+        max_requests=2, window_seconds=10, max_total_requests=3, clock=lambda: now[0]
+    )
+    assert limiter.hit("a") is None
+    now[0] += 2
+    assert limiter.hit("b") is None
+    assert limiter.hit("c") is None
+    assert limiter.shared_budget_spent()
+    assert limiter.hit("d") == pytest.approx(8)  # until the first one expires
+    assert len(limiter) == 3  # a refused address is not remembered
+    assert limiter.hit("a") == pytest.approx(8)
+    now[0] += 8
+    assert not limiter.shared_budget_spent()
+    assert limiter.hit("d") is None
+    assert limiter.hit("a") == pytest.approx(2)  # b and c still count
+    now[0] += 2
+    assert limiter.hit("a") is None
+    assert limiter.hit("a") is None
+    assert limiter.hit("a") == pytest.approx(10)  # its own limit (2 in 10 s)
+    # the default is well above what one client may use
+    assert (
+        gui_auth.MAX_TOTAL_LOGIN_PAGE_REQUESTS >= 10 * gui_auth.MAX_LOGIN_PAGE_REQUESTS
+    )
+    unshared = gui_auth.RequestRateLimiter(max_requests=1, clock=lambda: now[0])
+    assert [unshared.hit(str(n)) for n in range(50)] == [None] * 50
+    assert not unshared.shared_budget_spent()
+
+
 def test_request_rate_limiter_window():
     now = [1000.0]
     limiter = gui_auth.RequestRateLimiter(
