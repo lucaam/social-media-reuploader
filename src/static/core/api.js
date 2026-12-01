@@ -117,6 +117,27 @@ export function openSession () {
   sessionOpen = true
 }
 
+// This tab's last API answer: every authenticated request moves the idle
+// deadline of the session on the server (core/shell.js computes the
+// "La sessione scade" banner from it, without asking api/me again: that
+// request would itself be activity). skewMs = server clock - this clock,
+// from the Date header (whole seconds).
+let lastActivityAt = 0
+let skewMs = 0
+
+/** { at: ms (this clock) of the last successful api/ answer or 0, skewMs }. */
+export function activity () {
+  return { at: lastActivityAt, skewMs }
+}
+
+function noteActivity (path, response) {
+  if (!response.ok || !path.startsWith('api/')) return
+  const now = Date.now()
+  lastActivityAt = now
+  const date = Date.parse(response.headers.get('Date') || '')
+  if (Number.isFinite(date)) skewMs = date - now
+}
+
 /**
  * fetch() wrapper. opts: method, query, body (JSON), quiet (no toast),
  * authHandling (default true), timeoutMs (default 30000), signal.
@@ -149,6 +170,7 @@ export async function request (path, opts) {
   let body = null
   try {
     response = await fetch(path + buildQuery(o.query), init)
+    noteActivity(path, response)
     const type = response.headers.get('Content-Type') || ''
     if (type.includes('json')) {
       try {

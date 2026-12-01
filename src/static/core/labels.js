@@ -258,10 +258,10 @@ export const ROLE = Object.freeze({
 /**
  * Bot settings (config.summary()): Italian label and unit, used by
  * format.fmtSetting(). Units: bytes, seconds, bool, list, count, text,
- * rate_limits.
+ * rate_limits. `values` labels the string values of a 'text' setting.
  */
 export const SETTINGS = freeze({
-  mode: { label: 'Modalità', unit: 'text' },
+  mode: { label: 'Modalità', unit: 'text', values: { polling: 'polling', webhook: 'webhook' } },
   webhook_configured: { label: 'Webhook configurato', unit: 'bool' },
   workers: { label: 'Worker paralleli', unit: 'count' },
   telegram_max_file_size: { label: 'Dimensione massima per Telegram', unit: 'bytes' },
@@ -277,7 +277,11 @@ export const SETTINGS = freeze({
   blocked_providers: { label: 'Siti bloccati', unit: 'list' },
   allow_collection_links: { label: 'Link a raccolte consentiti', unit: 'bool' },
   local_bot_api: { label: 'Bot API locale', unit: 'bool' },
-  unsupported_link_reply: { label: 'Risposta ai link non supportati', unit: 'bool' },
+  unsupported_link_reply: {
+    label: 'Risposta ai link non supportati',
+    unit: 'text',
+    values: { private: 'solo nelle chat private', always: 'sempre', never: 'mai' }
+  },
   generate_thumbnail: { label: 'Genera miniature', unit: 'bool' },
   simple_ytdlp_only: { label: 'Solo yt-dlp semplice', unit: 'bool' },
   keep_downloaded_files: { label: 'Conserva i file scaricati', unit: 'bool' },

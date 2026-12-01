@@ -50,6 +50,7 @@ def test_system_shows_state_access_limits_and_settings(themed_console):
     expect(fact(page, "oauth")).to_have_text("no")
     expect(fact(page, "cookie-secure")).to_have_text("automatico (solo su HTTPS)")
     expect(fact(page, "session-max-age")).to_have_text("12 ore")
+    expect(fact(page, "session-idle-timeout")).to_have_text("dopo 2 ore senza attività")
     expect(fact(page, "trusted-origins")).to_have_text("nessuna")
     expect(fact(page, "admin-groups")).to_have_text("nessuno")
     expect(fact(page, "requeue-max-age")).to_have_text("1 giorno")

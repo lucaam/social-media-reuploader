@@ -469,9 +469,18 @@ async def login_submit(request: Request) -> Response:
             key,
         )
     if as_json:
-        principal = Principal(
-            method=AuthMethod.TOKEN, is_admin=True, session_id=session_id
+        # the same answer as api/me, session metadata included
+        principal = await db.aio(
+            gui_auth.session_principal,
+            request.session,
+            state.settings,
+            oauth_enabled=state.oauth_client is not None,
+            record_activity=False,
         )
+        if not principal.authenticated:  # the row cannot be read back: the basics
+            principal = Principal(
+                method=AuthMethod.TOKEN, is_admin=True, session_id=session_id
+            )
         return JSONResponse({"ok": True, "me": principal.public()})
     return RedirectResponse("./", status_code=303)
 
@@ -1307,6 +1316,11 @@ def events(
     )
 
 
+def _whole(seconds: float) -> float | int:
+    """7200.0 -> 7200 in JSON."""
+    return int(seconds) if float(seconds).is_integer() else seconds
+
+
 @api.get("/api/config")
 def runtime_config(request: Request) -> dict[str, Any]:
     """GUI settings, effective limits and this process's configuration."""
@@ -1330,6 +1344,7 @@ def runtime_config(request: Request) -> dict[str, Any]:
                 "auto" if settings.cookie_secure is None else settings.cookie_secure
             ),
             "session_max_age_seconds": settings.session_max_age,
+            "session_idle_timeout_seconds": _whole(settings.session_idle_timeout),
             "secret_key_ephemeral": settings.secret_key_ephemeral,
             "trusted_origins": sorted(settings.trusted_origins),
         },

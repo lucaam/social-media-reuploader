@@ -236,13 +236,29 @@ function renderConfig (cfg) {
   })
 }
 
+// The server writes last_seen_at at most once a minute (GUI_SESSION_TOUCH_SECONDS).
+const SESSION_TOUCH_MS = 60 * 1000
+
+/**
+ * When the session ends (ms, this clock), or null. The idle deadline that
+ * api/me reported is moved by every later request of this tab, so it is
+ * computed again from this tab's last API answer (minus the touch interval),
+ * never by polling api/me; expires_at caps it.
+ */
 function sessionDeadline (me) {
   const session = me && me.session
   if (!session) return null
-  const times = [session.expires_at, session.idle_expires_at]
-    .map((value) => (value ? Date.parse(value) : NaN))
-    .filter((value) => Number.isFinite(value))
-  return times.length ? Math.min(...times) : null
+  const { at, skewMs } = api.activity()
+  const local = (value) => (value ? Date.parse(value) - skewMs : NaN)
+  const limits = []
+  const hard = local(session.expires_at)
+  if (Number.isFinite(hard)) limits.push(hard)
+  const idle = Number(session.idle_timeout_seconds)
+  const idleLimits = [local(session.idle_expires_at)]
+  if (idle > 0 && at) idleLimits.push(at + idle * 1000 - SESSION_TOUCH_MS)
+  const idleLimit = Math.max(...idleLimits.filter((value) => Number.isFinite(value)))
+  if (Number.isFinite(idleLimit)) limits.push(idleLimit)
+  return limits.length ? Math.min(...limits) : null
 }
 
 function renderSession () {

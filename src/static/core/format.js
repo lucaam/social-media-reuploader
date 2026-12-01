@@ -135,12 +135,20 @@ export function fmtWindow (seconds) {
   return s.toLocaleString('it-IT') + ' secondi'
 }
 
-/** One rate limit ({count, seconds} or [count, seconds]): '5 link ogni 10 minuti'. */
+/** A recurring window: 600 -> 'ogni 10 minuti', 3600 -> 'ogni ora' (not 'ogni 1 ora'). */
+export function fmtEvery (seconds) {
+  const text = fmtWindow(seconds)
+  if (text === DASH) return DASH
+  const single = /^1 (giorno|ora|minuto|secondo)$/.exec(text)
+  return 'ogni ' + (single ? single[1] : text)
+}
+
+/** One rate limit ({count, seconds} or [count, seconds]): '5 link ogni 10 minuti', '20 link ogni giorno'. */
 export function fmtRateLimit (limit) {
   const count = Array.isArray(limit) ? limit[0] : limit && limit.count
   const seconds = Array.isArray(limit) ? limit[1] : limit && (limit.seconds ?? limit.window)
   if (isNil(count) || isNil(seconds)) return DASH
-  return fmtNumber(count) + ' link ogni ' + fmtWindow(seconds)
+  return fmtNumber(count) + ' link ' + fmtEvery(seconds)
 }
 
 /**
@@ -151,6 +159,9 @@ export function fmtSetting (key, value) {
   const meta = Object.prototype.hasOwnProperty.call(SETTINGS, key) ? SETTINGS[key] : null
   if (value === null || value === undefined) return DASH
   if (!meta) return typeof value === 'object' ? JSON.stringify(value) : String(value)
+  if (meta.values && typeof value === 'string' && Object.prototype.hasOwnProperty.call(meta.values, value)) {
+    return meta.values[value]
+  }
   switch (meta.unit) {
     case 'bytes':
       return typeof value === 'number' ? fmtBytes(value) : String(value)

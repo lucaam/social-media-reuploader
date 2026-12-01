@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import shutil
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,67 @@ def test_nothing_is_requested_while_the_logout_is_on_the_way(console_factory):
     expect(page.locator("#loginScreen")).to_be_visible()
     page.wait_for_timeout(300)
     assert [url for url in sent if "/api/" in url] == []
+
+
+def _patch_session(page, **minutes):
+    """api/me answers with a session whose deadlines are ``minutes`` from now."""
+    now = datetime.now(UTC)
+
+    def iso(delta: float) -> str:
+        return (now + timedelta(minutes=delta)).isoformat().replace("+00:00", "Z")
+
+    session = {
+        "id": 99,
+        "created_at": iso(-180),
+        "expires_at": iso(minutes["expires"]),
+        "last_seen_at": iso(minutes["idle"] - minutes["timeout"]),
+        "idle_timeout_seconds": int(minutes["timeout"] * 60),
+        "idle_expires_at": iso(minutes["idle"]),
+    }
+
+    def handler(route):
+        response = route.fetch()
+        data = response.json()
+        if data.get("authenticated"):
+            data["session"] = session
+        route.fulfill(response=response, json=data)
+
+    page.route(re.compile(r".*/api/me$"), handler)
+
+
+@pytest.mark.parametrize(
+    ("minutes", "warned"),
+    [
+        # api/me's idle deadline is 5 min away, but this tab has just been
+        # answered: the server moved it to about 2 h from now
+        ({"expires": 540, "idle": 5, "timeout": 120}, False),
+        # a short idle timeout: the deadline is near even right after a request
+        ({"expires": 540, "idle": 5, "timeout": 5}, True),
+        # the maximum lifetime caps it
+        ({"expires": 3, "idle": 120, "timeout": 120}, True),
+    ],
+    ids=["active-tab", "short-idle-timeout", "max-age"],
+)
+def test_the_session_banner_follows_this_tabs_activity(
+    console_factory, minutes, warned
+):
+    console = console_factory("light", login=False)
+    page = console.page
+    seen: list[str] = []
+    page.on("request", lambda request: seen.append(request.url))
+    _patch_session(page, **minutes)
+    console.login()
+    console.wait_view("overview")
+    banner = page.locator("#banner-session")
+    if warned:
+        expect(banner).to_contain_text("La sessione scade tra")
+    else:
+        page.wait_for_timeout(300)
+        expect(banner).to_have_count(0)
+        expect(page.locator("#sessionInfo")).to_contain_text("La sessione scade tra")
+    # computed in the page: api/me is asked at the boot and after the login,
+    # never polled
+    assert sum(url.endswith("/api/me") for url in seen) <= 2
 
 
 def test_startup_fetches_each_resource_once(console):

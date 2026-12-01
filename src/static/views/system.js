@@ -13,7 +13,7 @@ import { toneBadge } from '../core/badges.js'
 import { confirmDialog } from '../core/dialog.js'
 import { emptyState, errorState, h, icon, loadStylesheet, timeEl } from '../core/dom.js'
 import { switchField } from '../core/filters.js'
-import { fmtNumber, fmtSetting, fmtWindow } from '../core/format.js'
+import { fmtNumber, fmtRateLimit, fmtSetting, fmtWindow } from '../core/format.js'
 import { LIMIT_SOURCE, SETTINGS, WORKER_STATE } from '../core/labels.js'
 import { pageSizeSelect } from '../core/pager.js'
 import * as store from '../core/state.js'
@@ -29,12 +29,6 @@ const THEMES = [
   { value: 'auto', label: 'Automatico (sistema)', icon: 'circle-half' }
 ]
 const PAGE_SIZES = [25, 50, 100]
-// settings whose value is not what labels.SETTINGS says (strings for a bool unit)
-const VALUE_LABELS = Object.freeze({
-  unsupported_link_reply: { private: 'solo nelle chat private', always: 'sempre', never: 'mai' },
-  mode: { polling: 'polling', webhook: 'webhook' }
-})
-
 let counter = 0
 const nextId = (prefix) => 'smr-system-' + prefix + '-' + (++counter)
 
@@ -77,18 +71,11 @@ function chips (values, emptyText) {
   return h('span', { class: 'smr-system-chips' }, ...list.map((value) => toneBadge(String(value), 'secondary')))
 }
 
-/** "ogni 10 minuti", "ogni ora" (not "ogni 1 ora"). */
-function everyWindow (seconds) {
-  const text = fmtWindow(seconds)
-  const match = /^1 (giorno|ora|minuto|secondo)$/.exec(text)
-  return 'ogni ' + (match ? match[1] : text)
-}
+const NO_RATE_LIMIT = fmtRateLimit(null) // the dash of an incomplete item
 
 function rateLimitText (item) {
-  const count = Array.isArray(item) ? item[0] : item && item.count
-  const seconds = Array.isArray(item) ? item[1] : item && (item.seconds ?? item.window)
-  if (!has(count) || !has(seconds)) return null
-  return plural(count, 'link', 'link') + ' ' + everyWindow(seconds)
+  const text = fmtRateLimit(item)
+  return text === NO_RATE_LIMIT ? null : text
 }
 
 /** The limit sentences of "Chat e limiti" (§1.2.5). */
@@ -140,13 +127,12 @@ function clearedText (result) {
 }
 
 function settingValue (key, value) {
-  const labels = VALUE_LABELS[key]
-  if (labels && typeof value === 'string') return h('span', { text: labels[value] || value })
-  if (key === 'rate_limits' && Array.isArray(value)) return chips(value.map((item) => rateLimitText(item) || String(item)), 'nessuno')
   const meta = Object.prototype.hasOwnProperty.call(SETTINGS, key) ? SETTINGS[key] : null
   const text = fmtSetting(key, value)
   if (Array.isArray(text)) return chips(text, 'nessuno')
-  if (meta && (meta.unit === 'text') && has(value)) return mono(text)
+  // a raw text value is code-like; a labelled one (meta.values) is prose
+  const labelled = meta && meta.values && Object.prototype.hasOwnProperty.call(meta.values, value)
+  if (meta && meta.unit === 'text' && !labelled && has(value)) return mono(text)
   return h('span', { text })
 }
 
@@ -305,6 +291,11 @@ export default function createView (ctx) {
       ['Redirect URI', auth.oauth_redirect_uri ? mono(auth.oauth_redirect_uri) : h('span', { class: 'text-body-secondary', text: auth.oauth ? 'ricavato dalla richiesta' : '—' }), 'redirect-uri'],
       ['Cookie solo HTTPS', secure === 'auto' ? 'automatico (solo su HTTPS)' : yesNo(secure === true), 'cookie-secure'],
       ['Durata massima della sessione', has(auth.session_max_age_seconds) ? fmtWindow(auth.session_max_age_seconds) : '—', 'session-max-age'],
+      ['Scadenza per inattività', !has(auth.session_idle_timeout_seconds)
+        ? '—'
+        : Number(auth.session_idle_timeout_seconds) > 0
+          ? 'dopo ' + fmtWindow(auth.session_idle_timeout_seconds) + ' senza attività'
+          : 'disattivata (SESSION_IDLE_TIMEOUT_SECONDS = 0)', 'session-idle-timeout'],
       ['Origini attendibili', chips(auth.trusted_origins, 'nessuna'), 'trusted-origins'],
       ['Intervallo di lettura eventi', has(gui.db_poll_seconds) ? fmtWindow(gui.db_poll_seconds) : '—', 'db-poll'],
       ['Rimessa in coda dopo sblocco: richieste più recenti di', requeue > 0

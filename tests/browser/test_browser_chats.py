@@ -96,7 +96,7 @@ def test_chats_render(themed_console, api):
         expect(row.get_by_role("button", name=re.compile("Sblocca"))).to_have_count(0)
     limits = page.locator(f"{VIEW} .smr-limits-list")
     expect(limits).to_contain_text("Al massimo 5 link ogni 10 minuti per chat")
-    expect(limits).to_contain_text("Al massimo 20 link ogni 1 giorno per chat")
+    expect(limits).to_contain_text("Al massimo 20 link ogni giorno per chat")
     expect(limits).to_contain_text("Al massimo 10 richieste in attesa per chat")
     expect(limits).to_contain_text("Duplicati rifiutati per 90 minuti")
     expect(limits).to_contain_text("Ritardo massimo 1 ora")

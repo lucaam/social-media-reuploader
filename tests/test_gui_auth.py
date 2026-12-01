@@ -461,6 +461,9 @@ def test_token_login_json_session_and_logout():
     response = client.post("/login", json={"token": TOKEN}, headers=SAME)
     assert response.status_code == 200
     assert response.json()["me"]["is_admin"] is True
+    session = response.json()["me"]["session"]  # as api/me reports it
+    assert session["idle_timeout_seconds"] == gui_auth.DEFAULT_SESSION_IDLE_TIMEOUT
+    assert session["expires_at"] and session["idle_expires_at"]
     cookie = response.headers["set-cookie"].lower()
     assert cookie.startswith(gui_auth.SESSION_COOKIE_NAME + "=")
     assert "httponly" in cookie
