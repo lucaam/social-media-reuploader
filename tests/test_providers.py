@@ -1775,5 +1775,10 @@ def test_mirrors_and_legacy_urls_are_rewritten_offline(mirror, expected):
 
 
 def test_instagram_share_tracking_is_dropped():
-    match = providers.match_provider(f"{REEL}?gwpx=MWlp&igsh=x&img_index=2")
+    # share links add a parameter whose name changes (gwpx, cnvx, ...)
+    match = providers.match_provider(
+        f"{REEL}?gwpx=MWlp&cnvx=bWQz&igsh=x&foo=1&img_index=2"
+    )
     assert match.url == f"{REEL}?img_index=2"  # img_index picks the carousel item
+    post = "https://www.instagram.com/p/DgQWHpclwoG/"
+    assert providers.match_provider(f"{post}?cnvx=bWQzNTIwZng1cjFh").url == post

@@ -4,7 +4,8 @@
 
 Bot Telegram che, quando in una chat viene incollato il link di un post social,
 scarica il media con [yt-dlp](https://github.com/yt-dlp/yt-dlp) e lo ripubblica
-nella chat come video, audio o album, così nessuno deve aprire l'app esterna.
+nella chat come video, audio, foto o album, così nessuno deve aprire l'app
+esterna.
 
 - **Tutti i siti supportati da yt-dlp**: YouTube (anche Shorts), TikTok,
   Instagram, Facebook, X (Twitter), Reddit, Vimeo, Twitch, Dailymotion,
@@ -14,6 +15,8 @@ nella chat come video, audio o album, così nessuno deve aprire l'app esterna.
 - **Pronto per Telegram**: sceglie il formato H.264/AAC MP4 che entra nel limite
   di upload, altrimenti converte o comprime con ffmpeg; post con più media
   diventano un album.
+- **Foto e caroselli di Instagram**: i post di sole foto vengono pubblicati come
+  foto, i caroselli come album con foto e video insieme.
 - **Limiti per chat** (rate limit, coda, duplicati) e **GUI di amministrazione**
   (FastAPI) per vedere richieste, coda e limiti e per intervenire.
 - Immagine Docker multi-arch (amd64/arm64) e chart Helm.
@@ -78,7 +81,11 @@ gruppi esistenti) oppure rendi il bot amministratore del gruppo.
 - **Download**: al massimo `MAX_DOWNLOAD_BYTES` (500 MB) prima della
   compressione e `MAX_DURATION_SECONDS` (1 ora) di durata; le dirette non sono
   supportate. Un post con più media produce un album di al massimo
-  `MAX_ITEMS_PER_LINK` (10) elementi.
+  `MAX_ITEMS_PER_LINK` (10) elementi. Le foto (post e caroselli di Instagram)
+  vengono inviate come foto se rispettano i limiti di Telegram (10 MB,
+  larghezza + altezza fino a 10000 px); altrimenti, e per i formati diversi
+  da JPEG e PNG, vengono convertite in JPEG. Se Telegram rifiuta ancora la
+  foto, la manda come documento.
 - **Rate limit per chat** (`RATE_LIMITS`, default `1/10,3/60,5/3600,20/30d`):
   1 link ogni 10 secondi, 3 al minuto, 5 all'ora, 20 ogni 30 giorni. Se il
   prossimo slot libero arriva entro `RATE_LIMIT_MAX_DEFER_SECONDS` (2 minuti) il

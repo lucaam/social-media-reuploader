@@ -46,6 +46,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
+from urllib.parse import parse_qsl, urlsplit
 
 from . import config
 
@@ -870,13 +871,20 @@ def common_args(*, cookies_path: str | None = None) -> list[str]:
     return args
 
 
-def build_fetch_argv(url: str, *, cookies_path: str | None = None) -> list[str]:
-    """``yt-dlp -J`` for one link (playlists capped at ``MAX_ITEMS_PER_LINK``)."""
+def build_fetch_argv(
+    url: str, *, cookies_path: str | None = None, images: bool = False
+) -> list[str]:
+    """``yt-dlp -J`` for one link (playlists capped at ``MAX_ITEMS_PER_LINK``).
+
+    ``images`` keeps the items without video or audio formats (the pictures
+    of a post, see :data:`IMAGE_EXTRACTORS`) instead of failing on them.
+    """
     max_items = max(1, _int_setting("MAX_ITEMS_PER_LINK"))
     return [
         *ytdlp_command(),
         *common_args(cookies_path=cookies_path),
         *format_args(),
+        *(["--ignore-no-formats-error"] if images else []),
         "--dump-single-json",
         "--playlist-items",
         f"1:{max_items}",
@@ -1000,7 +1008,7 @@ class MediaItem:
     index: int  # 1-based position in the post (also used by download(items=...))
     id: str
     title: str | None
-    kind: str  # "video" | "audio" | "unknown"
+    kind: str  # "video" | "audio" | "image" | "unknown"
     duration: float | None
     width: int | None
     height: int | None
@@ -1047,6 +1055,14 @@ INFO_JSON_NAME = "info.json"
 _LIVE_STATUSES = {"is_live", "is_upcoming", "post_live"}
 _AUDIO_EXTS = {"mp3", "m4a", "aac", "opus", "ogg", "oga", "wav", "flac", "weba", "mka"}
 _VIDEO_EXTS = {"mp4", "m4v", "mov", "webm", "mkv", "flv", "ts", "3gp", "avi"}
+# Extractors whose items without video/audio formats are pictures: yt-dlp
+# keeps the picture (the post's image candidates, best last) in "thumbnails"
+# and, with --ignore-no-formats-error, returns the item instead of failing.
+# Instagram: photo posts and the photos of carousels (sidecars).
+IMAGE_EXTRACTORS = frozenset({"Instagram"})
+# Format id of the picture of an image item, downloaded by yt-dlp itself.
+IMAGE_FORMAT_ID = "image"
+_IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "heic", "heif", "avif"}
 _H264_RE = re.compile(r"(?i)^(avc|h\.?264)")
 _DIRECT_AUDIO_RE = re.compile(r"(?i)^(mp4a|aac|mp3)")
 _RAW_KEYS = (
@@ -1203,6 +1219,98 @@ def _clean_headers(headers: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in headers.items() if str(k).lower() != "cookie"}
 
 
+def images_supported(extractor_key: str | None) -> bool:
+    """True when the pictures of ``extractor_key``'s posts can be downloaded."""
+    return extractor_key in IMAGE_EXTRACTORS
+
+
+def _is_http_url(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(("https://", "http://"))
+
+
+_URL_SIZE_RE = re.compile(r"(?<![0-9])([0-9]{2,5})x([0-9]{2,5})(?![0-9])")
+
+
+def _url_area(url: str) -> int | None:
+    """Pixels of the size a CDN URL asks for (``stp=..._s1080x1080_...`` on
+    Instagram, or a ``WxH`` in the path); ``None`` for the original."""
+    parts = urlsplit(url)
+    stp = " ".join(value for key, value in parse_qsl(parts.query) if key == "stp")
+    sizes = _URL_SIZE_RE.findall(stp) or _URL_SIZE_RE.findall(parts.path)
+    return max(int(w) * int(h) for w, h in sizes) if sizes else None
+
+
+def _best_image(entry: dict[str, Any]) -> str | None:
+    """URL of the largest picture of an item.
+
+    With sizes, the largest thumbnail. Without them yt-dlp sorts the
+    thumbnails by URL, so its own pick is arbitrary: the candidate whose URL
+    asks for no size (the original) wins, then the largest size in the URL.
+    """
+    thumbs = [
+        t
+        for t in entry.get("thumbnails") or []
+        if isinstance(t, dict) and _is_http_url(t.get("url"))
+    ]
+    if not thumbs:
+        return None
+    if all(_as_int(t.get("width")) and _as_int(t.get("height")) for t in thumbs):
+        best = max(thumbs, key=lambda t: _as_int(t["width"]) * _as_int(t["height"]))
+        return str(best["url"])
+
+    def rank(thumb: dict[str, Any]) -> tuple[bool, int]:
+        area = _url_area(str(thumb["url"]))
+        return area is None, area or 0
+
+    return str(max(thumbs, key=rank)["url"])
+
+
+def _image_ext(url: str) -> str:
+    ext = os.path.splitext(urlsplit(url).path)[1].lstrip(".").lower()
+    return "jpg" if ext == "jpeg" or ext not in _IMAGE_EXTS else ext
+
+
+def _as_image_entry(entry: Any, extractor_key: str | None) -> Any:
+    """An item without media formats of an image extractor, as a picture.
+
+    The picture becomes the item's only format (``IMAGE_FORMAT_ID``), so
+    yt-dlp downloads it like any media (headers, proxy, impersonation). Items
+    with formats, a duration (a video that lost its formats) or no picture are
+    returned unchanged.
+    """
+    if not isinstance(entry, dict) or not images_supported(
+        entry.get("extractor_key") or extractor_key
+    ):
+        return entry
+    if entry.get("formats") or entry.get("format_id") or entry.get("url"):
+        return entry
+    if (_as_float(entry.get("duration")) or 0) > 0:
+        return entry
+    image = _best_image(entry)
+    if image is None:
+        return entry
+    ext = _image_ext(image)
+    picture = {
+        "format_id": IMAGE_FORMAT_ID,
+        "url": image,
+        "ext": ext,
+        "vcodec": "none",
+        "acodec": "none",
+        "protocol": "https" if image.startswith("https://") else "http",
+        "http_headers": _clean_headers(entry.get("http_headers")),
+    }
+    return {
+        **entry,
+        "formats": [picture],
+        "format_id": IMAGE_FORMAT_ID,
+        "url": image,
+        "ext": ext,
+        "vcodec": "none",
+        "acodec": "none",
+        "protocol": picture["protocol"],
+    }
+
+
 def _make_item(index: int, entry: dict[str, Any]) -> MediaItem:
     formats = _selected_formats(entry)
     video_formats = [f for f in formats if _has_video(f)]
@@ -1215,7 +1323,7 @@ def _make_item(index: int, entry: dict[str, Any]) -> MediaItem:
         index=index,
         id=str(entry.get("id") or index),
         title=entry.get("title") or None,
-        kind=_kind(formats),
+        kind=("image" if entry.get("format_id") == IMAGE_FORMAT_ID else _kind(formats)),
         duration=_as_float(entry.get("duration")),
         width=width or None,
         height=height or None,
@@ -1337,13 +1445,17 @@ def _build_media_info(url: str, data: dict[str, Any], info_path: str) -> _Extrac
     items: list[MediaItem] = []
     problems: dict[int, DownloadError] = {}
     selected = entries[:max_items]
-    for index, entry in selected:
+    extractor_key = data.get("extractor_key") or data.get("ie_key")
+    for index, raw_entry in selected:
+        entry = _as_image_entry(raw_entry, extractor_key)
         problem = _entry_problem(entry)
         if problem is not None:
             problems[index] = problem
             continue
         items.append(_make_item(index, entry))
-        if is_playlist:
+        if is_playlist or entry is not raw_entry:
+            # An image item is downloaded from its own JSON (with the picture
+            # as its format), whether or not the post has several items.
             item_path = os.path.join(os.path.dirname(info_path), _item_info_name(index))
             _write_json(item_path, entry)
     entry_count = _as_int(data.get("playlist_count")) or len(entries) or 1
@@ -1378,11 +1490,14 @@ async def fetch_info(
     workdir: str,
     *,
     timeout: float | None = None,  # noqa: ASYNC109, RUF100
+    images: bool = False,
 ) -> MediaInfo:
     """Extract the metadata of ``url`` with ONE yt-dlp run (``-J``).
 
     The info JSON is saved as ``<workdir>/info.json`` (plus ``info-NN.json``
-    per item of multi-item posts) and reused by :func:`download`. Raises
+    per item of multi-item posts and per picture) and reused by
+    :func:`download`. ``images`` (for :func:`images_supported` providers)
+    also returns the pictures of a post as ``"image"`` items. Raises
     :class:`LiveStream`, :class:`TooLong`, :class:`TooLarge`, :class:`NoMedia`
     or the error classified from yt-dlp's stderr.
     """
@@ -1391,7 +1506,7 @@ async def fetch_info(
     await asyncio.to_thread(os.makedirs, workdir, exist_ok=True)
     info_path = os.path.join(workdir, INFO_JSON_NAME)
     async with private_cookies(workdir) as cookies_path:
-        argv = build_fetch_argv(url, cookies_path=cookies_path)
+        argv = build_fetch_argv(url, cookies_path=cookies_path, images=images)
         logger.debug("yt-dlp extraction: %s", argv_for_log(argv))
         result = await run_command(
             argv,
@@ -1459,11 +1574,11 @@ def _prepare_item_files(
     paths_file = os.path.join(workdir, _paths_name(item.index))
     with contextlib.suppress(FileNotFoundError):
         os.unlink(paths_file)
-    if not info.is_playlist:
-        return info.info_path, paths_file
     item_json = os.path.join(
         os.path.dirname(info.info_path), _item_info_name(item.index)
     )
+    if not info.is_playlist and not os.path.exists(item_json):
+        return info.info_path, paths_file  # images always have their own JSON
     if not os.path.exists(item_json):
         data = _read_json(info.info_path)
         if not isinstance(data, dict):

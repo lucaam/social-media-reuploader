@@ -1216,11 +1216,12 @@ def fake_ytdlp(monkeypatch, tmp_path):
     return Fake()
 
 
-def dump_single_json(raw, tmp_dir=None):
+def dump_single_json(raw, tmp_dir=None, *extra):
     """What `yt-dlp -J` prints for the extractor output ``raw``.
 
     Runs the real yt-dlp CLI offline with our format options; the raw info is
     loaded with ``--load-info-json --no-clean-info-json`` (playlists included).
+    ``extra`` are more yt-dlp options (e.g. ``--ignore-no-formats-error``).
     """
     tmp_dir = pathlib.Path(tmp_dir or os.environ.get("SMR_TEST_TMP", "/tmp"))
     raw_path = tmp_dir / f"raw-{os.getpid()}-{time.monotonic_ns()}.json"
@@ -1238,6 +1239,7 @@ def dump_single_json(raw, tmp_dir=None):
         *downloader.format_args(),
         "--playlist-items",
         f"1:{config.MAX_ITEMS_PER_LINK}",
+        *extra,
         "--load-info-json",
         str(raw_path),
     ]
@@ -2078,3 +2080,145 @@ def test_download_rejects_unknown_keywords(tmp_path):
                 _fake_media_info(tmp_path, 1), str(tmp_path), max_bytes=1
             )
         )
+
+
+# ---------------------------------------------------------------------------
+# Pictures: photo posts and the photos of carousels (Instagram)
+# ---------------------------------------------------------------------------
+KEEP_PICTURES = "--ignore-no-formats-error"
+
+
+def _picture_entry(n, *, sized=False, extractor_key="Instagram", **extra):
+    """Raw item with no media formats, only the post's image candidates."""
+    candidates = [(150, 150), (640, 800), (1080, 1350)]
+    thumbnails = [
+        {
+            "url": f"https://scontent.cdninstagram.com/v/p{n}_{w}x{h}.jpg?stp=dst-jpg",
+            **({"width": w, "height": h} if sized else {}),
+        }
+        for w, h in candidates
+    ]
+    entry = {
+        "id": f"pic{n}",
+        "title": f"Photo {n}",
+        "extractor": extractor_key.lower(),
+        "extractor_key": extractor_key,
+        "formats": [],
+        "thumbnails": thumbnails,
+        "http_headers": {"Referer": "https://www.instagram.com/"},
+        "webpage_url": f"https://www.instagram.com/p/pic{n}/",
+    }
+    entry.update(extra)
+    return entry
+
+
+def test_fetch_argv_keeps_pictures_only_when_asked():
+    url = "https://www.instagram.com/p/x/"
+    assert KEEP_PICTURES not in downloader.build_fetch_argv(url)
+    argv = downloader.build_fetch_argv(url, images=True)
+    assert argv.index(KEEP_PICTURES) < argv.index("--") and argv[-1] == url
+
+
+def test_only_image_extractors_have_pictures():
+    assert downloader.images_supported("Instagram")
+    for key in ("TikTok", "Youtube", "Twitter", None, ""):
+        assert not downloader.images_supported(key)
+
+
+def test_photo_post_becomes_one_image_item(fake_ytdlp, tmp_path):
+    processed = dump_single_json(_picture_entry(1), tmp_path, KEEP_PICTURES)
+    fake_ytdlp.respond(
+        stdout=processed, stderr="WARNING: [Instagram] pic1: There is no video"
+    )
+    url = "https://www.instagram.com/p/pic1/"
+    info = run(downloader.fetch_info(url, str(tmp_path), images=True))
+    [item] = info.items
+    assert (item.kind, item.format_id, item.ext) == ("image", "image", "jpg")
+    assert not info.is_playlist
+    saved = json.loads((tmp_path / "info-01.json").read_text())
+    [picture] = saved["formats"]
+    # yt-dlp's best thumbnail: the full-size candidate
+    assert picture["url"].endswith("p1_1080x1350.jpg?stp=dst-jpg")
+    assert picture["http_headers"] == {"Referer": "https://www.instagram.com/"}
+    assert (picture["vcodec"], picture["acodec"]) == ("none", "none")
+    info_json, _paths = downloader._prepare_item_files(info, item, str(tmp_path))
+    assert info_json == str(tmp_path / "info-01.json")  # not the raw info.json
+    [call] = fake_ytdlp.calls()
+    assert KEEP_PICTURES in call
+
+
+def test_carousel_mixes_videos_and_pictures(fake_ytdlp, tmp_path):
+    processed = dump_single_json(
+        _playlist([_entry(1), _picture_entry(2), _picture_entry(3, sized=True)]),
+        tmp_path,
+        KEEP_PICTURES,
+    )
+    fake_ytdlp.respond(stdout=processed)
+    url = "https://www.instagram.com/p/post/"
+    info = run(downloader.fetch_info(url, str(tmp_path), images=True))
+    assert [(item.index, item.kind) for item in info.items] == [
+        (1, "video"),
+        (2, "image"),
+        (3, "image"),
+    ]
+    for index in (2, 3):
+        saved = json.loads((tmp_path / f"info-{index:02d}.json").read_text())
+        assert saved["format_id"] == "image"
+        assert saved["url"].endswith(f"p{index}_1080x1350.jpg?stp=dst-jpg")
+    video = json.loads((tmp_path / "info-01.json").read_text())
+    assert video["format_id"] != "image"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # another extractor: an item without formats is not a picture
+        _picture_entry(1, extractor_key="Facebook"),
+        # a video that lost its formats must not become its cover picture
+        _picture_entry(1, duration=12.0),
+        # nothing to send
+        _picture_entry(1, thumbnails=[]),
+    ],
+)
+def test_items_that_are_not_pictures(entry):
+    extraction = downloader._build_media_info("u", entry, "/nonexistent/info.json")
+    assert extraction.media.items == []
+    assert [problem.code for problem in extraction.problems.values()] == ["no_media"]
+
+
+def test_best_picture_of_an_item():
+    sized = _picture_entry(1, sized=True)
+    sized["thumbnails"].reverse()  # the order does not matter with sizes
+    assert downloader._best_image(sized).endswith("p1_1080x1350.jpg?stp=dst-jpg")
+    unsized = _picture_entry(1)
+    unsized["thumbnail"] = unsized["thumbnails"][1]["url"]  # yt-dlp's pick: ignored
+    assert downloader._best_image(unsized).endswith("p1_1080x1350.jpg?stp=dst-jpg")
+    # Instagram: the size is in stp=; the original candidate asks for none
+    cdn = "https://scontent.cdninstagram.com/v/t39/1_n.jpg?stp=dst-jpg_e35_{}tt6&oh=x"
+    instagram = {
+        "thumbnails": [
+            {"url": cdn.format("s1080x1080_")},
+            {"url": cdn.format("")},
+            {"url": cdn.format("p640x640_")},
+        ]
+    }
+    assert downloader._best_image(instagram) == cdn.format("")
+    del instagram["thumbnails"][1]
+    assert downloader._best_image(instagram) == cdn.format("s1080x1080_")
+    assert downloader._best_image({"thumbnails": [{"url": "ftp://x/y.jpg"}]}) is None
+    assert downloader._best_image({}) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "ext"),
+    [
+        ("https://cdn.invalid/a/b.jpg?x=1", "jpg"),
+        ("https://cdn.invalid/a/b.JPEG", "jpg"),
+        ("https://cdn.invalid/a/b.webp", "webp"),
+        ("https://cdn.invalid/a/b.heic", "heic"),
+        ("https://cdn.invalid/a/b", "jpg"),
+        ("https://cdn.invalid/a/b.php?f=x.png", "jpg"),
+    ],
+)
+def test_picture_extension(url, ext):
+    assert downloader._image_ext(url) == ext
