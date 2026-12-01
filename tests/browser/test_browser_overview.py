@@ -464,4 +464,33 @@ def test_overview_mobile_layout(mobile_console):
     kpis = view.locator("[data-kpi]")
     assert kpis.nth(1).bounding_box()["y"] > kpis.nth(0).bounding_box()["y"]
     expect(view.locator("[data-strip=worker] .smr-pill-text")).to_be_visible()
+    # the status word of the cards' pills is not cut ("Worker atti...")
+    cut = page.evaluate(
+        "() => [...document.querySelectorAll('#view-overview [data-strip] .smr-pill-text')]"
+        ".filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent)"
+    )
+    assert cut == []
     console.screenshot("overview-mobile")
+
+
+def test_overview_landmarks_are_the_sections_only(console):
+    # every KPI and status card was a named region: 26 landmarks, most of
+    # them a single number
+    page = console.page
+    console.open("#/overview", "overview")
+    view = page.locator("#view-overview")
+    expect(view.locator("[data-kpi]").first).to_be_visible()
+    for card in ("[data-kpi]", "[data-strip]"):
+        cards = view.locator(card)
+        assert cards.count() >= 4
+        roles = cards.evaluate_all(
+            "(els) => els.map((el) => [el.tagName, el.getAttribute('role')])"
+        )
+        assert all(role == ["DIV", "group"] for role in roles), roles
+        # still named by their heading
+        expect(cards.first).to_have_attribute("aria-labelledby", re.compile(r".+"))
+    regions = page.get_by_role("region")
+    names = regions.evaluate_all(
+        "(els) => els.map((el) => el.getAttribute('aria-label') || el.getAttribute('aria-labelledby'))"
+    )
+    assert len(names) <= 12, names

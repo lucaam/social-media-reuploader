@@ -111,7 +111,8 @@ export default function createView (ctx) {
     const heading = h('h3', { id: titleId, class: 'smr-strip-title' },
       link ? internalLink(link, [h('span', { text: title }), icon('chevron-right', { class: 'smr-strip-chevron' })], { class: 'stretched-link' }) : title)
     return h('div', { class: 'col-6 col-lg-3' },
-      h('section', { class: ['card', 'smr-card', 'h-100', 'smr-strip-card', link ? 'smr-strip-link' : null], aria: { labelledby: titleId }, data: { strip: key } },
+      // a group, not a region: the landmarks are the sections that hold the cards
+      h('div', { class: ['card', 'smr-card', 'h-100', 'smr-strip-card', link ? 'smr-strip-link' : null], role: 'group', aria: { labelledby: titleId }, data: { strip: key } },
         h('div', { class: 'card-body' }, heading, body)))
   }
 
@@ -268,7 +269,7 @@ export default function createView (ctx) {
     const sub = h('p', { class: 'smr-kpi-sub' })
     kpiNodes[kpi.key] = { value, delta, sub }
     return h('div', { class: 'col-12 col-md-6 col-lg-4' },
-      h('section', { class: ['card', 'smr-card', 'h-100'], aria: { labelledby: labelId }, data: { kpi: kpi.key } },
+      h('div', { class: ['card', 'smr-card', 'h-100'], role: 'group', aria: { labelledby: labelId }, data: { kpi: kpi.key } },
         h('div', { class: 'card-body smr-kpi' },
           h('h3', { id: labelId, class: 'smr-kpi-label', text: kpi.label }),
           value, delta, sub)))

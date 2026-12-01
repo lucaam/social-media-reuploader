@@ -126,6 +126,17 @@
   min-width: 0;
 }
 
+/* the card's status pill wraps instead of cutting its status word
+   ("Worker atti...") on phones */
+.smr-overview .smr-strip-main .smr-pill {
+  white-space: normal;
+}
+
+.smr-overview .smr-strip-main .smr-pill-text {
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
 .smr-overview .smr-strip-value {
   font-size: .875rem;
   color: var(--smr-text-muted);
