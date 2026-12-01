@@ -41,7 +41,7 @@ tests:
       - failedTemplate:
           errorPattern: "gui.enabled=true needs db.pvc.enabled=true"
 
-  - it: runs uvicorn behind the ingress with proxy headers (keeping the entrypoint)
+  - it: runs uvicorn behind the ingress with proxy headers, no server header and 64 KiB WebSocket frames (keeping the entrypoint)
     asserts:
       - notExists:
           path: spec.template.spec.containers[0].command
@@ -57,6 +57,9 @@ tests:
             - --proxy-headers
             - --forwarded-allow-ips
             - "*"
+            - --no-server-header
+            - --ws-max-size
+            - "65536"
 
   - it: uses gui.port for uvicorn, the container port and the probes
     set:
@@ -78,6 +81,9 @@ tests:
             - --proxy-headers
             - --forwarded-allow-ips
             - 10.42.0.0/16
+            - --no-server-header
+            - --ws-max-size
+            - "65536"
             - --log-level
             - warning
       - equal:

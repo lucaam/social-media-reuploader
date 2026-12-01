@@ -1,6 +1,7 @@
 # One image, two processes:
 #   bot (default CMD):  python -m src.bot          -> /health, /metrics on $PORT (8080)
-#   admin GUI:          uvicorn src.gui:app --host 0.0.0.0 --port 8081
+#   admin GUI:          uvicorn src.gui:app --host 0.0.0.0 --port 8081 --no-server-header --ws-max-size 65536
+#                       (behind a proxy also --forwarded-allow-ips / FORWARDED_ALLOW_IPS)
 # Both share state only through the SQLite DB in /app/data (REQUESTS_DB).
 #
 # The release workflow builds it with --build-arg VERSION=X.Y.Z (the release

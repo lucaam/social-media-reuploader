@@ -12,7 +12,8 @@
 # Checks: the runtime pieces of yt-dlp (deno, curl_cffi, yt-dlp-ejs), ffmpeg,
 # the unprivileged user, every entrypoint importing on a read-only root
 # filesystem with the environment the Helm chart renders, and the GUI process
-# starting and answering /health.
+# starting (with the deployments' uvicorn flags) and answering /health
+# without a Server header.
 set -euo pipefail
 
 image="${1:?usage: $0 IMAGE [VERSION] [PLATFORM]}"
@@ -71,7 +72,7 @@ if [ -n "$platform" ]; then
   start+=(--platform "$platform")
 fi
 cid="$("${start[@]}" "${read_only[@]}" "${app_env[@]}" -e HEALTH_DEBUG=true -e PORT=8081 \
-  -p 127.0.0.1::8081 "$image" uvicorn src.gui:app --host 0.0.0.0 --port 8081)"
+  -p 127.0.0.1::8081 "$image" uvicorn src.gui:app --host 0.0.0.0 --port 8081 --no-server-header --ws-max-size 65536)"
 trap 'docker rm -f -v "$cid" > /dev/null 2>&1 || true' EXIT
 address="$(docker port "$cid" 8081/tcp)"
 port="${address%%$'\n'*}"
@@ -96,6 +97,12 @@ if [ -z "$body" ]; then
 fi
 if [ -n "$version" ]; then
   grep -q "\"version\":\"${version}\"" <<< "$body"
+fi
+# --no-server-header: the GUI does not announce its server software.
+headers="$(curl -fsS -o /dev/null -D - "http://127.0.0.1:${port}/health")"
+if grep -qi '^server:' <<< "$headers"; then
+  echo "the GUI sends a Server header" >&2
+  exit 1
 fi
 
 echo

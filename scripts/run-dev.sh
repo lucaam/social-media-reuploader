@@ -18,4 +18,6 @@ export REQUESTS_DB="${REQUESTS_DB:-$ROOT/data/requests.db}"
 export SESSION_COOKIE_SECURE="${SESSION_COOKIE_SECURE:-false}"
 mkdir -p "$(dirname "$REQUESTS_DB")"
 
-exec "$PYTHON" -m uvicorn src.gui:app --host "$HOST" --port "$PORT" --reload
+# The same server flags as the deployments (no "server" header, WebSocket
+# frames up to 64 KiB), plus --reload.
+exec "$PYTHON" -m uvicorn src.gui:app --host "$HOST" --port "$PORT" --no-server-header --ws-max-size 65536 --reload

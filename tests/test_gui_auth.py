@@ -189,6 +189,88 @@ def test_openid_scope_without_jwks_or_discovery_warns():
     assert "OAUTH_REDIRECT_URI" in text
 
 
+OAUTH_ENV = {
+    "SECRET_KEY": "x" * 40,
+    "OAUTH_CLIENT_ID": "cid",
+    "OAUTH_CLIENT_SECRET": "csecret",
+    "OAUTH_SERVER_METADATA_URL": "https://idp.example.com/.well-known/openid",
+}
+
+
+def test_oauth_without_a_redirect_uri_warns_about_proxies():
+    loaded = AuthSettings.from_env(OAUTH_ENV)
+    assert loaded.oauth is not None and loaded.oauth.redirect_uri is None
+    assert gui_auth.OAUTH_REDIRECT_WARNING in loaded.warnings
+    assert gui_auth.OAUTH_REDIRECT_WARNING == (
+        "OAUTH_REDIRECT_URI non impostato: l'indirizzo di ritorno è ricavato dagli"
+        " header della richiesta; impostalo quando la console è dietro un proxy"
+    )
+    configured = AuthSettings.from_env(
+        {**OAUTH_ENV, "OAUTH_REDIRECT_URI": "https://admin.example.com/auth"}
+    )
+    assert configured.warnings == ()
+    # an unusable value is ignored: the redirect URI is derived again
+    ignored = AuthSettings.from_env({**OAUTH_ENV, "OAUTH_REDIRECT_URI": "/auth"})
+    assert gui_auth.OAUTH_REDIRECT_WARNING in ignored.warnings
+    # no OAuth (or an incomplete one, disabled): nothing to say about it
+    for env in (
+        {"SECRET_KEY": "x" * 40},
+        {"SECRET_KEY": "x" * 40, "OAUTH_CLIENT_ID": "c"},
+    ):
+        assert (
+            gui_auth.OAUTH_REDIRECT_WARNING not in AuthSettings.from_env(env).warnings
+        )
+
+
+def test_the_oauth_redirect_warning_reaches_the_console():
+    loaded = AuthSettings.from_env({**OAUTH_ENV, "ADMIN_TOKEN": TOKEN})
+    app = gui.create_app(loaded, oauth_registry=SimpleNamespace())
+    warnings = TestClient(app).get("/api/config", headers=BEARER).json()["warnings"]
+    assert gui_auth.OAUTH_REDIRECT_WARNING in warnings
+
+
+@pytest.mark.parametrize(
+    ("value", "max_age", "expected", "warning"),
+    [
+        (None, None, 7200.0, None),
+        ("0", None, 0.0, None),
+        (" 0.0 ", None, 0.0, None),
+        ("600", None, 600.0, None),
+        ("3600.7", None, 3600.0, None),
+        ("43200", None, 43200.0, None),
+        ("60", None, 300.0, "outside 300..43200"),
+        ("-5", None, 300.0, "outside 300..43200"),
+        ("0.5", None, 300.0, "outside 300..43200"),
+        ("999999", None, 43200.0, "outside 300..43200"),
+        ("7200", "3600", 3600.0, "outside 300..3600"),
+        # the default is capped silently by a shorter session lifetime
+        (None, "1800", 1800.0, None),
+        ("soon", None, 7200.0, "is not a number"),
+        ("soon", "1800", 1800.0, "is not a number"),
+        ("inf", None, 7200.0, "is not a number"),
+        ("nan", None, 7200.0, "is not a number"),
+        ("1e400", None, 7200.0, "is not a number"),
+    ],
+)
+def test_session_idle_timeout_setting(value, max_age, expected, warning):
+    env = {"SECRET_KEY": "x" * 40}
+    if value is not None:
+        env["SESSION_IDLE_TIMEOUT_SECONDS"] = value
+    if max_age is not None:
+        env["SESSION_MAX_AGE_SECONDS"] = max_age
+    loaded = AuthSettings.from_env(env)
+    assert loaded.session_idle_timeout == expected
+    assert isinstance(loaded.session_idle_timeout, float)
+    idle = [w for w in loaded.warnings if "SESSION_IDLE_TIMEOUT_SECONDS" in w]
+    if warning is None:
+        assert idle == []
+        assert loaded.warnings == ()
+    else:
+        (text,) = idle
+        assert warning in text
+    assert AuthSettings(secret_key="k" * 40).session_idle_timeout == 7200.0
+
+
 # ---------------------------------------------------------------------------
 # Cookies cannot be forged into admin
 # ---------------------------------------------------------------------------
@@ -388,6 +470,8 @@ def test_token_login_json_session_and_logout():
     me = client.get("/api/me").json()
     session_id = me.pop("session_id")
     assert isinstance(session_id, int)
+    server_time = me.pop("server_time")
+    session = me.pop("session")
     assert me == {
         "authenticated": True,
         "is_admin": True,
@@ -395,12 +479,91 @@ def test_token_login_json_session_and_logout():
         "role": None,
         "user": {"name": "Amministratore (token)"},
     }
+    (row,) = db.list_gui_sessions()
+    assert session == {
+        "id": session_id,
+        "created_at": row["created_at"],
+        "expires_at": row["expires_at"],
+        "last_seen_at": row["last_seen_at"],
+        "idle_timeout_seconds": gui_auth.DEFAULT_SESSION_IDLE_TIMEOUT,
+        "idle_expires_at": db.iso_from_ts(
+            db.ts_from_iso(row["last_seen_at"]) + gui_auth.DEFAULT_SESSION_IDLE_TIMEOUT
+        ),
+    }
+    assert db.ts_from_iso(server_time) == pytest.approx(time.time(), abs=60)
     assert client.get("/api/requests").status_code == 200
     logout = client.post("/logout", headers=SAME, follow_redirects=False)
     assert logout.status_code == 303
     assert logout.headers["location"] == "./"
     assert client.get("/api/me").json()["authenticated"] is False
     assert client.get("/api/requests").status_code == 401
+
+
+def test_api_me_describes_the_session_of_each_kind_of_caller():
+    app = gui.create_app(settings(session_idle_timeout=900.0))
+    anonymous = TestClient(app).get("/api/me").json()
+    assert anonymous["authenticated"] is False
+    assert anonymous["session"] is None
+    assert db.ts_from_iso(anonymous["server_time"]) == pytest.approx(
+        time.time(), abs=60
+    )
+    bearer = TestClient(app).get("/api/me", headers=BEARER).json()
+    assert bearer["auth"] == "bearer"
+    assert bearer["session"] is None and bearer["session_id"] is None
+    assert "server_time" in bearer
+    client = _logged_in_client(app)
+    me = client.get("/api/me").json()
+    session = me["session"]
+    assert session["id"] == me["session_id"]
+    assert set(session) == {
+        "id",
+        "created_at",
+        "expires_at",
+        "last_seen_at",
+        "idle_timeout_seconds",
+        "idle_expires_at",
+    }
+    assert session["idle_timeout_seconds"] == 900
+    assert db.ts_from_iso(session["idle_expires_at"]) == pytest.approx(
+        db.ts_from_iso(session["last_seen_at"]) + 900
+    )
+    assert db.ts_from_iso(session["expires_at"]) == pytest.approx(
+        db.ts_from_iso(session["created_at"]) + gui_auth.DEFAULT_SESSION_MAX_AGE,
+        abs=5,
+    )
+
+
+def test_api_me_reports_the_activity_it_records():
+    client = _logged_in_client()
+    (row,) = db.list_gui_sessions()
+    long_ago = db.iso_from_ts(time.time() - 600)
+    with db.write() as conn:
+        conn.execute("UPDATE gui_sessions SET last_seen_at = ?", (long_ago,))
+    session = client.get("/api/me").json()["session"]
+    (touched,) = db.list_gui_sessions()
+    # the request was activity: the stored and the reported value agree
+    assert session["last_seen_at"] == touched["last_seen_at"] != long_ago
+    assert db.ts_from_iso(session["idle_expires_at"]) == pytest.approx(
+        time.time() + gui_auth.DEFAULT_SESSION_IDLE_TIMEOUT, abs=60
+    )
+    assert session["created_at"] == row["created_at"]
+
+
+def test_api_me_session_of_an_oauth_login_and_without_idle_timeout():
+    provider = FakeProvider(
+        {"sub": "o", "email": "o@example.com", "groups": ["admins"]}
+    )
+    app = oauth_app(
+        provider, admin_groups=frozenset({"admins"}), session_idle_timeout=0.0
+    )
+    client, _ = oauth_login(app)
+    me = client.get("/api/me").json()
+    assert me["auth"] == "oauth" and me["is_admin"] is True
+    session = me["session"]
+    assert session["id"] == me["session_id"]
+    assert session["idle_timeout_seconds"] == 0
+    assert session["idle_expires_at"] is None
+    assert session["last_seen_at"] and session["expires_at"]
 
 
 def test_logout_ends_the_session_even_for_a_copied_cookie():

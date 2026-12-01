@@ -77,7 +77,8 @@ services:
 
   gui:
     <<: *app
-    command: uvicorn src.gui:app --host 0.0.0.0 --port 8081
+    # No "server: uvicorn" header; WebSocket frames up to 64 KiB.
+    command: uvicorn src.gui:app --host 0.0.0.0 --port 8081 --no-server-header --ws-max-size 65536
     environment:
       <<: *app-env
       SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY to a long random string, e.g. openssl rand -hex 32}
@@ -87,6 +88,10 @@ services:
       # (directly or from a proxy trusted through FORWARDED_ALLOW_IPS), plain
       # otherwise; true/false force it.
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-auto}
+      # A session ends after this many seconds without activity (default
+      # 7200, 0 = never) and after SESSION_MAX_AGE_SECONDS in any case.
+      SESSION_IDLE_TIMEOUT_SECONDS:
+      SESSION_MAX_AGE_SECONDS:
       # Behind a reverse proxy: the address the proxy connects from (uvicorn
       # trusts X-Forwarded-* only from it; default 127.0.0.1, i.e. nobody here),
       # so that client IPs (login throttling, logs) and the scheme are right.

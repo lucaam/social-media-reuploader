@@ -9,13 +9,22 @@ messages out to bounded per-client queues; a client that falls behind is
 dropped (its socket is closed and the browser reconnects and resyncs) instead
 of growing memory without limit.
 
-Messages sent to clients:
+Messages sent to clients (clients ignore kinds they do not know):
 
+* ``{"kind": "hello", ...}`` - sent by the GUI right after the handshake
+  (``last_event_id``, ``server_time``, ``version``, ``asset_version``);
 * ``{"kind": "events", "events": [...], "last_id": N}`` - a batch of event-log
   items in id order (each item is ``{"id", "created_at", "type", ...}``);
 * ``{"kind": "worker", "worker": {...}}`` - worker heartbeat summary, sent
   when its state or heartbeat changes;
-* ``{"kind": "hello", ...}`` - sent by the GUI right after the handshake.
+* ``{"kind": "ping", "server_time": "..."}`` - a keepalive every
+  ``PING_SECONDS`` while clients are connected, so that proxies do not close
+  a quiet connection as idle.
+
+The hub accepts at most ``DEFAULT_MAX_CLIENTS`` clients: beyond that
+:meth:`Hub.subscribe` returns a subscription that is already closed and
+``dropped``, which the GUI answers with ``hello`` and close code 1013 (try
+again later), as for a client that fell behind.
 
 All Hub methods must be called from the event loop thread.
 """
@@ -36,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_QUEUE_SIZE = 64
 DEFAULT_BATCH_SIZE = 500
+# Live-update clients served at once (each holds a socket and a queue).
+DEFAULT_MAX_CLIENTS = 50
+# Keepalive interval: below the usual 60 s idle timeout of reverse proxies.
+PING_SECONDS = 25.0
 MAX_BACKOFF_SECONDS = 30.0
 # After this many empty polls the tailer checks whether the log was reset.
 _RESET_CHECK_EVERY = 30
@@ -85,8 +98,13 @@ class Subscription:
 class Hub:
     """Fan-out of messages to the connected WebSocket clients."""
 
-    def __init__(self, *, queue_size: int = DEFAULT_QUEUE_SIZE) -> None:
+    def __init__(
+        self, *, queue_size: int = DEFAULT_QUEUE_SIZE, max_clients: int | None = None
+    ) -> None:
         self.queue_size = max(1, int(queue_size))
+        self.max_clients = max(
+            0, int(DEFAULT_MAX_CLIENTS if max_clients is None else max_clients)
+        )
         self._subscriptions: set[Subscription] = set()
 
     @property
@@ -94,7 +112,18 @@ class Hub:
         return len(self._subscriptions)
 
     def subscribe(self) -> Subscription:
+        """A new client's queue; past ``max_clients`` an already closed and
+        ``dropped`` one (the client is told to try again later)."""
         subscription = Subscription(self.queue_size)
+        if len(self._subscriptions) >= self.max_clients:
+            logger.warning(
+                "Refusing a live-update client: %d already connected (limit %d)",
+                len(self._subscriptions),
+                self.max_clients,
+            )
+            subscription.dropped = True
+            subscription.close()
+            return subscription
         self._subscriptions.add(subscription)
         return subscription
 
@@ -140,17 +169,22 @@ class EventTailer:
         shape_event: EventShaper | None = None,
         list_events_after: EventSource = db.list_events_after,
         latest_event_id: CursorSource = db.latest_event_id,
+        ping_interval: float | None = None,
     ) -> None:
         self.hub = hub
         self.poll_interval = max(0.05, float(poll_interval))
         self.batch_size = max(1, int(batch_size))
         self.status_interval = max(0.1, float(status_interval))
+        self.ping_interval = max(
+            0.01, float(PING_SECONDS if ping_interval is None else ping_interval)
+        )
         self._status_source = status_source
         self._shape = shape_event or dict
         self._list_events_after = list_events_after
         self._latest_event_id = latest_event_id
         self.last_id: int | None = None
         self._task: asyncio.Task[None] | None = None
+        self._ping_task: asyncio.Task[None] | None = None
         self._wake: asyncio.Event | None = None  # created in the running loop
         self._status_key: tuple[Any, ...] | None = None
         self._next_status_at = 0.0
@@ -179,12 +213,21 @@ class EventTailer:
                 )
         self._task = asyncio.create_task(self.run(), name="gui-event-tailer")
         self._task.add_done_callback(_log_task_end)
+        if self._ping_task is None or self._ping_task.done():
+            # A task of its own: keepalives go out even while the DB is not
+            # readable (the poll loop then backs off for up to 30 s).
+            self._ping_task = asyncio.create_task(
+                self.run_pings(), name="gui-live-ping"
+            )
+            self._ping_task.add_done_callback(_log_task_end)
 
     async def stop(self) -> None:
-        """Cancel the task; a later start() re-reads the cursor."""
-        task, self._task = self._task, None
-        if task is not None:
+        """Cancel the tasks; a later start() re-reads the cursor."""
+        tasks = [task for task in (self._task, self._ping_task) if task is not None]
+        self._task = self._ping_task = None
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self.last_id = None
@@ -218,6 +261,19 @@ class EventTailer:
                 continue
             await self._sleep(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+
+    async def run_pings(self) -> None:
+        """Publish a keepalive every ``ping_interval`` (read at each round)."""
+        while True:
+            await asyncio.sleep(self.ping_interval)
+            self.publish_ping()
+
+    def publish_ping(self) -> bool:
+        """Send ``{"kind": "ping"}`` to every client; False when there is none."""
+        if self.hub.client_count == 0:
+            return False
+        self.hub.publish({"kind": "ping", "server_time": db.now_iso()})
+        return True
 
     async def init_cursor(self) -> int:
         """Start at the newest event (retrying on DB errors, never from 0)."""
@@ -303,4 +359,4 @@ def _log_task_end(task: asyncio.Task[None]) -> None:
         return
     error = task.exception()
     if error is not None:
-        logger.error("The event tailer stopped", exc_info=error)
+        logger.error("The event tailer stopped (%s)", task.get_name(), exc_info=error)

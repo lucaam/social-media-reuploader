@@ -1,6 +1,7 @@
 """Live updates: WebSocket auth, DB event tailing, hub and lifespan."""
 
 import asyncio
+import contextlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -239,9 +240,122 @@ def test_slow_clients_are_dropped_and_shutdown_closes_sockets():
             assert going_away.value.code == 1001
 
 
+def test_clients_receive_a_keepalive_ping():
+    app = make_app()
+    assert app.state.gui.tailer.ping_interval == ws_broadcast.PING_SECONDS == 25.0
+    app.state.gui.tailer.ping_interval = 0.05
+    with (
+        TestClient(app) as client,
+        client.websocket_connect("/ws/updates", headers=BEARER) as ws,
+    ):
+        assert recv(ws)["kind"] == "hello"
+        message = recv(ws)
+        while message["kind"] != "ping":
+            message = recv(ws)
+        assert set(message) == {"kind", "server_time"}
+        assert message["server_time"].endswith("+00:00")
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_clients_over_the_cap_get_hello_then_try_again_later(monkeypatch, limit):
+    monkeypatch.setattr(ws_broadcast, "DEFAULT_MAX_CLIENTS", limit)
+    app = make_app()
+    hub = app.state.gui.hub
+    assert hub.max_clients == limit
+    with TestClient(app) as client, contextlib.ExitStack() as connected:
+        for _ in range(limit):
+            ws = connected.enter_context(
+                client.websocket_connect("/ws/updates", headers=BEARER)
+            )
+            assert recv(ws)["kind"] == "hello"
+        assert hub.client_count == limit
+        with client.websocket_connect("/ws/updates", headers=BEARER) as refused:
+            assert recv(refused)["kind"] == "hello"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                while True:
+                    recv(refused)
+            assert closed.value.code == 1013
+        assert hub.client_count == limit  # the clients already served stay
+    assert hub.client_count == 0
+
+
 # ---------------------------------------------------------------------------
 # Hub and tailer units
 # ---------------------------------------------------------------------------
+def test_hub_refuses_clients_over_its_cap(caplog):
+    async def scenario():
+        hub = ws_broadcast.Hub(max_clients=2)
+        first, second = hub.subscribe(), hub.subscribe()
+        extra = hub.subscribe()
+        assert extra.dropped and extra.closed
+        assert await extra.get() is None
+        assert hub.client_count == 2
+        assert hub.publish({"n": 1}) == 2  # the refused one gets nothing
+        assert extra.offer({"n": 2}) is False
+        hub.unsubscribe(extra)  # what the GUI does when the socket ends
+        hub.unsubscribe(first)
+        replacement = hub.subscribe()  # a free slot again
+        assert not replacement.dropped and hub.client_count == 2
+        assert await second.get() == {"n": 1}
+        assert ws_broadcast.Hub().max_clients == ws_broadcast.DEFAULT_MAX_CLIENTS == 50
+        assert ws_broadcast.Hub(max_clients=-1).max_clients == 0
+
+    asyncio.run(scenario())
+    assert "Refusing a live-update client" in caplog.text
+
+
+def test_tailer_pings_only_while_clients_are_connected():
+    async def scenario():
+        hub = ws_broadcast.Hub()
+        tailer = ws_broadcast.EventTailer(
+            hub,
+            poll_interval=0.01,
+            ping_interval=0.02,
+            list_events_after=lambda last, limit: [],
+            latest_event_id=lambda: 0,
+        )
+        assert tailer.publish_ping() is False  # nobody to keep alive
+        await tailer.start()
+        try:
+            sub = hub.subscribe()
+            first = await asyncio.wait_for(sub.get(), timeout=5)
+            second = await asyncio.wait_for(sub.get(), timeout=5)
+            assert first["kind"] == second["kind"] == "ping"
+            assert db.ts_from_iso(second["server_time"]) >= db.ts_from_iso(
+                first["server_time"]
+            )
+        finally:
+            await tailer.stop()
+        assert tailer._ping_task is None and not tailer.running
+
+    asyncio.run(scenario())
+
+
+def test_pings_continue_while_the_event_log_is_unreadable():
+    def broken(last, limit):
+        raise sqlite3.OperationalError("database is locked")
+
+    async def scenario():
+        hub = ws_broadcast.Hub()
+        sub = hub.subscribe()
+        tailer = ws_broadcast.EventTailer(
+            hub,
+            poll_interval=0.01,
+            ping_interval=0.02,
+            list_events_after=broken,
+            latest_event_id=lambda: 0,
+        )
+        await tailer.start()
+        try:
+            for _ in range(3):
+                message = await asyncio.wait_for(sub.get(), timeout=5)
+                assert message["kind"] == "ping"
+        finally:
+            await tailer.stop()
+
+    asyncio.run(scenario())
+
+
 def test_hub_bounded_queues():
     async def scenario():
         hub = ws_broadcast.Hub(queue_size=2)
