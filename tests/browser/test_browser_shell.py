@@ -565,7 +565,9 @@ def static_copy(tmp_path: Path) -> Path:
     target = tmp_path / "static"
     shutil.copytree(gui.STATIC_DIR, target)
     views = target / "views"
-    views.mkdir(exist_ok=True)
+    # Only the test views: the real ones would join the registry under test.
+    shutil.rmtree(views, ignore_errors=True)
+    views.mkdir()
     (views / "overview.js").write_text(TEST_VIEW, encoding="utf-8")
     (views / "request-detail.js").write_text(TEST_OVERLAY, encoding="utf-8")
     return target
