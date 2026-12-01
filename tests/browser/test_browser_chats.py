@@ -272,6 +272,32 @@ def test_the_requeue_option_is_off_when_the_max_age_is_zero(
     assert blocked(api, group) is True
 
 
+def test_request_events_refresh_the_chats_counters_sparingly(console):
+    # GET api/chats aggregates every request of every chat: a busy bot must
+    # not make each request event reload it; a limit change still does
+    page = console.page
+    seed = console.server.seed
+    console.open("#/chats", "chats")
+    page.wait_for_timeout(1500)  # the first loads are over
+    loads: list[str] = []
+    page.on(
+        "request",
+        lambda request: (
+            loads.append(request.url) if "/api/chats?" in request.url else None
+        ),
+    )
+    for n in range(3):
+        db.create_request(seed.chats["private"], f"https://example.com/burst{n}")
+        page.wait_for_timeout(1000)
+    page.wait_for_timeout(2000)
+    assert loads == []
+    with page.expect_request(re.compile(r"/api/chats\?"), timeout=10000):
+        block(seed.chats["private"])
+    # the counters caught up with that load
+    private = page.locator(f"{CHAT_ROWS}[data-key='{seed.chats['private']}']")
+    expect(private.locator("td[data-col=limit]")).to_contain_text("Bloccata fino a")
+
+
 def test_recent_refusals_have_their_own_pager(console, api):
     page = console.page
     seed = console.server.seed

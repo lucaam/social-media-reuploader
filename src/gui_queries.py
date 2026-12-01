@@ -586,12 +586,15 @@ def duration_histogram(
     if until_iso is not None:
         window += " AND created_at <= ?"
         params.append(until_iso)
+    # With a window, "+status" keeps the planner off the status index: the
+    # created_at index reads the window only, not every completed request.
+    status = "+status" if window else "status"
     with db.connect() as conn:
         rows = conn.execute(
             f"""SELECT CASE {cases} ELSE {len(_DURATION_BUCKETS) - 1} END AS bucket,
                        COUNT(*) AS n
                 FROM (SELECT processing_duration_seconds AS d FROM requests
-                      WHERE status = ? AND processing_duration_seconds IS NOT NULL
+                      WHERE {status} = ? AND processing_duration_seconds IS NOT NULL
                       {window})
                 GROUP BY bucket""",
             params,
@@ -1155,7 +1158,9 @@ def _window_totals(
 
 
 def _durations(conn: Any, since_iso: str, until_iso: str) -> dict[str, Any]:
-    base = """FROM requests WHERE status = ? AND processing_duration_seconds IS NOT NULL
+    # "+status": the window is read through the created_at index (see
+    # duration_histogram), not every completed request through the status one
+    base = """FROM requests WHERE +status = ? AND processing_duration_seconds IS NOT NULL
               AND created_at >= ? AND created_at <= ?"""
     params = (db.Status.DONE, since_iso, until_iso)
     row = conn.execute(
@@ -1164,17 +1169,25 @@ def _durations(conn: Any, since_iso: str, until_iso: str) -> dict[str, Any]:
         params,
     ).fetchone()
     count = int(row["n"])
+    ranks = {q: max(1, math.ceil(q * count)) for q in (0.5, 0.95)}
+    found: dict[int, Any] = {}
+    if count:
+        # both percentiles from one sort of the window (was one sort each)
+        found = {
+            int(item["rn"]): item["d"]
+            for item in conn.execute(
+                f"""SELECT rn, d FROM (
+                        SELECT processing_duration_seconds AS d,
+                               ROW_NUMBER() OVER (
+                                   ORDER BY processing_duration_seconds) AS rn
+                        {base})
+                    WHERE rn IN (?, ?)""",
+                (*params, *ranks.values()),
+            )
+        }
 
     def percentile(q: float) -> float | None:
-        if not count:
-            return None
-        offset = max(0, math.ceil(q * count) - 1)
-        found = conn.execute(
-            f"""SELECT processing_duration_seconds AS d {base}
-                ORDER BY d LIMIT 1 OFFSET ?""",
-            (*params, offset),
-        ).fetchone()
-        return _number(found["d"]) if found else None
+        return _number(found.get(ranks[q])) if count else None
 
     return {
         "count": count,
@@ -1593,9 +1606,20 @@ CHAT_SORT_COLUMNS: dict[str, str] = {
 _ORDERS = {"asc": "ASC", "desc": "DESC"}
 
 
-def _chats_sql(where: str, order_by: str = "") -> str:
+def _chats_sql(where: str, order_by: str = "", *, one_chat: bool = False) -> str:
+    """The per-chat counters (parameters: :func:`_chats_params`).
+
+    ``one_chat``: only the chat given as the extra parameter is aggregated
+    (one range of the ``chat_id`` index, not the whole requests table).
+    """
+    return f"{_chats_ctes(one_chat=one_chat)}\n        SELECT * FROM chats{where}{order_by}"
+
+
+def _chats_ctes(*, one_chat: bool = False) -> str:
+    """``WITH agg ..., ids ..., chats ...`` of :func:`_chats_sql`."""
     refused = _marks(len(REFUSED_STATUSES))
     active = _marks(len(db.ACTIVE_STATUSES))
+    scope = " AND chat_id = ?" if one_chat else ""
     return f"""
         WITH agg AS (
             SELECT chat_id, MAX(chat_type) AS chat_type, COUNT(*) AS total,
@@ -1607,13 +1631,13 @@ def _chats_sql(where: str, order_by: str = "") -> str:
                    COALESCE(SUM(status IN ({active})), 0) AS active,
                    MIN(created_at) AS first_request_at,
                    MAX(created_at) AS last_request_at
-            FROM requests WHERE chat_id IS NOT NULL GROUP BY chat_id
+            FROM requests WHERE chat_id IS NOT NULL{scope} GROUP BY chat_id
         ),
         ids AS (
             SELECT chat_id FROM agg
-            UNION SELECT chat_id FROM chat_limits WHERE chat_id IS NOT NULL
+            UNION SELECT chat_id FROM chat_limits WHERE chat_id IS NOT NULL{scope}
         ),
-        chats AS (
+        chats AS MATERIALIZED (
             SELECT ids.chat_id AS chat_id, agg.chat_type AS chat_type,
                    COALESCE(agg.total, 0) AS total, COALESCE(agg.done, 0) AS done,
                    COALESCE(agg.failed, 0) AS failed,
@@ -1627,11 +1651,14 @@ def _chats_sql(where: str, order_by: str = "") -> str:
             FROM ids
             LEFT JOIN agg ON agg.chat_id = ids.chat_id
             LEFT JOIN chat_limits l ON l.chat_id = ids.chat_id
-        )
-        SELECT * FROM chats{where}{order_by}"""
+        )"""
 
 
-def _chats_params(now_iso: str, since_iso: str) -> list[Any]:
+def _chats_params(
+    now_iso: str, since_iso: str, chat_id: int | None = None
+) -> list[Any]:
+    """Parameters of :func:`_chats_sql` (``chat_id`` with ``one_chat``)."""
+    scope = [] if chat_id is None else [chat_id]
     return [
         db.Status.DONE,
         db.Status.FAILED,
@@ -1639,6 +1666,8 @@ def _chats_params(now_iso: str, since_iso: str) -> list[Any]:
         *REFUSED_STATUSES,
         since_iso,
         *db.ACTIVE_STATUSES,
+        *scope,
+        *scope,
         now_iso,
     ]
 
@@ -1697,22 +1726,25 @@ def chats_page(
     if blocked is not None:
         clauses.append("blocked = ?")
         params.append(1 if blocked else 0)
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    order_by = (
-        f" ORDER BY {column} IS NULL, {column} {direction}, chat_id {direction}"
-        " LIMIT ? OFFSET ?"
-    )
+    matches = " AND ".join(clauses) if clauses else "1"
+    order_by = f" ORDER BY {column} IS NULL, {column} {direction}, chat_id {direction}"
+    # One statement, one aggregation of the requests table (the chats CTE is
+    # materialized): the page and both totals. The LEFT JOIN keeps the totals
+    # row when the page is empty (offset past the end).
+    sql = _chats_ctes() + f""",
+        totals AS (
+            SELECT COALESCE(SUM({matches}), 0) AS _total,
+                   COALESCE(SUM(blocked = 1), 0) AS _blocked_total
+            FROM chats
+        ),
+        page AS (SELECT * FROM chats WHERE {matches}{order_by} LIMIT ? OFFSET ?)
+        SELECT totals.*, page.* FROM totals LEFT JOIN page ON 1{order_by}"""
     base = _chats_params(now_iso, since)
     with db.connect() as conn, db._read_snapshot(conn):
-        rows = conn.execute(
-            _chats_sql(where, order_by), (*base, *params, limit, offset)
-        ).fetchall()
-        total = conn.execute(
-            f"SELECT COUNT(*) FROM ({_chats_sql(where)})", (*base, *params)
-        ).fetchone()[0]
-        blocked_total = conn.execute(
-            f"SELECT COUNT(*) FROM ({_chats_sql(' WHERE blocked = 1')})", base
-        ).fetchone()[0]
+        rows = conn.execute(sql, (*base, *params, *params, limit, offset)).fetchall()
+    total = int(rows[0]["_total"]) if rows else 0
+    blocked_total = int(rows[0]["_blocked_total"]) if rows else 0
+    rows = [row for row in rows if row["chat_id"] is not None]
     return {
         "generated_at": now_iso,
         "total": int(total),
@@ -1732,8 +1764,7 @@ def chat_detail(
     since = _iso_from_dt(current - timedelta(hours=24))
     with db.connect() as conn, db._read_snapshot(conn):
         row = conn.execute(
-            _chats_sql(" WHERE chat_id = ?"),
-            (*_chats_params(now_iso, since), chat_id),
+            _chats_sql("", one_chat=True), _chats_params(now_iso, since, chat_id)
         ).fetchone()
         if row is None:
             return None

@@ -336,7 +336,9 @@ export default function createView (ctx) {
     name: 'dashboard',
     primary: true,
     reloadOn: RELOAD_ON,
-    minIntervalMs: 5000,
+    // live events: at most every 5 s for 24 h, 15 s for 7 d and 30 s for 30 d
+    // (the long windows read many more rows; the timer refreshes them anyway)
+    minIntervalMs: () => (period.hours > 168 ? 30000 : period.hours > 24 ? 15000 : 5000),
     onLoading: (busy) => body.setAttribute('aria-busy', busy ? 'true' : 'false'),
     onData: (result) => {
       errorBox.hidden = true

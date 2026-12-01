@@ -31,6 +31,12 @@ const CHAT_ID_RE = /^-?\d{1,19}$/
 const PAGE_SIZES = [25, 50, 100]
 const REFUSALS_PAGE = 25
 const LIVE = ['rate_limit_changed', 'chat_unlimited', 'chat_unlimited_all', 'request_created', 'request_status', 'history_cleared', 'history_pruned']
+// The chats table aggregates every request of every chat: the request events
+// (one per request and status change) refresh its counters at most every
+// COUNTERS_MS; the limit events reload it at once.
+const LIMIT_LIVE = new Set(['rate_limit_changed', 'chat_unlimited', 'chat_unlimited_all', 'history_cleared', 'history_pruned'])
+const COUNTER_LIVE = new Set(['request_created', 'request_status'])
+const COUNTERS_MS = 15000
 const SOURCE_TONE = { worker: 'success', worker_last_seen: 'warning', gui_config: 'secondary' }
 
 function pageSizePref () {
@@ -76,6 +82,7 @@ export default function createView (ctx) {
 
   let state = parseState(ctx.route().query)
   let key = null
+  let countersStale = false // request events since the last chats load (COUNTERS_MS)
   let pageSize = pageSizePref()
   let refusalsOffset = 0
   let maxAge = null
@@ -244,9 +251,14 @@ export default function createView (ctx) {
     name: 'chats',
     primary: true,
     coalesceMs: 1000,
-    reloadOn: LIVE,
+    reloadOn: (event) => {
+      if (LIMIT_LIVE.has(event.type)) return true
+      if (COUNTER_LIVE.has(event.type)) countersStale = true
+      return false
+    },
     onLoading: (busy) => { if (busy) table.setLoading() },
     onData: (result) => {
+      countersStale = false
       if (result.key !== key) return
       const data = result.data
       Object.assign(chatsEmpty, state.q || state.blocked ? emptyTexts.filtered : emptyTexts.all)
@@ -332,6 +344,7 @@ export default function createView (ctx) {
 
   // a block ends by itself (no event): refresh the table now and then
   ctx.every(60000, () => chats.invalidate())
+  ctx.every(COUNTERS_MS, () => { if (countersStale) chats.invalidate() })
 
   function apply (next) {
     state = next
@@ -352,7 +365,10 @@ export default function createView (ctx) {
     show (route) {
       const next = parseState(route.query)
       const size = pageSizePref()
-      if (stateKey(next) === key && size === pageSize) return
+      if (stateKey(next) === key && size === pageSize) {
+        if (countersStale) chats.invalidate() // requests came in while away
+        return
+      }
       if (size !== pageSize) {
         pageSize = size
         sizeSelect.querySelector('select').value = String(size)

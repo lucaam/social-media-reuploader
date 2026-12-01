@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
@@ -970,6 +971,81 @@ def test_chats_list_detail_blocked_and_sort(client):
     assert missing.status_code == 404 and missing.json() == {
         "detail": "Chat non trovata"
     }
+
+
+@contextlib.contextmanager
+def traced_statements():
+    """The SQL statements (parameters expanded) run by gui_queries inside."""
+    statements: list[str] = []
+    real_connect = db.connect
+
+    @contextlib.contextmanager
+    def connect():
+        with real_connect() as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(db, "connect", connect)
+        yield statements
+
+
+def query_plan(sql: str) -> list[str]:
+    with db.connect() as conn:
+        return [row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+
+
+def test_the_chats_page_aggregates_the_requests_once(client):
+    # the page, its total and the blocked total came from three full
+    # aggregations of the requests table (seconds on a big database)
+    for chat in (1, 2, 3):
+        db.create_request(chat, f"https://example.com/{chat}")
+    db.set_chat_blocked_until(2, ago(minutes=-30))
+    with traced_statements() as statements:
+        page = gui_queries.chats_page(limit=1)
+    scans = [sql for sql in statements if "FROM requests" in sql]
+    assert len(scans) == 1, scans
+    assert (page["total"], page["blocked_total"]) == (3, 1)
+    assert [item["chat_id"] for item in page["items"]] == [3]
+    # the totals stay right on a page past the end and with filters
+    past = gui_queries.chats_page(limit=10, offset=10)
+    assert (past["items"], past["total"], past["blocked_total"]) == ([], 3, 1)
+    blocked = gui_queries.chats_page(blocked=True)
+    assert [item["chat_id"] for item in blocked["items"]] == [2]
+    assert (blocked["total"], blocked["blocked_total"]) == (1, 1)
+    searched = gui_queries.chats_page(q="3", blocked=False)
+    assert [item["chat_id"] for item in searched["items"]] == [3]
+    assert (searched["total"], searched["blocked_total"]) == (1, 1)
+
+
+def test_chat_detail_reads_only_its_chat(client):
+    for chat in (1, 2):
+        db.create_request(chat, f"https://example.com/{chat}")
+    with traced_statements() as statements:
+        assert gui_queries.chat_detail(1)["chat"]["total"] == 1
+    (counters,) = [sql for sql in statements if "WITH agg" in sql]
+    plan = query_plan(counters)
+    # one index range (chat_id=?), not every chat's rows (chat_id>? or a scan)
+    reads = [step for step in plan if " requests" in step]
+    assert reads and all("(chat_id=?)" in step for step in reads), plan
+    db.reset_chat_limit(5)  # a limit row only
+    assert gui_queries.chat_detail(5)["chat"]["total"] == 0
+    assert gui_queries.chat_detail(6) is None
+
+
+def test_dashboard_durations_read_the_window_through_the_created_index(client):
+    make_done(1, "https://example.com/a", duration=2)
+    with traced_statements() as statements:
+        gui_queries.dashboard(hours=24)
+        gui_queries.duration_histogram(since_iso=ago(hours=24))
+    reads = [sql for sql in statements if "processing_duration_seconds" in sql]
+    assert len(reads) >= 4, reads
+    for sql in reads:
+        plan = " ".join(query_plan(sql))
+        assert "idx_requests_created" in plan, (sql, plan)
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,8 @@
  * A piece of server data with its loading rules:
  * - one load in flight; a load() during a load runs once more afterwards;
  * - stale responses are dropped (sequence guard);
- * - invalidate() coalesces bursts (coalesceMs) and respects minIntervalMs;
+ * - invalidate() coalesces bursts (coalesceMs) and respects minIntervalMs
+ *   (a number or a function returning one, read at each load);
  * - while the owner (view / overlay) is hidden, invalidate() only marks it
  *   dirty: core/views.js reloads it when the owner is shown again;
  * - 401/403 errors never reach onError (core/auth.js handles them).
@@ -32,7 +33,10 @@ function isAbort (error) {
 export function createResource (loader, opts) {
   const o = opts || {}
   const coalesceMs = o.coalesceMs ?? 400
-  const minIntervalMs = o.minIntervalMs ?? 0
+  const minInterval = () => {
+    const value = typeof o.minIntervalMs === 'function' ? o.minIntervalMs() : o.minIntervalMs
+    return Number(value) || 0
+  }
   let data
   let error = null
   let loading = false
@@ -126,7 +130,7 @@ export function createResource (loader, opts) {
         rerun = true
         return current
       }
-      const wait = minIntervalMs - (Date.now() - lastStart)
+      const wait = minInterval() - (Date.now() - lastStart)
       if (!force && lastStart && wait > 0) {
         timer = setTimeout(() => { timer = null; resource.load({ force: true, background: true }) }, wait)
         return Promise.resolve(data)
