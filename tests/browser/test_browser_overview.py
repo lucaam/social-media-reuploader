@@ -473,6 +473,52 @@ def test_overview_mobile_layout(mobile_console):
     console.screenshot("overview-mobile")
 
 
+_SERIES_CONTRAST_JS = """
+(names) => {
+  const probe = document.createElement('span')
+  document.body.append(probe)
+  const rgb = (value) => {
+    probe.style.color = value
+    return getComputedStyle(probe).color.match(/\\d+(\\.\\d+)?/g).slice(0, 3).map(Number)
+  }
+  const lum = (c) => {
+    const ch = c.map((v) => {
+      const s = v / 255
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+    })
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+  }
+  const root = getComputedStyle(document.documentElement)
+  const surface = lum(rgb(root.getPropertyValue('--smr-surface').trim()))
+  const out = {}
+  for (const name of names) {
+    const l = lum(rgb(root.getPropertyValue(name).trim()))
+    out[name] = (Math.max(l, surface) + 0.05) / (Math.min(l, surface) + 0.05)
+  }
+  probe.remove()
+  return out
+}
+"""
+SERIES = [
+    "--smr-series-done",
+    "--smr-series-failed",
+    "--smr-series-refused",
+    "--smr-series-active",
+    "--smr-cat-1",
+    "--smr-cat-2",
+    "--smr-cat-7",
+]
+
+
+def test_chart_series_have_3_to_1_on_the_card(themed_console):
+    # the refused series and "Duplicati" were 2.57:1 and 2.15:1 in light
+    console = themed_console
+    console.open("#/overview", "overview")
+    ratios = console.page.evaluate(_SERIES_CONTRAST_JS, SERIES)
+    low = {name: round(ratio, 2) for name, ratio in ratios.items() if ratio < 3.0}
+    assert low == {}, low
+
+
 def test_overview_landmarks_are_the_sections_only(console):
     # every KPI and status card was a named region: 26 landmarks, most of
     # them a single number
