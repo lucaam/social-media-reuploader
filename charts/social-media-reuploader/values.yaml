@@ -133,7 +133,10 @@ resourceProfiles:
 # Explicit bot resources (requests/limits); overrides the profile when set.
 resources: {}
 # Overrides the profile grace period. WORKER_SHUTDOWN_TIMEOUT defaults to this
-# value minus 15 seconds, so running jobs can finish before the pod is killed.
+# value minus 45 seconds (minimum 0): after that timeout the bot still needs up
+# to ~45 s (stop polling, drain the update handlers, let cancelled jobs put
+# their rows back, notices) before it exits, and the pod is killed at the end
+# of the grace period.
 terminationGracePeriodSeconds: null
 
 # emptyDir mounted on /tmp in the bot pod: TMP_DIR (must stay under /tmp when
@@ -302,7 +305,8 @@ env:
   WORKER_POLL_SECONDS: null
   WORKER_HEARTBEAT_SECONDS: null
   # Seconds to let running jobs finish on shutdown before cancelling them.
-  # Default: terminationGracePeriodSeconds - 15.
+  # Default: terminationGracePeriodSeconds - 45 (minimum 0), the time the rest
+  # of the shutdown needs.
   WORKER_SHUTDOWN_TIMEOUT: null
   # Max attempts of a request (default 3). Every run counts, also one cut short
   # by a shutdown; then temporary errors are no longer retried and a run cut
