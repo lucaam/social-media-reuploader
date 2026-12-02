@@ -1,0 +1,25 @@
+{{- if eq (include "social-media-reuploader.vpnMode" .) "proxy" -}}
+{{- $proxy := .Values.vpn.proxy -}}
+# wireproxy configuration of the VPN proxy mode (docs/vpn.md). No secrets: the
+# WireGuard file stays in the Secret vpn.proxy.existingSecret; the vpn-config
+# init container checks it and copies it into a memory volume adding CheckAlive.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "social-media-reuploader.vpnConfigName" . | quote }}
+  labels:
+    {{- include "social-media-reuploader.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bot
+data:
+  wireproxy.conf: |
+    # [Interface] and [Peer] come from the WireGuard file of the Secret.
+    WGConfig = /run/wireproxy/wg0.conf
+
+    # HTTP proxy for the bot only (YTDLP_PROXY): it listens on the loopback
+    # interface of the pod, not on its address.
+    [http]
+    BindAddress = 127.0.0.1:{{ $proxy.port | int }}
+  # files/vpn-render.sh, also the check of docker-compose.vpn-proxy.yml.
+  render.sh: |
+    {{- .Files.Get "files/vpn-render.sh" | trim | nindent 4 }}
+{{- end }}

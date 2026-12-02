@@ -1,0 +1,63 @@
+# VPN for the downloads only (docs/vpn.md, "proxy" mode): a wireproxy
+# container (userspace WireGuard, https://github.com/windtf/wireproxy) gives
+# the bot an HTTP proxy (YTDLP_PROXY), so yt-dlp, the cookie-less fallback and
+# the share-link resolver go through the VPN; the Telegram API stays direct.
+#
+#   install -m 600 <WireGuard file, e.g. from ProtonVPN> wg0.conf   # next to .env
+#   echo "VPN_USER=$(id -u):$(id -g)" >> .env
+#   docker compose -f docker-compose.yml -f docker-compose.vpn-proxy.yml up -d
+#
+# VPN_WIREGUARD_CONF changes the path of the WireGuard file (default
+# ./wg0.conf, ignored by git: it holds the private key). VPN_USER (required)
+# is its owner: wireproxy and the check run as that user, so the file keeps
+# mode 600.
+
+services:
+  # One-shot check of the WireGuard file before wireproxy starts, the same as
+  # the init container of the Helm chart (files/vpn-render.sh): without a
+  # "DNS =" line wireproxy would resolve names outside the tunnel.
+  vpn-check:
+    # The bot image (built by docker-compose.yml), no network.
+    image: ghcr.io/lucaam/social-media-reuploader:local
+    user: ${VPN_USER:?Set VPN_USER in .env to the owner of the WireGuard file as uid:gid (id -u, id -g), keep the file at mode 600}
+    command: ["/bin/sh", "/vpn/render.sh", "--check"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    volumes:
+      - ./charts/social-media-reuploader/files/vpn-render.sh:/vpn/render.sh:ro
+      - ${VPN_WIREGUARD_CONF:-./wg0.conf}:/etc/wireguard/wg0.conf:ro
+
+  vpn:
+    # Upstream publishes one image per commit of master: commit e000749
+    # (v1.1.3 plus fixes), pinned by digest like the Helm chart (vpn.proxy.image).
+    image: ghcr.io/windtf/wireproxy:e00074911d2e8b23bac6b74703fa1a2b522cff2b@sha256:c6c6b7dde15fa59b0bbc7a6c5a434bbfc66387eaa3d49581e61daed4c1780c4d
+    restart: unless-stopped
+    user: ${VPN_USER:?Set VPN_USER in .env to the owner of the WireGuard file as uid:gid (id -u, id -g), keep the file at mode 600}
+    command: ["--config", "/etc/wireproxy/wireproxy.conf"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Covers the VOLUME of the image, which would leave an anonymous volume.
+    tmpfs:
+      - /etc/wireproxy:size=64k
+    volumes:
+      # WGConfig = the WireGuard file, plus the [http] proxy on port 8888.
+      - ./examples/vpn/wireproxy.conf:/etc/wireproxy/wireproxy.conf:ro
+      - ${VPN_WIREGUARD_CONF:-./wg0.conf}:/etc/wireproxy/wg0.conf:ro
+    depends_on:
+      vpn-check:
+        condition: service_completed_successfully
+    # No published ports: only the containers of this project reach the proxy.
+
+  bot:
+    environment:
+      # Replaces YTDLP_PROXY of .env: the downloads go through the vpn service.
+      YTDLP_PROXY: http://vpn:8888
+    depends_on:
+      vpn:
+        condition: service_started

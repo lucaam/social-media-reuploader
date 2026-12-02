@@ -11,6 +11,7 @@ nav:
   - Utilizzo: usage.md
   - Configurazione: configuration.md
   - Deploy: deploy.md
+  - VPN in uscita: vpn.md
   - OAuth: oauth.md
   - Sviluppo e test in locale: local-testing.md
   - Immagini, chart e release: ghcr.md

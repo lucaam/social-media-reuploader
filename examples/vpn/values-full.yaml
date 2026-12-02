@@ -1,0 +1,35 @@
+# Helm values: the whole egress of the bot through ProtonVPN Free, with
+# gluetun's kill switch (docs/vpn.md, "full" mode). The PrivateKey of a
+# WireGuard configuration of account.protonvpn.com goes into a Secret first,
+# from an env file with mode 600 (examples/vpn/vpn-full.env.example):
+#   install -m 600 examples/vpn/vpn-full.env.example vpn-full.env
+#   $EDITOR vpn-full.env
+#   kubectl -n smr create secret generic smr-vpn-full --from-env-file=vpn-full.env
+# The namespace needs Pod Security "privileged", which admits any pod: give
+# the release a namespace of its own and keep the "restricted" warnings.
+#   kubectl label namespace smr pod-security.kubernetes.io/enforce=privileged \
+#     pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted --overwrite
+#   helm upgrade --install smr oci://ghcr.io/lucaam/charts/social-media-reuploader \
+#     --version <version> -n smr --reuse-values -f examples/vpn/values-full.yaml
+vpn:
+  enabled: true
+  mode: full
+  full:
+    existingSecret: smr-vpn-full
+    env:
+      # Only the servers of the free plan, in these countries (gluetun picks
+      # one of them; the key works with every server of the plan).
+      FREE_ONLY: "on"
+      SERVER_COUNTRIES: Netherlands
+    # Cluster networks reached outside the tunnel, as CIDRs, e.g. for a local
+    # Bot API server (TELEGRAM_API_BASE by address): the pod and Service CIDRs.
+    outboundSubnets: []
+    #  - 10.244.0.0/16
+    #  - 10.96.0.0/12
+  # Defence in depth, with a CNI that enforces NetworkPolicy: inbound only the
+  # bot port, outbound only WireGuard (UDP 51820) and outboundSubnets.
+  networkPolicy:
+    ingress:
+      enabled: true
+    egress:
+      enabled: true

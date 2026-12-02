@@ -1,0 +1,34 @@
+# VPN full mode (gluetun sidecar, kill switch) with the cluster DNS, an extra
+# inbound port and both NetworkPolicies.
+secret:
+  name: smr-bot
+vpn:
+  enabled: true
+  mode: full
+  full:
+    existingSecret: smr-vpn-full
+    env:
+      FREE_ONLY: "on"
+      SERVER_COUNTRIES: Netherlands,Switzerland
+      LOG_LEVEL: info
+    outboundSubnets:
+      - 10.96.0.0/12
+      - 10.244.0.0/16
+    inputPorts:
+      - 9100
+    dns: cluster
+  networkPolicy:
+    ingress:
+      enabled: true
+    egress:
+      enabled: true
+      vpnServers:
+        - 0.0.0.0/0
+      extraRules:
+        - to:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: telegram-bot-api
+          ports:
+            - protocol: TCP
+              port: 8081
