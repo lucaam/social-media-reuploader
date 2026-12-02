@@ -1380,8 +1380,7 @@ def test_refused_links_are_counted_and_logged_by_reason_and_site(caplog, telegra
     received = "telegram_downloader_links_received_total"
     refused = "telegram_downloader_links_refused_total"
     before = {
-        "received": _sample(received, site="other")
-        + _sample(received, site="youtube"),
+        "received": _sample(received, site="other") + _sample(received, site="youtube"),
         "unsupported": _sample(refused, reason="unsupported", site="other"),
         "collection": _sample(refused, reason="collection", site="youtube"),
     }

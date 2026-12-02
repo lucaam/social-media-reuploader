@@ -986,7 +986,9 @@ class _Job:
         if out.vcodec is None:  # an audio file: no picture to describe
             streams = f"audio {out.acodec}"
         else:
-            streams = f"{out.display_width}x{out.display_height} {out.vcodec}/{out.acodec}"
+            streams = (
+                f"{out.display_width}x{out.display_height} {out.vcodec}/{out.acodec}"
+            )
         logger.info(
             "%s done: %.1f MiB -> %.1f MiB (%s)",
             label,

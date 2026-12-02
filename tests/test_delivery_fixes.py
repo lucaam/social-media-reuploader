@@ -46,7 +46,13 @@ TOKEN = "123456:TEST-token-for-the-delivery-tests-00"
 MIB = 1024 * 1024
 URL = "https://www.instagram.com/p/AAA/"
 DIRECT = "https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/a.mp4"
-UPLOADS = ("send_video", "send_audio", "send_document", "send_photo", "send_media_group")
+UPLOADS = (
+    "send_video",
+    "send_audio",
+    "send_document",
+    "send_photo",
+    "send_media_group",
+)
 NO_ACCOUNT = (
     "{} richiede l'accesso con un account per scaricare questo contenuto "
     "e il bot non ne ha uno configurato."
@@ -101,9 +107,7 @@ class FakeTelegram:
         return [call[2][0] for call in self.of("send_message")]
 
     def captions(self):
-        return [
-            call[3].get("caption") for call in self.of(*UPLOADS[:-1])
-        ] + [
+        return [call[3].get("caption") for call in self.of(*UPLOADS[:-1])] + [
             entry.get("caption")
             for call in self.of("send_media_group")
             for entry in call[2][0]
@@ -186,7 +190,9 @@ class FakeMedia:
             rotation=0,
         )
 
-    async def prepare_for_telegram(self, path, workdir, *, max_bytes, probe_result=None):
+    async def prepare_for_telegram(
+        self, path, workdir, *, max_bytes, probe_result=None
+    ):
         index = int(os.path.basename(path)[5:7])
         if index in self.errors:
             raise self.errors[index]
@@ -455,9 +461,7 @@ def test_unsupported_url_of_the_request_itself_stays_unsupported():
     assert err.code == "unsupported"  # without the request URL: as before
 
 
-def test_fetch_info_passes_the_request_url_to_the_classification(
-    monkeypatch, tmp_path
-):
+def test_fetch_info_passes_the_request_url_to_the_classification(monkeypatch, tmp_path):
     async def fake_run(argv, **kwargs):
         Path(kwargs["stdout_path"]).write_text("")
         return downloader.CommandResult(1, "", EXPIRED_SHARE_LINK, 0.1)
@@ -858,7 +862,9 @@ def slideshow_dict(photos):
         }
         return {"id": f"s-{number}", "title": "s", "formats": [fmt], **fmt}
 
-    entries = [entry(n, downloader.IMAGE_FORMAT_ID, "jpg", "none") for n in range(photos)]
+    entries = [
+        entry(n, downloader.IMAGE_FORMAT_ID, "jpg", "none") for n in range(photos)
+    ]
     entries.append(entry(photos, "music", "mp3", "mp3"))
     return {
         "_type": "playlist",

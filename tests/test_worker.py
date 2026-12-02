@@ -697,7 +697,10 @@ def test_video_item_that_yields_only_audio_is_not_sent(env):
 def _sent_video(size, chat_id=42):
     """A sendVideo answer whose video has Telegram's ``file_size``."""
     video = {"file_id": "x", "file_size": size}
-    return {"ok": True, "result": {"message_id": 600, "chat": {"id": chat_id}, "video": video}}
+    return {
+        "ok": True,
+        "result": {"message_id": 600, "chat": {"id": chat_id}, "video": video},
+    }
 
 
 def test_server_side_fetch_delivers_without_downloading(env):

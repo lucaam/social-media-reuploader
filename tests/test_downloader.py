@@ -2471,9 +2471,7 @@ def test_fallback_slideshow_is_downloaded_by_ytdlp_from_its_info_json(
     assert files[-1].size == (root / "music.mp3").stat().st_size
 
 
-def test_fallback_that_went_first_is_not_tried_again_after_ytdlp(
-    monkeypatch, tmp_path
-):
+def test_fallback_that_went_first_is_not_tried_again_after_ytdlp(monkeypatch, tmp_path):
     """The breaker sends the link to the fallback first; when it cannot serve
     it, yt-dlp runs and its failure stands (no second fallback call)."""
     from src import fallback
@@ -2499,9 +2497,7 @@ def test_fallback_that_went_first_is_not_tried_again_after_ytdlp(
     assert [platform for platform, _ in noted] == ["tiktok"]
 
 
-def test_extraction_failures_name_the_backend_that_decided_them(
-    monkeypatch, tmp_path
-):
+def test_extraction_failures_name_the_backend_that_decided_them(monkeypatch, tmp_path):
     from src import fallback
 
     async def ytdlp_fails(url, workdir, *, timeout, images):

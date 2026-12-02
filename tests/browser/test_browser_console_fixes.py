@@ -179,7 +179,9 @@ def test_a_private_chat_id_opens_the_chat(console):
         page.keyboard.press("Escape")
         # both exist: the chooser
         both = seed.requests["done_0"]
-        db.create_request(both, "https://example.com/chat-and-request", chat_type="private")
+        db.create_request(
+            both, "https://example.com/chat-and-request", chat_type="private"
+        )
         search.fill(str(both))
         search.press("Enter")
         expect(dialog(page).locator("h2")).to_have_text("Cosa vuoi aprire?")
