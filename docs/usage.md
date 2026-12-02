@@ -21,13 +21,20 @@ Il bot guarda il testo e le didascalie di ogni messaggio:
 - elimina i duplicati nello stesso messaggio (`youtu.be/ID` e
   `youtube.com/watch?v=ID` sono lo stesso video);
 - ignora i link a Telegram;
-- risolve i link brevi di condivisione (`fb.watch`, `v.redd.it`, link
-  `/share/` di Facebook e Instagram, link `/s/` di Reddit, `pin.it`,
-  `snapchat.com/t/`, `on.soundcloud.com`, `b23.tv`, `v.douyin.com`,
-  `xhslink.com`, `t.co`, `lnkd.in`) e gli shortener generici (`bit.ly`,
-  `tinyurl.com`, `is.gd`, `t.ly`, `cutt.ly`, `ow.ly`, `buff.ly`, `rebrand.ly`,
-  `shorturl.at`). Il bot contatta solo il servizio del link breve e mai il
-  sito di destinazione, che viene controllato come ogni altro link;
+- accetta i link di TikTok e Instagram anche senza `www.` o con `m.`
+  (`tiktok.com/@utente/video/ID`, `m.instagram.com/reel/ID/`);
+- risolve i link brevi di condivisione (`vm.tiktok.com`, `vt.tiktok.com` e
+  `tiktok.com/t/` di TikTok, `fb.watch`, `v.redd.it`, link `/share/` di
+  Facebook e Instagram, link `/s/` di Reddit, `pin.it`, `snapchat.com/t/`,
+  `on.soundcloud.com`, `b23.tv`, `v.douyin.com`, `xhslink.com`, `t.co`,
+  `lnkd.in`) e gli shortener generici (`bit.ly`, `tinyurl.com`, `is.gd`,
+  `t.ly`, `cutt.ly`, `ow.ly`, `buff.ly`, `rebrand.ly`, `shorturl.at`). Il bot
+  contatta solo il servizio del link breve e mai il sito di destinazione, che
+  viene controllato come ogni altro link: così un video condiviso con il link
+  breve e con quello completo è lo stesso link (e il secondo è un
+  duplicato). Un link di condivisione che non porta a nessun contenuto (per
+  esempio rimanda alla home del sito) viene rifiutato: probabilmente è
+  scaduto o il contenuto è stato rimosso;
 - estrae il link vero da quelli "incartati": risultati di Google
   (`google.com/url?q=`), link nelle descrizioni di YouTube, link esterni di
   Facebook, Messenger, Instagram e Threads, Reddit, VK, Tumblr, LinkedIn,
@@ -52,30 +59,70 @@ invia in risposta al messaggio: video, audio, foto, oppure un album per i
 post con più media. Di Instagram si scaricano anche i post di sole foto e i
 caroselli: una foto viene inviata come foto, un carosello come album con foto e
 video insieme (al massimo 10 elementi per album, `MAX_ITEMS_PER_LINK` in tutto).
+Le presentazioni di foto di TikTok (slideshow) diventano uno o più album di
+foto, seguiti dalla musica come audio separato (con il fallback di TikTok,
+vedi [Configurazione](configuration.md)).
 Le foto restano nel formato originale se sono JPEG o PNG ed entrano nei limiti
 di Telegram (10 MB, larghezza + altezza fino a 10000 px). Altrimenti vengono
 convertite in JPEG. Se Telegram rifiuta ancora la foto, la manda come
 documento. La reazione diventa 🏆 a lavoro finito o 🍌 in caso di errore. Se il
 messaggio originale è stato cancellato nel frattempo, il media viene inviato lo
-stesso.
+stesso. Se di un post arriva solo una parte degli elementi (oltre
+`MAX_ITEMS_PER_LINK`, o perché alcuni non si possono scaricare o convertire),
+la didascalia lo dice, per esempio "Inviati 8 di 12 elementi".
+
+Un messaggio con più link produce una richiesta per link, ma il bot ha una
+sola reazione per messaggio: resta 👀 finché c'è un link in lavorazione, poi
+diventa 🏆 se almeno un link è stato inviato e 🍌 solo se non ne è arrivato
+nessuno. Nelle chat private ogni link che fallisce ha comunque la sua
+spiegazione.
+
+Comandi: `/start` e `/help` spiegano come usare il bot. Nei gruppi rispondono
+quando sono rivolti al bot (`/help@nomebot`), con le istruzioni per i gruppi.
+Per far scaricare un link già presente nel gruppo, rispondi al messaggio che lo
+contiene con `/scarica` (anche `/scarica@nomebot`) o menzionando il bot: il link
+del messaggio originale viene elaborato come se fosse appena arrivato, con
+reazione e risposta su quel messaggio. In privato, un messaggio senza link
+riceve un breve suggerimento su cosa mandare (al massimo uno ogni 10 minuti).
 
 ## Chat private e gruppi
 
-Nelle **chat private** il bot spiega sempre cosa succede (in italiano):
+Il bot segna sempre con una reazione che ha visto il link, in qualsiasi chat:
+
+| Reazione | Significato |
+|---|---|
+| 👀 | Link accettato: in lavorazione, in coda per il rate limit (differito) o in attesa di un nuovo tentativo dopo un errore temporaneo. Un link differito la riceve subito, non quando arriva il suo turno. |
+| 😴 | Link rifiutato: troppi link in poco tempo (rate limit) o troppi link della chat già in coda (`MAX_PENDING_PER_CHAT`). |
+| 👌 | Link già condiviso di recente nella chat: non viene ripubblicato. |
+| 🏆 | Media inviato. |
+| 🍌 | Errore, anche quando il bot si è riavviato troppe volte mentre lavorava al link. |
+| 🤷 | Il bot si è riavviato durante l'invio: il media potrebbe essere arrivato e non viene reinviato. |
+
+Un link rifiutato non cambia la reazione del messaggio se un altro link dello
+stesso messaggio è in coda, in lavorazione o già inviato.
+
+Nelle **chat private** il bot spiega anche a parole cosa succede (in italiano):
 
 - link non supportato: risposta con l'elenco dei principali siti supportati
   (configurabile con `UNSUPPORTED_LINK_REPLY`);
+- link differito per il rate limit: tra quanto verrà elaborato;
 - link rifiutato per rate limit, per troppe richieste in coda o perché
-  duplicato: messaggio con il motivo e, per il rate limit, quando riprovare;
+  duplicato: messaggio con il motivo e, per il rate limit, quando riprovare.
+  Gli avvisi ripetuti alla stessa chat sono limitati
+  (`NOTIFY_RATE_THROTTLE_SECONDS`, `NOTIFY_DUPLICATE_THROTTLE_SECONDS`): quando
+  l'avviso viene saltato resta la reazione 😴 o 👌;
 - errore: contenuto privato o che richiede il login, rimosso, bloccato nel
-  paese, diretta, troppo lungo, troppo grande, nessun video nel post, ...
+  paese, diretta, troppo lungo, troppo grande, nessun video nel post, troppi
+  riavvii del bot durante il lavoro, ...;
+- richiesta annullata dall'amministratore (vedi
+  [Riavvii e richieste annullate](#riavvii-e-richieste-annullate)).
 
 Nei **gruppi e nei canali** il bot scrive il meno possibile, per non
 disturbare:
 
 - i link non supportati vengono ignorati (salvo
-  `UNSUPPORTED_LINK_REPLY=always`) e i link rifiutati (rate limit, coda,
-  duplicati) non ricevono messaggi;
+  `UNSUPPORTED_LINK_REPLY=always`); i link differiti e rifiutati (rate limit,
+  coda, duplicati) ricevono solo la reazione (👀, 😴 o 👌), nessun messaggio;
 - gli errori sono indicati dalla reazione 🍌, tranne "troppo grande" (vedi
   [Limiti](#limiti)): il bot risponde con il motivo e il link originale, così
   il contenuto si può aprire lo stesso.
@@ -85,10 +132,28 @@ messaggio originale già cancellato), in qualsiasi chat, gruppi compresi, il bot
 risponde al link con "In lavorazione 👀": il messaggio viene cancellato quando
 il media arriva e diventa la spiegazione dell'errore se la richiesta fallisce.
 Dopo un rifiuto il bot non riprova le reazioni in quella chat per
-`REACTION_DISABLE_SECONDS` (5 minuti).
+`REACTION_DISABLE_SECONDS` (5 minuti). I link differiti o rifiutati in un
+gruppo che non accetta le reazioni restano senza segno: il bot non scrive nel
+gruppo per i rifiuti.
 
-Gli avvisi ripetuti alla stessa chat sono limitati
-(`NOTIFY_RATE_THROTTLE_SECONDS`, `NOTIFY_DUPLICATE_THROTTLE_SECONDS`).
+### Riavvii e richieste annullate
+
+- **Riavvio o crash durante il lavoro.** La richiesta torna in coda dopo
+  un'attesa, come un errore temporaneo (`WORKER_RETRY_BACKOFF_SECONDS`), così
+  gli altri link passano prima, e viene ripresa **da sola**, senza altre
+  richieste in parallelo: se è proprio quel contenuto a far cadere il bot (per
+  esempio una conversione che esaurisce la memoria), consuma solo i propri
+  tentativi. Dopo `WORKER_MAX_ATTEMPTS` tentativi la richiesta fallisce: 🍌 e,
+  nelle chat private (o se la reazione viene rifiutata), un messaggio che
+  spiega che il bot si è riavviato più volte durante il lavoro.
+- **Riavvio durante l'invio.** Il media non viene mai reinviato (potrebbe
+  essere già arrivato): 🤷 e, nelle chat private, come ottenerlo comunque.
+- **Richiesta annullata dalla GUI**, anche una in attesa di un nuovo
+  tentativo, o rimasta in coda a un riavvio con
+  `WORKER_REHYDRATE_ON_START=false`: entro `WORKER_POLL_SECONDS` il bot toglie
+  la reazione dal messaggio (o mette 🏆/🍌 se un altro link dello stesso
+  messaggio è già stato elaborato) e nelle chat private risponde "Richiesta
+  annullata dall'amministratore del bot.".
 
 ## Limiti
 
@@ -111,11 +176,33 @@ di quando riprovare. I link rifiutati non consumano quota e non bloccano gli
 altri link della chat. Gli amministratori possono azzerare i limiti di una chat
 dalla GUI.
 
+Quali richieste consumano quota:
+
+- sì: i link accettati (in coda, differiti, in lavorazione, inviati) e quelli
+  falliti per un motivo che dipende dal link o dal contenuto (non supportato,
+  troppo lungo, troppo grande, diretta, nessun media, rimosso, bloccato o non
+  disponibile nel paese) o senza un motivo registrato;
+- no: i link rifiutati (rate limit, troppi in coda, duplicati) e i fallimenti
+  che l'utente non può evitare: il sito chiede un account (`auth_required`, per
+  esempio il muro di login di Instagram), il bot si è riavviato
+  (`interrupted`, `interrupted_while_sending`), la conversione o l'invio a
+  Telegram non sono riusciti (`conversion_failed`, `conversion_timeout`,
+  `send_failed`), il download è scaduto (`timeout`) o è fallito per un errore
+  generico (`failed`). Così un gruppo i cui link di Instagram trovano il muro
+  di login non esaurisce la quota oraria e mensile senza ricevere nulla.
+
 Alcuni contenuti funzionano solo con un account: per quelli serve un file di
 cookie esportato dal browser (`YTDLP_COOKIES_PATH`, vedi [Deploy](deploy.md)).
-Con yt-dlp 2026.11.23 non sono supportati, ad esempio, Threads e i post di sole
-foto di TikTok. Le foto dei post degli altri siti (per esempio X) non vengono
-pubblicate: yt-dlp ne fornisce solo i video.
+Senza cookie, quando il sito chiede l'accesso il bot risponde che quel sito
+richiede un account e che il bot non ne ha uno configurato. Reddit e TikTok (e
+spesso Facebook) rifiutano i download anonimi da molti IP di server, come
+Instagram per i contenuti visibili solo da loggati. Per TikTok e Instagram,
+quando yt-dlp senza cookie non riesce, il bot prova da solo le pagine pubbliche
+del sito (`TIKTOK_FALLBACK`, `INSTAGRAM_FALLBACK`, vedi
+[Configurazione](configuration.md)): i video di TikTok arrivano così in H.264
+a circa 540p. Con yt-dlp 2026.11.23 non è supportato, ad esempio, Threads. Le
+foto dei post degli altri siti (per esempio X) non vengono pubblicate: yt-dlp
+ne fornisce solo i video.
 
 ## GUI di amministrazione
 
@@ -127,7 +214,7 @@ menu laterale (un pannello a scomparsa sul telefono) e queste sezioni:
 |---|---|
 | **Panoramica** | Lo stato del servizio (worker, coda, chat bloccate, connessione), l'elenco "Da controllare" e i numeri del periodo (24 ore, 7 o 30 giorni) con il confronto con il periodo precedente, i grafici e la durata mediana. |
 | **Coda** | I job in esecuzione con la fase (analisi, download, conversione, invio), le richieste in coda e differite (annullabili una per una o in blocco) e quelle da riprovare. |
-| **Richieste** | Tutte le richieste, con filtri per stato, sito, tipo di contenuto, errore, chat e date (conservati nell'indirizzo, che si può condividere), ordinamento, selezione multipla per rimettere in coda o annullare ed esportazione CSV/JSON. |
+| **Richieste** | Tutte le richieste, con filtri per stato, sito, tipo di contenuto, errore, versione, backend, chat e date (conservati nell'indirizzo, che si può condividere), ordinamento, selezione multipla per rimettere in coda o annullare ed esportazione CSV/JSON. |
 | **Chat e limiti** | Ogni chat con i suoi numeri e lo stato del limite di frequenza; sblocco di una chat o di tutte, con o senza rimessa in coda dei link rifiutati. |
 | **Attività** | Il registro: chi ha fatto cosa e quando (azioni amministrative, accessi, richieste, limiti, manutenzione). |
 | **Accessi** | La tua sessione, le sessioni attive (anche quelle concluse) da terminare, gli utenti e i loro ruoli. |
@@ -142,7 +229,33 @@ non conosce compare con il suo dominio (`example.com`), un link non valido come
 v0.9.0 ricevono il sito all'avvio del bot e della console (in background, una
 volta sola). Il grafico "Tipi di contenuto" conta solo le richieste consegnate;
 quelle consegnate da versioni che non registravano il tipo sono "Non
-registrato". Il dettaglio di una richiesta mostra anche l'estrattore usato.
+registrato". Il dettaglio di una richiesta mostra anche l'estrattore usato e
+chi ha servito il contenuto ("Servita da": yt-dlp oppure uno dei fallback senza
+cookie di TikTok e Instagram); Richieste ha un filtro per backend e
+Panoramica mostra richieste ed errori del periodo per backend, così un metodo
+che smette di funzionare si vede subito.
+
+**Versioni.** Ogni richiesta registra la versione del bot che l'ha ricevuta e
+quella che l'ha elaborata (l'ultimo tentativo: un nuovo tentativo con una
+versione più recente la sostituisce). Il dettaglio le mostra ("Ricevuta con",
+"Elaborata con"); le richieste registrate prima di questa funzione non ne hanno
+una ("versione non registrata"). Un errore di una versione precedente è
+segnalato come tale, perché le versioni più recenti supportano più contenuti:
+conviene riprovarlo. Panoramica conta a parte gli errori delle versioni
+precedenti ("N da versioni precedenti", con un elemento in "Da controllare"),
+Richieste ha il filtro "Versione" e il filtro rapido "Errori di versioni
+precedenti", e la cronologia di una richiesta dice quale versione ha fatto cosa.
+Anche nei log del bot la riga di una richiesta fallita riporta la versione.
+
+Il filtro rapido "Differite" mostra solo le richieste in coda con un orario di
+inizio futuro (rate limit o attesa prima di un nuovo tentativo), non tutta la
+coda. La sezione **Sistema** mostra le impostazioni e gli avvisi di
+configurazione **del bot**, pubblicati dal bot insieme al suo stato: cookie,
+proxy e modalità sono quelli del processo del bot, anche quando la GUI ha un
+ambiente diverso (per esempio nel chart, dove i cookie sono montati solo nel
+bot). Finché il bot non li ha pubblicati la sezione mostra i valori della GUI,
+indicandolo. Se la privacy mode del bot è attiva, Sistema e Panoramica lo
+segnalano: nei gruppi il bot vede i link solo dove è amministratore.
 
 Il dettaglio di una richiesta (con il motivo di un errore, l'azione consigliata e
 la cronologia) e quello di una chat si aprono in un pannello laterale e hanno un
@@ -180,6 +293,29 @@ serviti dalla GUI stessa: il browser non contatta nessun altro sito.
 
 - `GET /health` sul bot (porta `PORT`, default 8080) e sulla GUI.
 - `GET /metrics` sul bot: metriche Prometheus (prefisso
-  `telegram_downloader_`: link elaborati, download falliti, file inviati, file
-  troppo grandi, ...). Va raccolto all'interno della rete, non esposto su
-  Internet (il chart offre un `ServiceMonitor`).
+  `telegram_downloader_`, tabella sotto). Va raccolto all'interno della rete,
+  non esposto su Internet (il chart offre un `ServiceMonitor`).
+
+| Metrica | Etichette |
+|---|---|
+| `links_received_total` | `site` |
+| `links_accepted_total` | `outcome` (`queued`, `deferred`), `site` |
+| `links_refused_total` | `reason` (`duplicate`, `rate_limited`, `pending_cap`, `ignored`, `closed` e i rifiuti dei controlli sui link: `unsupported`, `invalid`, `broken`, `collection`, `blocked`, `unresolved`, `removed`), `site` |
+| `processed_links_total` | `outcome` (`done`, `failed`, `retry`, `skipped`, `interrupted`, `crashed`), `site` |
+| `downloads_failed_total` | `code` (il codice di errore), `site` |
+| `uploads_failed_total` | `code`, `site` |
+| `downloads_ok_total` | `method` (`local`, `server_fetch`) |
+| `files_sent_total` | `media_type` (`video`, `audio`, `photo`, `document`) |
+| `bytes_sent_total`, `files_too_large_total` | – |
+| `processing_duration_seconds` (istogramma) | `outcome` |
+| `queue_depth` (gauge) | `state` (`queued`, `deferred`, `running`) |
+| `fallback_attempts_total` | `platform`, `backend`, `outcome` (`ok`, `unavailable`, `failed`, `budget`, `disabled`) |
+
+L'etichetta `site` divide traffico ed errori per sito con pochi valori fissi:
+`youtube`, `instagram`, `tiktok`, `facebook`, `twitter`, `reddit`, `other` per
+tutti gli altri siti e `unknown` quando il sito non è noto (per esempio un link
+rifiutato prima di riconoscerlo). Tutte le combinazioni note esistono da subito
+con valore 0. Per esempio
+`sum by (site) (rate(telegram_downloader_downloads_failed_total[1h]))` mostra
+gli errori di download per sito; le query che sommano senza `by` continuano a
+funzionare come prima.
