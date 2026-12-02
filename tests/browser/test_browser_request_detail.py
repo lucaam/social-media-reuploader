@@ -121,6 +121,24 @@ def test_a_failed_request_explains_why(console, api):
     open_request(console, seed.requests["failed_invalid_request"])
     expect(drawer(page).locator(".smr-rd-link")).to_contain_text("javascript:alert(1)")
     expect(drawer(page).locator("a[href^='javascript']")).to_have_count(0)
+    summary = drawer(page).locator(".smr-rd-summary")
+    expect(summary.locator(".smr-rd-row", has_text="Sito")).to_contain_text(
+        "Sito non riconosciuto"
+    )
+
+
+def test_the_drawer_shows_the_site_and_the_extractor(console, api):
+    page = console.page
+    target = console.server.seed.requests["done_7"]  # a YoutubeClip row
+    detail = api.get(f"/api/requests/{target}").json()
+    assert (detail["provider"], detail["site"]) == ("YoutubeClip", "youtube")
+    assert detail["site_name"] == "YouTube"
+    open_request(console, target)
+    summary = drawer(page).locator(".smr-rd-summary")
+    expect(summary.locator(".smr-rd-row", has_text="Sito")).to_contain_text("YouTube")
+    expect(summary.locator(".smr-rd-row", has_text="Estrattore")).to_contain_text(
+        "YouTube (YoutubeClip)"
+    )
 
 
 def test_a_rate_limited_request_offers_to_unblock_the_chat(console, api):

@@ -75,6 +75,9 @@ def _isolated_settings(monkeypatch, tmp_path):
         "YTDLP_HEADERS_DICT": {},
         "YTDLP_IMPERSONATE": None,
         "YTDLP_PROXY": None,
+        # the cookie-less fallback would go to the network (tests enable it)
+        "TIKTOK_FALLBACK": False,
+        "INSTAGRAM_FALLBACK": False,
     }
     for name, value in values.items():
         monkeypatch.setattr(config, name, value, raising=False)
@@ -110,7 +113,8 @@ EXPECTED_CLASSIFICATION = {
     "youtube_upcoming_live": ("live", False),
     "youtube_premiere": ("live", False),
     "youtube_rate_limited": ("failed", True),
-    "instagram_login": ("auth_required", False),
+    # "rate-limit reached or login required": often a temporary throttle
+    "instagram_login": ("auth_required", True),
     "instagram_followers_only": ("auth_required", False),
     "instagram_no_video": ("no_media", False),
     "facebook_no_formats": ("no_media", False),
@@ -994,6 +998,160 @@ def test_ready_selection_with_a_telegram_limit_above_the_download_cap(monkeypatc
     result = select_with_ytdlp(site_youtube(1800))
     assert result["format_id"] == "136+139"  # H.264/AAC 720p: no conversion
     assert _selected_size(result) <= downloader.selection_budget(500 * MIB)
+
+
+# Sizes of real `yt-dlp -J` runs (DELIVERY-1): YouTube TQUqnOtUC_M (166 s)
+# and Big Buck Bunny aqz-KE-bpKQ (635 s). The selector's fixed 0.95 video
+# share leaves 5% of the budget (~2.6 MB) to the audio, so 139 (48 kbps
+# HE-AAC) won although 140 (129 kbps AAC) fits with the same video.
+def _youtube_real(duration, sizes):
+    def audio(fid, codec, kbps, size, **extra):
+        return _fmt(
+            fid,
+            a=codec,
+            ext="m4a",
+            abr=kbps,
+            tbr=kbps,
+            filesize=size,
+            language="en",
+            language_preference=10,
+            **extra,
+        )
+
+    def video(fid, codec, w, h, size):
+        return _fmt(fid, w=w, h=h, v=codec, filesize=size, fps=30)
+
+    formats = [
+        audio("139-20", "mp4a.40.5", 48.8, sizes["139"]),
+        audio("140-20", "mp4a.40.2", 129.5, sizes["140"]),
+        # a dubbed track and a DRC variant: never picked over the original
+        _fmt(
+            "140-21",
+            a="mp4a.40.2",
+            ext="m4a",
+            abr=160,
+            tbr=160,
+            filesize=sizes["140"],
+            language="es",
+            language_preference=-1,
+        ),
+        audio(
+            "140-drc",
+            "mp4a.40.2",
+            129.5,
+            sizes["140"],
+            format_note="DRC",
+            preference=-10,
+        ),
+        _fmt("251", a="opus", ext="webm", abr=135, tbr=135, filesize=sizes["140"]),
+        video("134", "avc1.4d401e", 640, 360, sizes["135"] // 2),
+        video("135", "avc1.4d401f", 854, 480, sizes["135"]),
+        video("136", "avc1.4d401f", 1280, 720, sizes["136"]),
+        video("137", "avc1.640028", 1920, 1080, sizes["137"]),
+        video("248", "vp9", 1920, 1080, sizes["137"] // 2),
+    ]
+    return _info("Youtube", formats, duration)
+
+
+REAL_YOUTUBE = {
+    # TQUqnOtUC_M: 136 + 140-20 = 32.6 MB fits the ~49.7 MB budget
+    "TQUqnOtUC_M": (
+        166,
+        {
+            "139": 1_013_737,
+            "140": 2_687_689,
+            "135": 15_000_000,
+            "136": 29_891_246,
+            "137": 60_000_000,
+        },
+    ),
+    # aqz-KE-bpKQ: 135 + 140 = 28.2 + 10.3 MB = 38.5 MB fits too
+    "aqz-KE-bpKQ": (
+        635,
+        {
+            "139": 2_590_000,
+            "140": 10_300_000,
+            "135": 28_200_000,
+            "136": 56_000_000,
+            "137": 110_000_000,
+        },
+    ),
+    # a short video: 1080p and AAC already
+    "short": (
+        30,
+        {
+            "139": 183_000,
+            "140": 486_000,
+            "135": 2_800_000,
+            "136": 5_600_000,
+            "137": 16_000_000,
+        },
+    ),
+}
+
+
+def _extract_like_fetch_info(info, tmp_path):
+    """yt-dlp's own selection, then the item mapping of fetch_info."""
+    selected = select_with_ytdlp(info)
+    info_path = str(tmp_path / "info.json")
+    extraction = downloader._build_media_info(
+        "https://y.invalid/v", selected, info_path
+    )
+    [item] = extraction.media.items
+    return selected, item
+
+
+@pytest.mark.parametrize(
+    ("video", "ytdlp_pick", "expected"),
+    [
+        ("TQUqnOtUC_M", "136+139-20", "136+140-20"),
+        ("aqz-KE-bpKQ", "135+139-20", "135+140-20"),
+        ("short", "137+140-20", "137+140-20"),
+    ],
+)
+def test_good_aac_audio_replaces_the_low_rate_track_when_it_fits(
+    tmp_path, video, ytdlp_pick, expected
+):
+    duration, sizes = REAL_YOUTUBE[video]
+    selected, item = _extract_like_fetch_info(_youtube_real(duration, sizes), tmp_path)
+    assert selected["format_id"] == ytdlp_pick  # what the -f selector alone picks
+    assert item.format_id == expected  # same video, 129 kbps AAC
+    video_id = expected.split("+")[0]
+    assert item.filesize == sizes[video_id.removesuffix("-20")] + sizes["140"]
+    assert item.filesize <= downloader.selection_budget(50 * MIB)
+    assert item.acodec == "mp4a.40.2"
+    # the download pins the pair, so yt-dlp downloads exactly these formats
+    spec = downloader.format_args(item.format_id)[1]
+    assert spec.startswith(f"{expected}/")
+
+
+def test_pinned_upgraded_pair_is_what_ytdlp_downloads(tmp_path):
+    duration, sizes = REAL_YOUTUBE["TQUqnOtUC_M"]
+    raw = _youtube_real(duration, sizes)
+    _, item = _extract_like_fetch_info(raw, tmp_path)
+    argv = ["--ignore-config", "--quiet", "--no-warnings", "--simulate"]
+    argv += downloader.format_args(item.format_id)
+    with yt_dlp.YoutubeDL(yt_dlp.parse_options(argv).ydl_opts) as ydl:
+        result = ydl.process_ie_result(copy.deepcopy(raw), download=False)
+    assert result["format_id"] == "136+140-20"
+
+
+def test_audio_is_not_upgraded_beyond_the_budget(tmp_path):
+    # the synthetic 180 s case: 136 + 140 is over the budget, 136 + 139 stays
+    _, item = _extract_like_fetch_info(site_youtube(180), tmp_path)
+    assert item.format_id == "136+139"
+
+
+def test_audio_upgrade_needs_the_default_selector(monkeypatch, tmp_path):
+    duration, sizes = REAL_YOUTUBE["TQUqnOtUC_M"]
+    selected = select_with_ytdlp(_youtube_real(duration, sizes))
+    monkeypatch.setattr(config, "YTDLP_FORMAT", "136+139-20")
+    assert downloader._upgrade_audio(selected) is selected
+    monkeypatch.setattr(config, "YTDLP_FORMAT", None)
+    assert downloader._upgrade_audio(selected)["format_id"] == "136+140-20"
+    # a smaller Telegram limit leaves no room for the bigger track
+    monkeypatch.setattr(config, "TELEGRAM_MAX_FILE_SIZE", 31 * MIB)
+    assert downloader._upgrade_audio(selected) is selected
 
 
 def test_custom_format_is_used(monkeypatch):
@@ -2222,3 +2380,146 @@ def test_best_picture_of_an_item():
 )
 def test_picture_extension(url, ext):
     assert downloader._image_ext(url) == ext
+
+
+# ---------------------------------------------------------------------------
+# Cookie-less fallback: its yt-dlp-shaped dict is downloaded by yt-dlp
+# ---------------------------------------------------------------------------
+SLIDESHOW_URL = "https://www.tiktok.com/@u/photo/7240568259186019630"
+
+
+def _fallback_slideshow(base, photos):
+    headers = {"Referer": "https://www.tiktok.com/"}
+
+    def entry(number, fid, ext, acodec, name):
+        fmt = {
+            "format_id": fid,
+            "url": f"{base}/{name}",
+            "ext": ext,
+            "vcodec": "none",
+            "acodec": acodec,
+            "protocol": "http",
+            "http_headers": headers,
+        }
+        return {
+            "id": f"7240568259186019630-{number}",
+            "title": "slideshow",
+            "extractor": "TikTok",
+            "extractor_key": "TikTok",
+            "webpage_url": SLIDESHOW_URL,
+            "formats": [fmt],
+            **fmt,
+        }
+
+    entries = [
+        entry(n, downloader.IMAGE_FORMAT_ID, "jpg", "none", f"p{n}.jpg")
+        for n in range(1, photos + 1)
+    ]
+    entries.append(entry(photos + 1, "music", "mp3", "mp3", "music.mp3"))
+    return {
+        "_type": "playlist",
+        "id": "7240568259186019630",
+        "title": "slideshow",
+        "extractor": "TikTok",
+        "extractor_key": "TikTok",
+        "webpage_url": SLIDESHOW_URL,
+        "entries": entries,
+        "_smr_backend": "tiktok_player",
+        "_smr_max_items": len(entries),
+    }
+
+
+def test_fallback_slideshow_is_downloaded_by_ytdlp_from_its_info_json(
+    monkeypatch, media_server, tmp_path
+):
+    from src import fallback
+
+    root, base = media_server
+    for number in range(1, 5):
+        (root / f"p{number}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + os.urandom(2000))
+    (root / "music.mp3").write_bytes(b"ID3" + os.urandom(4000))
+    # more photos than MAX_ITEMS_PER_LINK: a slideshow keeps all of them
+    monkeypatch.setattr(config, "MAX_ITEMS_PER_LINK", 3)
+    calls = []
+
+    async def ytdlp_fails(url, workdir, *, timeout, images):
+        raise AuthRequired("TikTok is requiring login for access to this content")
+
+    async def extract(url, platform, workdir, *, timeout):
+        calls.append((url, platform, timeout))
+        return _fallback_slideshow(base, 4)
+
+    monkeypatch.setattr(downloader, "_ytdlp_media", ytdlp_fails)
+    monkeypatch.setattr(fallback, "should_try", lambda *a, **k: True)
+    monkeypatch.setattr(fallback, "extract", extract)
+    monkeypatch.setattr(config, "FALLBACK_TIMEOUT", 20.0, raising=False)
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", True, raising=False)
+    workdir = tmp_path / "work"
+    info = run(downloader.fetch_info(SLIDESHOW_URL, str(workdir)))
+    assert calls == [(SLIDESHOW_URL, "tiktok", 20.0)]
+    assert info.backend == "tiktok_player"
+    assert [item.kind for item in info.items] == ["image"] * 4 + ["audio"]
+    assert info.info_path == str(workdir / "fallback" / "info.json")
+    files = run(downloader.download(info, str(workdir)))
+    assert [os.path.basename(f.path) for f in files] == [
+        "item-01.jpg",
+        "item-02.jpg",
+        "item-03.jpg",
+        "item-04.jpg",
+        "item-05.mp3",
+    ]
+    assert files[-1].size == (root / "music.mp3").stat().st_size
+
+
+def test_fallback_that_went_first_is_not_tried_again_after_ytdlp(monkeypatch, tmp_path):
+    """The breaker sends the link to the fallback first; when it cannot serve
+    it, yt-dlp runs and its failure stands (no second fallback call)."""
+    from src import fallback
+
+    calls = []
+    noted = []
+
+    async def ytdlp_fails(url, workdir, *, timeout, images):
+        raise AuthRequired("TikTok is requiring login for access to this content")
+
+    async def extract(url, platform, workdir, *, timeout):
+        calls.append(url)
+
+    monkeypatch.setattr(downloader, "_ytdlp_media", ytdlp_fails)
+    monkeypatch.setattr(fallback, "prefer_fallback", lambda *a, **k: True)
+    monkeypatch.setattr(fallback, "should_try", lambda *a, **k: True)
+    monkeypatch.setattr(fallback, "note_ytdlp_failure", lambda *a: noted.append(a))
+    monkeypatch.setattr(fallback, "extract", extract)
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", True, raising=False)
+    with pytest.raises(AuthRequired):
+        run(downloader.fetch_info(SLIDESHOW_URL, str(tmp_path / "work")))
+    assert calls == [SLIDESHOW_URL]
+    assert [platform for platform, _ in noted] == ["tiktok"]
+
+
+def test_extraction_failures_name_the_backend_that_decided_them(monkeypatch, tmp_path):
+    from src import fallback
+
+    async def ytdlp_fails(url, workdir, *, timeout, images):
+        raise AuthRequired("TikTok is requiring login for access to this content")
+
+    async def deleted(url, platform, workdir, *, timeout):
+        raise downloader.ContentUnavailable("TikTok reports the post as deleted")
+
+    async def nothing(url, platform, workdir, *, timeout):
+        return None
+
+    monkeypatch.setattr(downloader, "_ytdlp_media", ytdlp_fails)
+    monkeypatch.setattr(fallback, "prefer_fallback", lambda *a, **k: False)
+    monkeypatch.setattr(fallback, "should_try", lambda *a, **k: True)
+    monkeypatch.setattr(fallback, "note_ytdlp_failure", lambda *a: None)
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", True, raising=False)
+    monkeypatch.setattr(fallback, "extract", deleted)
+    with pytest.raises(downloader.ContentUnavailable) as raised:
+        run(downloader.fetch_info(SLIDESHOW_URL, str(tmp_path / "a")))
+    assert raised.value.backend == "tiktok_player"
+    # the fallback could not serve it: yt-dlp's own failure stands
+    monkeypatch.setattr(fallback, "extract", nothing)
+    with pytest.raises(AuthRequired) as raised:
+        run(downloader.fetch_info(SLIDESHOW_URL, str(tmp_path / "b")))
+    assert raised.value.backend == downloader.YTDLP_BACKEND

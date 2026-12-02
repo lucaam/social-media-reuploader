@@ -1,5 +1,6 @@
 """Tests for src/metrics.py (counters move together, /metrics rendering)."""
 
+import pytest
 from prometheus_client import REGISTRY
 
 from src import metrics
@@ -8,7 +9,16 @@ P = "telegram_downloader"
 
 
 def value(name, **labels):
-    return REGISTRY.get_sample_value(f"{P}_{name}", labels or None) or 0.0
+    """Sum of the ``name`` samples whose labels include ``labels`` (counters
+    with a ``site`` label are summed over every site unless one is named)."""
+    full = f"{P}_{name}"
+    return sum(
+        sample.value
+        for family in REGISTRY.collect()
+        for sample in family.samples
+        if sample.name == full
+        and all(sample.labels.get(key) == wanted for key, wanted in labels.items())
+    )
 
 
 def test_record_submit_counts_received_and_one_result():
@@ -80,5 +90,106 @@ def test_queue_depth_and_render():
     assert content_type.startswith("text/plain")
     text = body.decode()
     assert f"{P}_links_received_total" in text
-    assert f'{P}_links_refused_total{{reason="duplicate"}}' in text
+    assert f'{P}_links_refused_total{{reason="duplicate",site="unknown"}}' in text
     assert f"{P}_processing_duration_seconds_bucket" in text
+
+
+# ---------------------------------------------------------------------------
+# site label (OPS-4 / QUEUE-8)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("site", "label"),
+    [
+        ("instagram", "instagram"),
+        ("tiktok", "tiktok"),
+        ("youtube", "youtube"),
+        ("facebook", "facebook"),
+        ("twitter", "twitter"),
+        ("reddit", "reddit"),
+        (" TikTok ", "tiktok"),
+        ("vimeo", "other"),
+        ("example.com", "other"),
+        ("", "unknown"),
+        ("   ", "unknown"),
+        (None, "unknown"),
+        (42, "unknown"),
+    ],
+)
+def test_site_label_is_bounded(site, label):
+    assert metrics.site_label(site) == label
+    assert metrics.site_label(site) in metrics.SITE_LABELS
+
+
+def test_submits_and_attempts_are_counted_per_site():
+    def snapshot():
+        return {
+            site: (
+                value("links_received_total", site=site),
+                value("links_accepted_total", outcome="queued", site=site),
+                value("links_refused_total", reason="duplicate", site=site),
+                value("processed_links_total", outcome="failed", site=site),
+                value("downloads_failed_total", code="auth_required", site=site),
+                value("uploads_failed_total", code="send_failed", site=site),
+            )
+            for site in ("instagram", "tiktok", "other", "unknown")
+        }
+
+    before = snapshot()
+    metrics.record_submit("queued", site="instagram")
+    metrics.record_submit("duplicate", site="tiktok")
+    metrics.record_submit("unsupported")  # a refusal of the link checks
+    metrics.record_job(
+        "failed",
+        1.0,
+        error_code="auth_required",
+        error_phase="download",
+        site="instagram",
+    )
+    metrics.record_job(
+        "failed", 1.0, error_code="send_failed", error_phase="send", site="vimeo"
+    )
+    after = snapshot()
+    assert after["instagram"] == tuple(
+        b + d for b, d in zip(before["instagram"], (1, 1, 0, 1, 1, 0), strict=True)
+    )
+    assert after["tiktok"] == tuple(
+        b + d for b, d in zip(before["tiktok"], (1, 0, 1, 0, 0, 0), strict=True)
+    )
+    assert after["other"] == tuple(
+        b + d for b, d in zip(before["other"], (0, 0, 0, 1, 0, 1), strict=True)
+    )
+    assert after["unknown"][0] == before["unknown"][0] + 1  # the refusal
+
+
+def test_every_series_is_exported_from_the_start():
+    """Known label values exist (as 0) before anything happened, so rate()
+    and absent-series alerts work from the first scrape."""
+    body, _ = metrics.render()
+    text = body.decode()
+    for site in metrics.SITE_LABELS:
+        assert f'{P}_links_received_total{{site="{site}"}}' in text
+        assert f'{P}_links_accepted_total{{outcome="queued",site="{site}"}}' in text
+        assert f'{P}_processed_links_total{{outcome="done",site="{site}"}}' in text
+    # the reasons the link checks refuse links with (providers.Rejection)
+    for reason in (
+        "invalid",
+        "unsupported",
+        "broken",
+        "collection",
+        "blocked",
+        "unresolved",
+        "removed",
+    ):
+        assert f'{P}_links_refused_total{{reason="{reason}",site="unknown"}}' in text
+    # every kind of file the pipeline sends, photos included
+    for media_type in ("video", "audio", "photo", "document"):
+        assert f'{P}_files_sent_total{{media_type="{media_type}"}}' in text
+
+
+def test_record_submit_keeps_its_positional_form():
+    """The handlers call record_submit(reason) without a site."""
+    before = value("links_refused_total", reason="removed", site="unknown")
+    metrics.record_submit("removed")
+    assert value("links_refused_total", reason="removed", site="unknown") == (
+        before + 1
+    )

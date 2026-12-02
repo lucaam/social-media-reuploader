@@ -179,8 +179,13 @@ def test_polling_end_to_end(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG):
         assert asyncio.run(scenario()) == bot_module.EXIT_OK
 
-    methods = api.methods()
+    # setMyCommands runs in the background, after getMe
+    methods = [m for m in api.methods() if m != "setMyCommands"]
     assert methods[:2] == ["getMe", "deleteWebhook"]  # token check, then webhook off
+    assert api.methods().count("setMyCommands") == 2
+    assert api.methods().index("getMe") < api.methods().index("setMyCommands")
+    scopes = [p["scope"] for p in api.params("setMyCommands")]  # JSON body
+    assert scopes == [{"type": "all_private_chats"}, {"type": "all_group_chats"}]
     assert methods.index("deleteWebhook") < methods.index("getUpdates")
     first_poll = api.params("getUpdates")[0]
     assert json.loads(first_poll["allowed_updates"]) == list(handlers.ALLOWED_UPDATES)
@@ -192,7 +197,9 @@ def test_polling_end_to_end(monkeypatch, caplog):
 
     reply = api.params("sendMessage")[0]
     assert reply["chat_id"] == 77
-    assert reply["text"] == "Link non supportato. Supporto YouTube."
+    assert reply["text"] == (
+        "example.com: questo sito non è supportato. Posso scaricare da YouTube."
+    )
     assert reply["reply_parameters"] == {
         "message_id": 102,
         "allow_sending_without_reply": True,
@@ -233,7 +240,11 @@ def test_webhook_end_to_end(monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG):
         assert asyncio.run(scenario()) == bot_module.EXIT_OK
 
-    assert api.methods() == ["getMe", "setWebhook"]  # never polls in webhook mode
+    # never polls in webhook mode (setMyCommands runs in the background)
+    assert [m for m in api.methods() if m != "setMyCommands"] == [
+        "getMe",
+        "setWebhook",
+    ]
     registered = api.params("setWebhook")[0]
     assert registered == {
         "url": "https://bot.example.com/webhook",
@@ -243,3 +254,74 @@ def test_webhook_end_to_end(monkeypatch, caplog):
     assert [(c[0], c[1]) for c in pool.calls] == [(77, YT)]
     for hidden in (TOKEN, secret, "bot.example.com"):
         assert hidden not in caplog.text
+
+
+def group_message(update_id, text, *entities, message_id=None, **extra):
+    msg = {
+        "message_id": message_id or 100 + update_id,
+        "date": int(time.time()),
+        "chat": {"id": -100, "type": "supergroup", "title": "Gruppo"},
+        "from": {"id": 5, "is_bot": False, "first_name": "Ada"},
+        "text": text,
+        **extra,
+    }
+    if entities:
+        msg["entities"] = [
+            {"type": etype, "offset": text.index(part), "length": len(part)}
+            for part, etype in entities
+        ]
+    return {"update_id": update_id, "message": msg}
+
+
+def test_group_commands_replies_and_automatic_forwards_end_to_end(monkeypatch):
+    shorts = "https://www.youtube.com/shorts/BGQWPY4IigY"
+    linked = group_message(9, f"guarda {shorts}", (shorts, "url"), message_id=40)
+    forward = group_message(
+        2,
+        YT,
+        (YT, "url"),
+        is_automatic_forward=True,
+        sender_chat={"id": -200, "type": "channel", "title": "Canale"},
+    )
+    forward["message"]["from"] = {"id": 777000, "is_bot": False, "first_name": "TG"}
+    asks = group_message(
+        3,
+        "/scarica@t_bot",
+        ("/scarica@t_bot", "bot_command"),
+        reply_to_message=linked["message"],
+    )
+    api = FakeBotAPI(
+        updates=[
+            group_message(1, "/help@t_bot", ("/help@t_bot", "bot_command")),
+            forward,
+            asks,
+        ]
+    )
+    pool = FakePool()
+
+    async def scenario():
+        runner, base = await start_fake_api(api)
+        monkeypatch.setattr(config, "TELEGRAM_API_BASE", base)
+        app = BotApp(
+            TOKEN, mode="polling", host="127.0.0.1", port=0, pool_factory=lambda t: pool
+        )
+        task = asyncio.create_task(app.run())
+        try:
+            await wait_for(lambda: pool.calls and api.params("sendMessage"))
+            await wait_for(lambda: api.methods().count("getUpdates") >= 2)
+            app.request_stop()
+            return await task
+        finally:
+            await runner.cleanup()
+
+    assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    # The automatic forward is skipped; the reply asks for the linked message.
+    assert [(c[0], c[1]) for c in pool.calls] == [(-100, shorts)]
+    kwargs = pool.calls[0][2]
+    assert kwargs["original_message_id"] == 40
+    assert kwargs["description"] == "guarda"
+    (help_reply,) = api.params("sendMessage")
+    assert help_reply["chat_id"] == -100
+    assert help_reply["reply_parameters"]["message_id"] == 101
+    assert "/scarica@t_bot" in help_reply["text"]
+    assert "amministratore" not in help_reply["text"]  # privacy mode is off

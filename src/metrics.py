@@ -8,6 +8,13 @@ so each branch increments exactly one outcome. :func:`render` returns the
 Metric names keep the historical ``telegram_downloader_`` prefix; counters
 that existed before (processed links, failed downloads, files sent, files
 too large) keep their names and gained labels.
+
+The link and attempt counters carry a bounded ``site`` label
+(:func:`site_label`): the family of the most common sites (youtube,
+instagram, tiktok, facebook, twitter, reddit), ``other`` for every other
+site and ``unknown`` when the site is not known (e.g. a link refused before
+any site was recognised), so the number of series stays small whatever
+links users send.
 """
 
 from __future__ import annotations
@@ -35,33 +42,56 @@ REFUSED_RESULTS = (
     "unsupported",
     "ignored",
     "closed",
+    # Links the handlers refuse before submitting them (providers.Rejection).
+    "invalid",
+    "broken",
+    "collection",
+    "blocked",
+    "unresolved",
+    "removed",
 )
 # Outcomes of one processing attempt (src.pipeline.Outcome values).
 JOB_OUTCOMES = ("done", "failed", "retry", "skipped", "interrupted", "crashed")
 DOWNLOAD_METHODS = ("local", "server_fetch")
-MEDIA_TYPES = ("video", "audio", "document")
+# Files sent, by kind (pipeline: Telegram media types and documents).
+MEDIA_TYPES = ("video", "audio", "photo", "document")
+# ``site`` label values: these site families (providers.site_of) as they
+# are, every other site as OTHER_SITE, a missing one as UNKNOWN_SITE.
+SITES = ("youtube", "instagram", "tiktok", "facebook", "twitter", "reddit")
+OTHER_SITE = "other"
+UNKNOWN_SITE = "unknown"
+SITE_LABELS = (*SITES, OTHER_SITE, UNKNOWN_SITE)
 QUEUE_STATES = ("queued", "deferred", "running")
+# Cookie-less fallback (src.fallback): platform -> its backends, and the
+# outcomes of one fallback attempt.
+FALLBACK_BACKENDS = {
+    "tiktok": ("tiktok_player",),
+    "instagram": ("instagram_page", "instagram_embed"),
+}
+FALLBACK_OUTCOMES = ("ok", "unavailable", "failed", "budget", "disabled")
 # Error phases: "download" (extract/download/convert) or "send" (Telegram).
 DOWNLOAD_PHASE = "download"
 SEND_PHASE = "send"
 
 links_received_total = Counter(
-    f"{_PREFIX}_links_received_total", "Links submitted to the worker"
+    f"{_PREFIX}_links_received_total",
+    "Links submitted to the worker or refused by the link checks, by site",
+    ["site"],
 )
 links_accepted_total = Counter(
     f"{_PREFIX}_links_accepted_total",
-    "Links accepted for processing (queued now or deferred)",
-    ["outcome"],
+    "Links accepted for processing (queued now or deferred), by site",
+    ["outcome", "site"],
 )
 links_refused_total = Counter(
     f"{_PREFIX}_links_refused_total",
-    "Links refused or ignored at submit, by reason",
-    ["reason"],
+    "Links refused or ignored, by reason and site",
+    ["reason", "site"],
 )
 processed_links_total = Counter(
     f"{_PREFIX}_processed_links_total",
-    "Processing attempts finished, by outcome",
-    ["outcome"],
+    "Processing attempts finished, by outcome and site",
+    ["outcome", "site"],
 )
 downloads_ok_total = Counter(
     f"{_PREFIX}_downloads_ok_total",
@@ -70,14 +100,15 @@ downloads_ok_total = Counter(
 )
 downloads_failed_total = Counter(
     f"{_PREFIX}_downloads_failed_total",
-    "Attempts that failed before delivery (extract/download/convert), by error code",
-    ["code"],
+    "Attempts that failed before delivery (extract/download/convert), by error "
+    "code and site",
+    ["code", "site"],
 )
 uploads_failed_total = Counter(
     f"{_PREFIX}_uploads_failed_total",
     "Attempts that failed on Telegram's side (URL fetch, upload, or a flood "
-    "wait before them), by error code",
-    ["code"],
+    "wait before them), by error code and site",
+    ["code", "site"],
 )
 files_sent_total = Counter(
     f"{_PREFIX}_files_sent_total",
@@ -98,6 +129,14 @@ processing_duration_seconds = Histogram(
     ["outcome"],
     buckets=(1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600),
 )
+fallback_attempts_total = Counter(
+    f"{_PREFIX}_fallback_attempts_total",
+    "Cookie-less fallback extractions (src.fallback), by platform, backend and "
+    "outcome (ok, unavailable, failed, budget, disabled)",
+    ["platform", "backend", "outcome"],
+)
+# Name used by src.fallback (fallback contract).
+FALLBACK_ATTEMPTS = fallback_attempts_total
 queue_depth = Gauge(
     f"{_PREFIX}_queue_depth",
     "Requests waiting (queued: due now, deferred: later) or running",
@@ -105,12 +144,15 @@ queue_depth = Gauge(
 )
 
 # Create the known label values so they are exported (as 0) from the start.
-for _value in ACCEPTED_RESULTS:
-    links_accepted_total.labels(outcome=_value)
-for _value in REFUSED_RESULTS:
-    links_refused_total.labels(reason=_value)
+for _site in SITE_LABELS:
+    links_received_total.labels(site=_site)
+    for _value in ACCEPTED_RESULTS:
+        links_accepted_total.labels(outcome=_value, site=_site)
+    for _value in REFUSED_RESULTS:
+        links_refused_total.labels(reason=_value, site=_site)
+    for _value in JOB_OUTCOMES:
+        processed_links_total.labels(outcome=_value, site=_site)
 for _value in JOB_OUTCOMES:
-    processed_links_total.labels(outcome=_value)
     processing_duration_seconds.labels(outcome=_value)
 for _value in DOWNLOAD_METHODS:
     downloads_ok_total.labels(method=_value)
@@ -118,15 +160,40 @@ for _value in MEDIA_TYPES:
     files_sent_total.labels(media_type=_value)
 for _value in QUEUE_STATES:
     queue_depth.labels(state=_value)
+for _platform, _backends in FALLBACK_BACKENDS.items():
+    for _backend in _backends:
+        for _value in FALLBACK_OUTCOMES:
+            fallback_attempts_total.labels(
+                platform=_platform, backend=_backend, outcome=_value
+            )
 
 
-def record_submit(result: str) -> None:
-    """One link handed to ``WorkerPool.submit`` and its result."""
-    links_received_total.inc()
+def site_label(site: str | None) -> str:
+    """The ``site`` label of a request site (``providers.site_of``).
+
+    One of :data:`SITES` as it is, :data:`OTHER_SITE` for any other site
+    (a domain such as ``example.com`` or a less common family) and
+    :data:`UNKNOWN_SITE` for None or a blank value.
+    """
+    if not isinstance(site, str) or not site.strip():
+        return UNKNOWN_SITE
+    value = site.strip().lower()
+    return value if value in SITES else OTHER_SITE
+
+
+def record_submit(result: str, site: str | None = None) -> None:
+    """One link and its result: a ``WorkerPool.submit`` status, or the
+    reason the link checks refused it before submitting it.
+
+    ``site`` is the request site (see :func:`site_label`); refusals without
+    a known site count as ``unknown``.
+    """
+    label = site_label(site)
+    links_received_total.labels(site=label).inc()
     if result in ACCEPTED_RESULTS:
-        links_accepted_total.labels(outcome=result).inc()
+        links_accepted_total.labels(outcome=result, site=label).inc()
     else:
-        links_refused_total.labels(reason=result).inc()
+        links_refused_total.labels(reason=result, site=label).inc()
 
 
 def record_job(
@@ -138,6 +205,7 @@ def record_job(
     method: str | None = None,
     sent: Mapping[str, int] | None = None,
     bytes_sent: int = 0,
+    site: str | None = None,
 ) -> None:
     """One processing attempt finished.
 
@@ -145,9 +213,11 @@ def record_job(
     ``failed``/``retry`` count the error code as a download
     (``error_phase == "download"``) or an upload (``"send"``) failure.
     Attempts without a phase (rows that cannot be processed at all) are
-    only counted as processed.
+    only counted as processed. ``site`` labels the processed and failure
+    counters (see :func:`site_label`).
     """
-    processed_links_total.labels(outcome=outcome).inc()
+    label = site_label(site)
+    processed_links_total.labels(outcome=outcome, site=label).inc()
     processing_duration_seconds.labels(outcome=outcome).observe(
         max(0.0, duration_seconds)
     )
@@ -162,9 +232,9 @@ def record_job(
     if outcome not in ("failed", "retry") or not error_code:
         return
     if error_phase == SEND_PHASE:
-        uploads_failed_total.labels(code=error_code).inc()
+        uploads_failed_total.labels(code=error_code, site=label).inc()
     elif error_phase == DOWNLOAD_PHASE:
-        downloads_failed_total.labels(code=error_code).inc()
+        downloads_failed_total.labels(code=error_code, site=label).inc()
     if error_code == "too_large" and outcome == "failed":
         files_too_large_total.inc()
 

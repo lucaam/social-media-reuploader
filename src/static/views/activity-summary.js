@@ -236,10 +236,29 @@ export function eventSentence (event) {
         : { main: ['Chat ', chat(e.chat_id), ' sbloccata'], extra: [], chat: true }
       break
     case 'chat_unlimited_all': {
-      const what = 'tutte le chat (' + count(e.count, 'chat', 'chat') + ')'
+      // count = the chats whose limits were reset (not only the blocked ones);
+      // unblocked = how many of them were blocked (recorded since v0.10)
+      const blocked = has(e.unblocked) ? ', ' + count(e.unblocked, 'bloccata', 'bloccate') : ''
+      const what = 'tutte le chat (limiti azzerati per ' + count(e.count, 'chat', 'chat') + blocked + ')'
       result = has(e.actor) ? { main: [actorEl(e.actor), ' ha sbloccato ' + what], extra: [] } : { main: ['Sbloccate ' + what], extra: [] }
       break
     }
+    // the types of older versions (v0.8.x)
+    case 'request_started':
+      result = { main: ['Elaborazione della richiesta ', request(e), ' avviata'], extra: [] }
+      break
+    case 'request_finished':
+      result = { main: ['Elaborazione della richiesta ', request(e), ' terminata', has(e.duration) ? ' (' + fmtSeconds(e.duration) + ')' : ''], extra: [] }
+      break
+    case 'unlimited':
+      result = has(e.chat_id) ? { main: ['Chat ', chat(e.chat_id), ' sbloccata'], extra: [], chat: true } : { main: ['Chat sbloccata'], extra: [] }
+      break
+    case 'unlimited_all':
+      result = { main: ['Sbloccate tutte le chat'], extra: [] }
+      break
+    case 'db_cleared':
+      result = { main: ['Storico eliminato'], extra: [] }
+      break
     case 'history_cleared': {
       const what = count(e.requests, 'richiesta', 'richieste') + ', ' + count(e.updates, 'evento', 'eventi')
       result = {

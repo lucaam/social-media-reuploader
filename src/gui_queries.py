@@ -11,14 +11,18 @@ Every timestamp returned is ISO 8601 with an explicit UTC offset (see
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import logging
 import math
 import re
+import time
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import config, db
 
@@ -26,6 +30,29 @@ logger = logging.getLogger(__name__)
 
 REFUSED_STATUSES: tuple[str, ...] = (db.Status.RATE_LIMITED, db.Status.DUPLICATE)
 RETRYABLE_STATUSES: tuple[str, ...] = (db.Status.FAILED, db.Status.RATE_LIMITED)
+# Statuses of older versions (v0.8.x), shown as "stato legacy".
+LEGACY_STATUSES: tuple[str, ...] = (db.Status.PENDING, db.Status.UNLIMITED)
+# Outcomes that a newer version may change (more sites, more content kinds):
+# such a request is "outdated" when another version decided it. Only failures:
+# a rate-limit or duplicate refusal says nothing about what a version
+# supports, and requeueing a duplicate would post the link again.
+VERSIONED_OUTCOMES: tuple[str, ...] = (db.Status.FAILED,)
+# The version that decided a request's outcome: the worker that processed it
+# last, or the process that created it when it was never processed (refusals).
+OUTCOME_VERSION_SQL = (
+    "COALESCE(NULLIF(processed_version, ''), NULLIF(created_version, ''))"
+)
+# Why a requeue would be skipped (db.requeue_requests): the chat has the link
+# queued or running ("active"), or got it posted ("delivered").
+REQUEUE_BLOCKED_ACTIVE = "active"
+REQUEUE_BLOCKED_DELIVERED = "delivered"
+# error_code of the failures recorded without one (versions before v0.9.0);
+# also the value of the error_code filter that matches them (NULL).
+NO_ERROR_CODE = "none"
+_DUPLICATE_OF_RE = re.compile(r"^same link as request (\d{1,19})\s*$")
+# Event types about one request; v0.8.x wrote them with the request id as
+# "id" and no "request_id".
+LEGACY_REQUEST_EVENT_PREFIX = "request_"
 ONLINE_FACTOR = 3.0  # heartbeat older than ~3 intervals = worker offline
 MIN_STALE_SECONDS = 10.0
 MAX_TEXT = 300
@@ -111,14 +138,121 @@ def provider_name(key: str | None) -> str | None:
         return key
 
 
+@lru_cache(maxsize=512)
+def site_name(site: str | None) -> str | None:
+    """Display name of a site ("tiktok" -> "TikTok"); None when unknown."""
+    if not site:
+        return None
+    try:
+        from . import providers
+
+        return providers.site_display_name(site) or site
+    except Exception:  # display only: never break a page for a name
+        logger.warning("Cannot resolve the display name of %r", site, exc_info=True)
+        return site
+
+
+def current_version() -> str:
+    """The version of this process (the GUI and the bot run the same image)."""
+    return db.code_version()
+
+
+def _text_or_none(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def outcome_version(row: Mapping[str, Any]) -> str | None:
+    """The version that decided the row's outcome (see OUTCOME_VERSION_SQL)."""
+    return _text_or_none(row.get("processed_version")) or _text_or_none(
+        row.get("created_version")
+    )
+
+
+def is_outdated(row: Mapping[str, Any], current: str | None = None) -> bool:
+    """Failed with another (or an unrecorded) version (refusals never are).
+
+    Plain inequality, like the ``outdated`` filter in SQL: in a normal
+    deployment the bot and the console run the same image.
+    """
+    if row.get("status") not in VERSIONED_OUTCOMES:
+        return False
+    version = outcome_version(row)
+    return version is None or version != (current or current_version())
+
+
+def outdated_sql(outdated: bool, current: str | None = None) -> tuple[str, list[Any]]:
+    """WHERE clause of the ``outdated`` filter (see :func:`is_outdated`)."""
+    clause = (
+        f"COALESCE(status IN ({_marks(len(VERSIONED_OUTCOMES))})"
+        f" AND ({OUTCOME_VERSION_SQL} IS NULL OR {OUTCOME_VERSION_SQL} <> ?), 0)"
+    )
+    params: list[Any] = [*VERSIONED_OUTCOMES, current or current_version()]
+    return (clause if outdated else f"NOT {clause}"), params
+
+
+def duplicate_of(row: Mapping[str, Any]) -> int | None:
+    """The request a duplicate repeated ("same link as request N")."""
+    if row.get("status") != db.Status.DUPLICATE:
+        return None
+    message = row.get("error_message")
+    match = _DUPLICATE_OF_RE.match(message) if isinstance(message, str) else None
+    return int(match.group(1)) if match else None
+
+
+def requeue_blocks(
+    rows: Iterable[Mapping[str, Any]], *, conn: Any = None
+) -> dict[int, str]:
+    """``{id: reason}`` of the requeueable rows ``db.requeue_requests`` would
+    skip, with the same checks: the chat has the link queued or running
+    (:data:`REQUEUE_BLOCKED_ACTIVE`) or got it posted after the row was
+    submitted or less than the duplicate window before
+    (:data:`REQUEUE_BLOCKED_DELIVERED`)."""
+    candidates = [
+        row
+        for row in rows
+        if row.get("status") in db.REQUEUEABLE_STATUSES and row.get("id") is not None
+    ]
+    if not candidates:
+        return {}
+    blocks: dict[int, str] = {}
+    now = time.time()
+    with contextlib.ExitStack() as stack:
+        if conn is None:
+            conn = stack.enter_context(db.connect())
+        for row in candidates:
+            try:
+                if db._has_active_duplicate(conn, row):
+                    blocks[int(row["id"])] = REQUEUE_BLOCKED_ACTIVE
+                elif db._has_delivered_copy(conn, row, now):
+                    blocks[int(row["id"])] = REQUEUE_BLOCKED_DELIVERED
+            except (KeyError, IndexError, TypeError):  # a partial row: no check
+                continue
+    return blocks
+
+
 def request_view(
-    row: Mapping[str, Any], *, now_iso: str | None = None, detail: bool = False
+    row: Mapping[str, Any],
+    *,
+    now_iso: str | None = None,
+    detail: bool = False,
+    blocked: str | None = None,
+    version: str | None = None,
 ) -> dict[str, Any]:
-    """JSON shape of one ``requests`` row."""
+    """JSON shape of one ``requests`` row.
+
+    ``blocked`` is the :func:`requeue_blocks` reason of the row (then it is
+    not ``requeueable``); ``version`` the current version (default: this
+    process's).
+    """
     status = row.get("status")
     not_before = iso(row.get("not_before"))
     compressed = row.get("compressed")
     limit = 20000 if detail else MAX_TEXT
+    current = version or current_version()
+    requeueable = status in db.REQUEUEABLE_STATUSES
     return {
         "id": row.get("id"),
         "chat_id": row.get("chat_id"),
@@ -128,6 +262,8 @@ def request_view(
         "normalized_url": row.get("normalized_url"),
         "provider": row.get("provider"),
         "provider_name": provider_name(row.get("provider")),
+        "site": row.get("site"),
+        "site_name": site_name(row.get("site")),
         "status": status,
         "deferred": bool(
             status == db.Status.QUEUED
@@ -151,9 +287,31 @@ def request_view(
         "processing_finished_at": iso(row.get("processing_finished_at")),
         "processing_duration_seconds": row.get("processing_duration_seconds"),
         "description": _clip(row.get("description"), limit),
-        "requeueable": status in db.REQUEUEABLE_STATUSES,
+        "created_version": _clip(_text_or_none(row.get("created_version")), 64),
+        "processed_version": _clip(_text_or_none(row.get("processed_version")), 64),
+        "current_version": current,
+        "outdated": is_outdated(row, current),
+        "backend": _clip(_text_or_none(row.get("backend")), 64),
+        "duplicate_of": duplicate_of(row),
+        "requeueable": requeueable and blocked is None,
+        "requeue_blocked": blocked if requeueable else None,
         "cancellable": status == db.Status.QUEUED,
     }
+
+
+def request_views(
+    rows: Iterable[Mapping[str, Any]], *, now_iso: str, conn: Any = None
+) -> list[dict[str, Any]]:
+    """:func:`request_view` of every row, with the requeue checks."""
+    items = [dict(row) for row in rows]
+    blocks = requeue_blocks(items, conn=conn)
+    version = current_version()
+    return [
+        request_view(
+            row, now_iso=now_iso, blocked=blocks.get(row.get("id")), version=version
+        )
+        for row in items
+    ]
 
 
 def request_event_view(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -234,6 +392,8 @@ def decode_event_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
     Same shape as ``db.list_events_after``: ``id``/``created_at`` are the
     row's own; rows that are not JSON events are ``update_created`` + raw.
+    The ``request_*`` events of v0.8.x carry the request id as ``id`` only:
+    it becomes their ``request_id``.
     """
     raw = row["raw"]
     try:
@@ -251,6 +411,14 @@ def decode_event_row(row: Mapping[str, Any]) -> dict[str, Any]:
             for key, value in payload.items()
             if key not in ("id", "created_at", "type")
         )
+        legacy_id = payload.get("id")
+        if (
+            payload["type"].startswith(LEGACY_REQUEST_EVENT_PREFIX)
+            and event.get("request_id") is None
+            and isinstance(legacy_id, int)
+            and not isinstance(legacy_id, bool)
+        ):
+            event["request_id"] = legacy_id
     else:
         event = {
             "id": row["id"],
@@ -300,6 +468,66 @@ def _running_item(item: Any) -> dict[str, Any] | None:
     }
 
 
+MAX_BOT_WARNINGS = 50
+MAX_BOT_SETTINGS = 200
+MAX_BOT_TEXT = 500
+
+
+def _bot_payload(status: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    bot = status.get("bot") if status else None
+    return bot if isinstance(bot, Mapping) else None
+
+
+def bot_summary(status: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What the bot published about itself in its heartbeat (``bot``):
+    ``{"username", "can_read_all_group_messages"}`` (None = unknown), or None
+    when the heartbeat has no such object (no heartbeat, an older bot)."""
+    bot = _bot_payload(status)
+    if bot is None:
+        return None
+    username = bot.get("username")
+    can_read = bot.get("can_read_all_group_messages")
+    return {
+        "username": _clip(username, 64) if isinstance(username, str) else None,
+        "can_read_all_group_messages": can_read if isinstance(can_read, bool) else None,
+    }
+
+
+def _json_value(value: Any, depth: int = 0) -> Any:
+    """A setting value as published by the bot, kept JSON-simple and short."""
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _clip(value, MAX_BOT_TEXT)
+    if isinstance(value, list | tuple) and depth < 2:
+        return [_json_value(item, depth + 1) for item in list(value)[:50]]
+    return _clip(str(value), MAX_BOT_TEXT)
+
+
+def bot_config(
+    status: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], list[str]] | None:
+    """``(settings, warnings)`` published by the bot (``config.summary()``,
+    ``config.validate()`` plus the providers' problems), or None when the
+    heartbeat has none: then the console can only show its own."""
+    bot = _bot_payload(status)
+    if bot is None or not isinstance(bot.get("settings"), Mapping):
+        return None
+    settings = {
+        str(key)[:64]: _json_value(value)
+        for key, value in list(bot["settings"].items())[:MAX_BOT_SETTINGS]
+    }
+    raw = bot.get("warnings")
+    warnings = [
+        _clip(item, MAX_BOT_TEXT)
+        for item in (raw if isinstance(raw, list | tuple) else ())
+        if isinstance(item, str) and item.strip()
+    ][:MAX_BOT_WARNINGS]
+    return settings, warnings
+
+
 def worker_summary(status: Mapping[str, Any] | None) -> dict[str, Any]:
     """Worker liveness from ``db.get_worker_status()``.
 
@@ -320,6 +548,7 @@ def worker_summary(status: Mapping[str, Any] | None) -> dict[str, Any]:
             "reported_state": None,
             "max_attempts": None,
             "poll_seconds": None,
+            "bot": None,
         }
     age = _number(status.get("age_seconds"))
     reported = str(status.get("state") or "").lower()
@@ -362,6 +591,8 @@ def worker_summary(status: Mapping[str, Any] | None) -> dict[str, Any]:
         ),
         "max_attempts": _int(status.get("max_attempts")),
         "poll_seconds": _number(status.get("poll_seconds")),
+        # what the bot said about itself (the full settings: bot_config)
+        "bot": bot_summary(status),
     }
 
 
@@ -645,7 +876,7 @@ def recent_refused(limit: int = 50) -> list[dict[str, Any]]:
                 ORDER BY id DESC LIMIT ?""",
             (*REFUSED_STATUSES, limit),
         ).fetchall()
-    return [request_view(dict(row), now_iso=now_iso) for row in rows]
+        return request_views(rows, now_iso=now_iso, conn=conn)
 
 
 def refused_summary(
@@ -730,6 +961,21 @@ def _json_field(key: str) -> str:
     return f"CASE WHEN json_valid(raw) THEN json_extract(raw, '$.{key}') END"
 
 
+def _request_event_sql() -> str:
+    """The events of one request (one parameter, twice: :func:`_request_event_params`),
+    including the v0.8.x ones that name it only as ``id``."""
+    prefix = LEGACY_REQUEST_EVENT_PREFIX
+    return (
+        f"({_json_field('request_id')} = ? OR ({_json_field('request_id')} IS NULL"
+        f" AND substr({_EVENT_TYPE_SQL}, 1, {len(prefix)}) = '{prefix}'"
+        f" AND {_json_field('id')} = ?))"
+    )
+
+
+def _request_event_params(request_id: int) -> list[Any]:
+    return [request_id, request_id]
+
+
 def _event_filters(
     event_type: str | Sequence[str] | None,
     chat_id: int | None,
@@ -755,10 +1001,12 @@ def _event_filters(
             alternatives.append(f"{_EVENT_TYPE_SQL} IN ({_marks(len(named))})")
             params.extend(named)
         clauses.append("(" + " OR ".join(alternatives) + ")")
-    for key, value in (("chat_id", chat_id), ("request_id", request_id)):
-        if value is not None:
-            clauses.append(f"{_json_field(key)} = ?")
-            params.append(value)
+    if chat_id is not None:
+        clauses.append(f"{_json_field('chat_id')} = ?")
+        params.append(chat_id)
+    if request_id is not None:
+        clauses.append(_request_event_sql())
+        params.extend(_request_event_params(request_id))
     if actor is not None:
         clauses.append(f"{_json_field('actor')} = ?")
         params.append(actor)
@@ -910,6 +1158,62 @@ def get_user(user_id: int) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 # Composite views
 # ---------------------------------------------------------------------------
+def request_where(
+    status: str | Sequence[str] | None = None,
+    chat_id: int | None = None,
+    q: str | None = None,
+    *,
+    outdated: bool | None = None,
+    **filters: Any,
+) -> tuple[str, list[Any]]:
+    """``db._request_filters`` plus the console's ``outdated`` filter."""
+    where, params = db._request_filters(status, chat_id, q, **filters)
+    if outdated is None:
+        return where, params
+    clause, extra = outdated_sql(outdated)
+    where = f"{where} AND {clause}" if where else f" WHERE {clause}"
+    return where, [*params, *extra]
+
+
+def filtered_requests(
+    limit: int,
+    offset: int = 0,
+    *,
+    status: str | Sequence[str] | None = None,
+    chat_id: int | None = None,
+    q: str | None = None,
+    sort: str = "id",
+    order: str = "desc",
+    outdated: bool | None = None,
+    **filters: Any,
+) -> tuple[int, list[dict[str, Any]]]:
+    """``(total, rows)`` like ``db.count_requests`` + ``db.list_requests``,
+    with the ``outdated`` filter too (None: the db functions themselves)."""
+    if outdated is None:
+        total = db.count_requests(status=status, chat_id=chat_id, q=q, **filters)
+        rows = db.list_requests(
+            limit,
+            offset,
+            status=status,
+            chat_id=chat_id,
+            q=q,
+            sort=sort,
+            order=order,
+            **filters,
+        )
+        return total, rows
+    where, params = request_where(status, chat_id, q, outdated=outdated, **filters)
+    order_by = db._request_order(sort, order)
+    page = min(max(int(limit), 0), db.MAX_PAGE_SIZE)
+    with db.connect() as conn, db._read_snapshot(conn):
+        total = conn.execute(f"SELECT COUNT(*) FROM requests{where}", params).fetchone()
+        rows = conn.execute(
+            f"SELECT * FROM requests{where} ORDER BY {order_by} LIMIT ? OFFSET ?",
+            (*params, page, max(0, int(offset))),
+        ).fetchall()
+    return int(total[0]), [dict(row) for row in rows]
+
+
 def requests_page(
     *,
     limit: int,
@@ -922,9 +1226,9 @@ def requests_page(
     **filters: Any,
 ) -> dict[str, Any]:
     """A page of requests; ``filters`` are the other keyword arguments of
-    ``db.list_requests`` (provider, media_type, error_code, ...)."""
-    total = db.count_requests(status=status, chat_id=chat_id, q=q, **filters)
-    rows = db.list_requests(
+    ``db.list_requests`` (provider, media_type, error_code, ...) plus
+    ``outdated``."""
+    total, rows = filtered_requests(
         limit,
         offset,
         status=status,
@@ -934,8 +1238,7 @@ def requests_page(
         order=order,
         **filters,
     )
-    now_iso = db.now_iso()
-    items = [request_view(row, now_iso=now_iso) for row in rows]
+    items = request_views(rows, now_iso=db.now_iso())
     return {
         "total": total,
         "offset": offset,
@@ -996,7 +1299,19 @@ def request_detail(
     row = db.get_request(request_id)
     if row is None:
         return None
-    view = request_view(row, now_iso=db.now_iso(), detail=True)
+    blocked = requeue_blocks([row]).get(request_id)
+    view = request_view(row, now_iso=db.now_iso(), detail=True, blocked=blocked)
+    worker = load_worker()
+    max_attempts = worker.get("max_attempts") or _int(
+        getattr(config, "WORKER_MAX_ATTEMPTS", None)
+    )
+    view["max_attempts"] = max_attempts
+    # interrupted at every attempt: the job itself probably crashed the bot
+    view["crash_suspect"] = bool(
+        row.get("error_code") == "interrupted"
+        and max_attempts
+        and (_int(row.get("attempts")) or 0) >= max_attempts
+    )
     view["events"] = [
         request_event_view(event)
         for event in db.get_request_events(request_id, limit=events_limit)
@@ -1007,7 +1322,7 @@ def request_detail(
 
 
 def _views(rows: Iterable[Mapping[str, Any]], now_iso: str) -> list[dict[str, Any]]:
-    return [request_view(row, now_iso=now_iso) for row in rows]
+    return request_views(rows, now_iso=now_iso)
 
 
 def queue_view(limit: int = 50) -> dict[str, Any]:
@@ -1094,6 +1409,7 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "user_id",
     "url",
     "provider",
+    "site",
     "media_type",
     "attempts",
     "error_code",
@@ -1103,13 +1419,16 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "processing_duration_seconds",
     "not_before",
     "sent_message_id",
+    "created_version",
+    "processed_version",
+    "backend",
 )
 EXPORT_TEXT_COLUMNS: tuple[str, ...] = ("error_message", "description")
 _EXPORT_TIMESTAMPS = frozenset({"created_at", "updated_at", "not_before"})
 _ACTOR_IN_DETAILS = re.compile(r"(?:^|\s)by (gui:\S+)$")
 _STATUS_VALUES = frozenset(status.value for status in db.Status)
 _LOG_META_KEYS = frozenset(
-    {"id", "request_id", "chat_id", "type", "created_at", "actor"}
+    {"id", "request_id", "chat_id", "type", "created_at", "actor", "version"}
 )
 
 
@@ -1120,41 +1439,112 @@ def _bucket_start(moment: datetime, bucket_seconds: int) -> datetime:
     return moment.replace(minute=0, second=0, microsecond=0)
 
 
+_TIME_ZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(?:/[A-Za-z0-9_+\-]+){0,3}$")
+
+
+def time_zone(name: str | None) -> ZoneInfo | None:
+    """The IANA zone ``name`` ("Europe/Rome"), or None (unknown or invalid:
+    the day buckets stay in UTC)."""
+    text = (name or "").strip()
+    if not text or len(text) > 64 or not _TIME_ZONE_RE.match(text):
+        return None
+    try:
+        return ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def _local_midnight(day: date, zone: Any) -> datetime:
+    """The first instant of ``day`` in ``zone``. When the clocks jump over
+    midnight (a gap), fold 0 maps the missing 00:00 to the transition, which
+    is the first instant of that day."""
+    return datetime(day.year, day.month, day.day, tzinfo=zone)
+
+
+def day_boundaries(start: datetime, end: datetime, zone: Any) -> list[datetime]:
+    """Local midnights (as UTC instants) from the day of ``start`` to the day
+    after the day of ``end``, in ``zone``: one bucket per local day, 23 or 25
+    hours long on the days the clocks change."""
+    first = start.astimezone(zone).date()
+    last = end.astimezone(zone).date()
+    days = (last - first).days
+    return [
+        _local_midnight(first + timedelta(days=offset), zone).astimezone(UTC)
+        for offset in range(days + 2)
+    ]
+
+
+def _failure_sums(alias: str = "") -> str:
+    """SUM()s of the failures by version (parameters: _failure_params)."""
+    version = OUTCOME_VERSION_SQL
+    return f"""COALESCE(SUM(status = ? AND {version} = ?), 0) AS failed{alias},
+               COALESCE(SUM(status = ? AND ({version} IS NULL OR {version} <> ?)), 0)
+                   AS outdated_failed{alias}"""
+
+
+def _failure_params(current: str) -> list[Any]:
+    return [db.Status.FAILED, current, db.Status.FAILED, current]
+
+
 def _window_totals(
-    conn: Any, since_iso: str, until_iso: str, *, end_inclusive: bool
+    conn: Any,
+    since_iso: str,
+    until_iso: str,
+    *,
+    end_inclusive: bool,
+    current: str | None = None,
 ) -> dict[str, Any]:
+    """Outcomes of the requests created in the window.
+
+    ``failed`` counts the failures decided by the ``current`` version,
+    ``outdated_failed`` those of other or unrecorded versions; ``legacy``
+    the statuses of v0.8.x (pending, unlimited); ``other`` any status this
+    code does not know (so the parts always add up to ``total``).
+    """
     refused = _marks(len(REFUSED_STATUSES))
     active = _marks(len(db.ACTIVE_STATUSES))
+    legacy = _marks(len(LEGACY_STATUSES))
     S = db.Status
     upper = "<=" if end_inclusive else "<"
     row = conn.execute(
         f"""SELECT COUNT(*) AS total,
                COALESCE(SUM(status = ?), 0) AS done,
-               COALESCE(SUM(status = ?), 0) AS failed,
+               {_failure_sums()},
                COALESCE(SUM(status IN ({refused})), 0) AS refused,
                COALESCE(SUM(status = ?), 0) AS rate_limited,
                COALESCE(SUM(status = ?), 0) AS duplicate,
                COALESCE(SUM(status = ?), 0) AS cancelled,
                COALESCE(SUM(status = ?), 0) AS aborted,
                COALESCE(SUM(status IN ({active})), 0) AS active,
+               COALESCE(SUM(status IN ({legacy})), 0) AS legacy,
                COALESCE(SUM(original_size), 0) AS downloaded,
                COALESCE(SUM(CASE WHEN status = ? THEN final_size END), 0) AS uploaded
             FROM requests WHERE created_at >= ? AND created_at {upper} ?""",
         (
             S.DONE,
-            S.FAILED,
+            *_failure_params(current or current_version()),
             *REFUSED_STATUSES,
             S.RATE_LIMITED,
             S.DUPLICATE,
             S.CANCELLED,
             S.ABORTED,
             *db.ACTIVE_STATUSES,
+            *LEGACY_STATUSES,
             S.DONE,
             since_iso,
             until_iso,
         ),
     ).fetchone()
-    return {key: int(row[key]) for key in row.keys()}  # noqa: SIM118
+    totals = {key: int(row[key]) for key in row.keys()}  # noqa: SIM118
+    known = ("done", "failed", "outdated_failed", "refused", "cancelled", "aborted")
+    totals["other"] = max(
+        0,
+        totals["total"]
+        - sum(totals[key] for key in known)
+        - totals["active"]
+        - totals["legacy"],
+    )
+    return totals
 
 
 def _durations(conn: Any, since_iso: str, until_iso: str) -> dict[str, Any]:
@@ -1228,76 +1618,188 @@ def _current_snapshot(conn: Any, now_iso: str) -> dict[str, int]:
     }
 
 
+def _point(moment: datetime, row: Any) -> dict[str, Any]:
+    total = int(row["total"]) if row else 0
+    done = int(row["done"]) if row else 0
+    failed = int(row["failed"]) if row else 0
+    refused = int(row["refused"]) if row else 0
+    return {
+        "t": _iso_from_dt(moment),
+        "total": total,
+        "done": done,
+        "failed": failed,
+        "refused": refused,
+        "other": total - done - failed - refused,
+    }
+
+
 def _timeseries(
-    conn: Any, start: datetime, end: datetime, bucket_seconds: int
+    conn: Any,
+    start: datetime,
+    end: datetime,
+    bucket_seconds: int,
+    zone: Any = None,
 ) -> dict[str, Any]:
-    width = 10 if bucket_seconds >= 86400 else 13
-    fmt = "%Y-%m-%d" if width == 10 else "%Y-%m-%dT%H"
+    """Requests created in ``[start, end]`` per bucket, by outcome.
+
+    Hourly buckets are UTC hours. Daily buckets are the days of ``zone``
+    (default UTC; the browser sends its own): each point starts at a local
+    midnight, so a day can be 23 or 25 hours long. ``failed`` counts every
+    failure (the history of the period, whatever the version).
+    """
     refused = _marks(len(REFUSED_STATUSES))
-    rows = conn.execute(
-        f"""SELECT substr(created_at, 1, {width}) AS bucket, COUNT(*) AS total,
+    outcome = f"""COUNT(*) AS total,
                    COALESCE(SUM(status = ?), 0) AS done,
                    COALESCE(SUM(status = ?), 0) AS failed,
-                   COALESCE(SUM(status IN ({refused})), 0) AS refused
-            FROM requests WHERE created_at >= ? AND created_at <= ?
-            GROUP BY bucket""",
-        (
-            db.Status.DONE,
-            db.Status.FAILED,
-            *REFUSED_STATUSES,
-            _iso_from_dt(start),
-            _iso_from_dt(end),
-        ),
+                   COALESCE(SUM(status IN ({refused})), 0) AS refused"""
+    outcome_params = (db.Status.DONE, db.Status.FAILED, *REFUSED_STATUSES)
+    start_iso, end_iso = _iso_from_dt(start), _iso_from_dt(end)
+    if bucket_seconds < 86400:
+        rows = conn.execute(
+            f"""SELECT substr(created_at, 1, 13) AS bucket, {outcome}
+                FROM requests WHERE created_at >= ? AND created_at <= ?
+                GROUP BY bucket""",
+            (*outcome_params, start_iso, end_iso),
+        ).fetchall()
+        by_bucket = {row["bucket"]: row for row in rows}
+        points = []
+        moment = _bucket_start(start, bucket_seconds)
+        last = _bucket_start(end, bucket_seconds)
+        while moment <= last:
+            points.append(_point(moment, by_bucket.get(moment.strftime("%Y-%m-%dT%H"))))
+            moment += timedelta(seconds=bucket_seconds)
+        return {"bucket_seconds": bucket_seconds, "points": points}
+    bounds = day_boundaries(start, end, zone or UTC)
+    # one range of the created_at index per day (a CASE over the bounds
+    # would read the window once but cannot use the index to split it)
+    days = " UNION ALL ".join("SELECT ? AS i, ? AS lo, ? AS hi" for _ in bounds[1:])
+    params: list[Any] = []
+    for index, (low, high) in enumerate(itertools.pairwise(bounds)):
+        params.extend((index, _iso_from_dt(low), _iso_from_dt(high)))
+    rows = conn.execute(
+        f"""WITH days(i, lo, hi) AS ({days})
+            SELECT days.i AS i, {outcome}
+            FROM days JOIN requests
+              ON requests.created_at >= days.lo AND requests.created_at < days.hi
+            WHERE requests.created_at >= ? AND requests.created_at <= ?
+            GROUP BY days.i""",
+        (*params, *outcome_params, start_iso, end_iso),
     ).fetchall()
-    by_bucket = {row["bucket"]: row for row in rows}
-    points = []
-    moment = _bucket_start(start, bucket_seconds)
-    last = _bucket_start(end, bucket_seconds)
-    step = timedelta(seconds=bucket_seconds)
-    while moment <= last:
-        row = by_bucket.get(moment.strftime(fmt))
-        total = int(row["total"]) if row else 0
-        done = int(row["done"]) if row else 0
-        failed = int(row["failed"]) if row else 0
-        refused_count = int(row["refused"]) if row else 0
-        points.append(
-            {
-                "t": _iso_from_dt(moment),
-                "total": total,
-                "done": done,
-                "failed": failed,
-                "refused": refused_count,
-                "other": total - done - failed - refused_count,
-            }
-        )
-        moment += step
+    by_index = {int(row["i"]): row for row in rows}
+    points = [
+        _point(moment, by_index.get(index)) for index, moment in enumerate(bounds[:-1])
+    ]
     return {"bucket_seconds": bucket_seconds, "points": points}
 
 
+TOTAL_KEYS: tuple[str, ...] = (
+    "total",
+    "done",
+    "failed",
+    "outdated_failed",
+    "refused",
+    "rate_limited",
+    "duplicate",
+    "cancelled",
+    "aborted",
+    "active",
+    "legacy",
+    "other",
+)
+PREVIOUS_KEYS: tuple[str, ...] = (
+    "total",
+    "done",
+    "failed",
+    "outdated_failed",
+    "refused",
+)
+
+
+def _comparison(first_at: str | None, previous_start: str, start: str) -> str:
+    """How much of the previous window the database covers: ``full``,
+    ``partial`` (its oldest request is inside it) or ``none``."""
+    first = iso(first_at)
+    if not first or first >= start:
+        return "none"
+    return "partial" if first > previous_start else "full"
+
+
+def _error_codes(
+    rows: Sequence[Any], top: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Failures per code (``count``: this version, ``outdated``: the other
+    versions): the ``top`` codes, and the rest folded together."""
+    items = [
+        {
+            "error_code": row["code"],
+            "count": int(row["current_n"]),
+            "outdated": int(row["outdated_n"]),
+            "last_at": iso(row["last_at"]),
+        }
+        for row in rows
+    ]
+    rest = items[top:]
+    return items[:top], {
+        "count": sum(item["count"] for item in rest),
+        "outdated": sum(item["outdated"] for item in rest),
+    }
+
+
 def dashboard(
-    hours: int = 24, top: int = 10, *, now: datetime | None = None
+    hours: int = 24,
+    top: int = 10,
+    *,
+    now: datetime | None = None,
+    zone: Any = None,
 ) -> dict[str, Any]:
     """Everything the Panoramica view shows for the last ``hours`` hours.
 
     Totals cover the requests created in ``[now - hours, now]``; ``previous``
-    the window before it; ``current`` is a snapshot of the queue.
+    the window before it (``comparison`` says how much of it the database
+    covers, ``first_request_at`` is its oldest request); ``current`` is a
+    snapshot of the queue. Daily buckets (more than 72 hours) are the days of
+    ``zone`` (a ZoneInfo, default UTC).
+
+    Failures: ``totals.failed`` counts those decided by this version (see
+    :func:`is_outdated`), ``totals.outdated_failed`` those of other or
+    unrecorded versions; ``error_codes`` splits both by code the same way
+    (``count`` + ``outdated``; :data:`NO_ERROR_CODE` for the failures without
+    a code; ``error_codes_rest`` folds the codes after the ``top`` ones), so
+    the counts add up to the totals. Refusals are not errors:
+    ``refusal_reasons`` counts them by reason (rate_limited, pending_cap,
+    duplicate). ``success_rate`` is done / (done + every failure).
+
+    ``sites`` groups the requests by canonical site (``requests.site``, see
+    ``providers.site_of``; ``site`` None = not recognised); ``providers``
+    (by yt-dlp extractor key) is kept for compatibility. ``media_types``
+    counts the *delivered* requests only (status done: the others have no
+    media), so its ``total`` equals ``done`` and ``failed`` is 0; the done
+    requests without a media type (recorded before it was stored) are the
+    ``"historical"`` bucket. ``backends`` counts the processed requests (done
+    or failed) by the method that served them (None: not recorded).
     """
     end = (now or datetime.now(UTC)).astimezone(UTC)
     start = end - timedelta(hours=hours)
     previous_start = start - timedelta(hours=hours)
     bucket_seconds = 3600 if hours <= HOURLY_MAX_HOURS else 86400
     start_iso, end_iso = _iso_from_dt(start), _iso_from_dt(end)
+    previous_iso = _iso_from_dt(previous_start)
     refused = _marks(len(REFUSED_STATUSES))
     window = "created_at >= ? AND created_at <= ?"
     S = db.Status
+    version = current_version()
+    zone = zone or UTC
     with db.connect() as conn, db._read_snapshot(conn):
-        totals = _window_totals(conn, start_iso, end_iso, end_inclusive=True)
-        previous = _window_totals(
-            conn, _iso_from_dt(previous_start), start_iso, end_inclusive=False
+        totals = _window_totals(
+            conn, start_iso, end_iso, end_inclusive=True, current=version
         )
+        previous = _window_totals(
+            conn, previous_iso, start_iso, end_inclusive=False, current=version
+        )
+        first_at = conn.execute("SELECT MIN(created_at) FROM requests").fetchone()[0]
         durations = _durations(conn, start_iso, end_iso)
         current = _current_snapshot(conn, end_iso)
-        series = _timeseries(conn, start, end, bucket_seconds)
+        series = _timeseries(conn, start, end, bucket_seconds, zone)
         providers = conn.execute(
             f"""SELECT provider, COUNT(*) AS total,
                        COALESCE(SUM(status = ?), 0) AS done,
@@ -1308,20 +1810,52 @@ def dashboard(
                 LIMIT ?""",
             (S.DONE, S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
         ).fetchall()
-        media = conn.execute(
-            f"""SELECT media_type, COUNT(*) AS total,
+        sites = conn.execute(
+            f"""SELECT NULLIF(site, '') AS site_key, COUNT(*) AS total,
                        COALESCE(SUM(status = ?), 0) AS done,
-                       COALESCE(SUM(status = ?), 0) AS failed
+                       COALESCE(SUM(status = ?), 0) AS failed,
+                       COALESCE(SUM(status IN ({refused})), 0) AS refused
                 FROM requests WHERE {window}
+                GROUP BY site_key
+                ORDER BY total DESC, site_key IS NULL, site_key LIMIT ?""",
+            (S.DONE, S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
+        ).fetchall()
+        media = conn.execute(
+            f"""SELECT media_type, COUNT(*) AS total
+                FROM requests WHERE {window} AND status = ?
                 GROUP BY media_type
                 ORDER BY total DESC, media_type IS NULL, media_type LIMIT ?""",
-            (S.DONE, S.FAILED, start_iso, end_iso, top),
+            (start_iso, end_iso, S.DONE, top),
         ).fetchall()
+        # failures only (refusals are counted apart); "+status": the window
+        # is read through the created_at index
+        version_sql = OUTCOME_VERSION_SQL
         errors = conn.execute(
-            f"""SELECT error_code, COUNT(*) AS n, MAX(created_at) AS last_at
-                FROM requests WHERE {window} AND error_code IS NOT NULL
-                GROUP BY error_code ORDER BY n DESC, error_code LIMIT ?""",
-            (start_iso, end_iso, top),
+            f"""SELECT COALESCE(NULLIF(error_code, ''), ?) AS code,
+                       COALESCE(SUM(COALESCE({version_sql} = ?, 0)), 0) AS current_n,
+                       COALESCE(SUM(NOT COALESCE({version_sql} = ?, 0)), 0)
+                           AS outdated_n,
+                       MAX(created_at) AS last_at
+                FROM requests WHERE {window} AND +status = ?
+                GROUP BY code
+                ORDER BY current_n DESC, outdated_n DESC, last_at DESC, code""",
+            (NO_ERROR_CODE, version, version, start_iso, end_iso, S.FAILED),
+        ).fetchall()
+        refusals = conn.execute(
+            f"""SELECT COALESCE(NULLIF(error_code, ''), status) AS reason,
+                       COUNT(*) AS n, MAX(created_at) AS last_at
+                FROM requests WHERE {window} AND +status IN ({refused})
+                GROUP BY reason ORDER BY n DESC, reason""",
+            (start_iso, end_iso, *REFUSED_STATUSES),
+        ).fetchall()
+        backends = conn.execute(
+            f"""SELECT NULLIF(backend, '') AS backend_key, COUNT(*) AS total,
+                       COALESCE(SUM(status = ?), 0) AS done,
+                       COALESCE(SUM(status = ?), 0) AS failed
+                FROM requests WHERE {window} AND +status IN (?, ?)
+                GROUP BY backend_key
+                ORDER BY total DESC, backend_key IS NULL, backend_key LIMIT ?""",
+            (S.DONE, S.FAILED, start_iso, end_iso, S.DONE, S.FAILED, top),
         ).fetchall()
         chats = conn.execute(
             f"""SELECT chat_id, MAX(chat_type) AS chat_type, COUNT(*) AS total,
@@ -1331,32 +1865,23 @@ def dashboard(
                 GROUP BY chat_id ORDER BY total DESC, chat_id LIMIT ?""",
             (S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
         ).fetchall()
-    finished = totals["done"] + totals["failed"]
+    finished = totals["done"] + totals["failed"] + totals["outdated_failed"]
+    error_codes, error_rest = _error_codes(errors, top)
     return {
         "generated_at": end_iso,
+        "version": version,
         "window": {
             "hours": hours,
             "start": start_iso,
             "end": end_iso,
             "bucket_seconds": bucket_seconds,
+            "time_zone": getattr(zone, "key", None) or "UTC",
+            "previous_start": previous_iso,
         },
-        "totals": {
-            key: totals[key]
-            for key in (
-                "total",
-                "done",
-                "failed",
-                "refused",
-                "rate_limited",
-                "duplicate",
-                "cancelled",
-                "aborted",
-                "active",
-            )
-        },
-        "previous": {
-            key: previous[key] for key in ("total", "done", "failed", "refused")
-        },
+        "first_request_at": iso(first_at),
+        "comparison": _comparison(first_at, previous_iso, start_iso),
+        "totals": {key: totals[key] for key in TOTAL_KEYS},
+        "previous": {key: previous[key] for key in PREVIOUS_KEYS},
         "success_rate": (totals["done"] / finished) if finished else None,
         "bytes": {"downloaded": totals["downloaded"], "uploaded": totals["uploaded"]},
         "durations": durations,
@@ -1373,22 +1898,44 @@ def dashboard(
             }
             for row in providers
         ],
+        "sites": [
+            {
+                "site": row["site_key"],
+                "name": site_name(row["site_key"]),
+                "total": int(row["total"]),
+                "done": int(row["done"]),
+                "failed": int(row["failed"]),
+                "refused": int(row["refused"]),
+            }
+            for row in sites
+        ],
         "media_types": [
             {
-                "media_type": row["media_type"],
+                "media_type": row["media_type"] or HISTORICAL_MEDIA,
+                "total": int(row["total"]),
+                "done": int(row["total"]),
+                "failed": 0,
+            }
+            for row in media
+        ],
+        "error_codes": error_codes,
+        "error_codes_rest": error_rest,
+        "refusal_reasons": [
+            {
+                "reason": row["reason"],
+                "count": int(row["n"]),
+                "last_at": iso(row["last_at"]),
+            }
+            for row in refusals
+        ],
+        "backends": [
+            {
+                "backend": row["backend_key"],
                 "total": int(row["total"]),
                 "done": int(row["done"]),
                 "failed": int(row["failed"]),
             }
-            for row in media
-        ],
-        "error_codes": [
-            {
-                "error_code": row["error_code"],
-                "count": int(row["n"]),
-                "last_at": iso(row["last_at"]),
-            }
-            for row in errors
+            for row in backends
         ],
         "top_chats": [
             {
@@ -1407,13 +1954,21 @@ def dashboard(
 
 
 FACETS_LIMIT = 50
+# media_type of the delivered requests recorded without one (older versions).
+HISTORICAL_MEDIA = "historical"
 
 
 def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
-    """All-time counts of the filterable values of ``requests``."""
+    """All-time counts of the filterable values of ``requests``.
+
+    ``versions`` counts the requests by ``processed_version`` (``version``
+    None: never processed, or processed before the version was recorded),
+    ``backends`` by the method that served them (None: not recorded),
+    ``outdated`` the failures and refusals of other versions.
+    """
 
     def counts(conn: Any, column: str, *, with_null: bool) -> list[Any]:
-        # column is one of ours, never the caller's
+        # column is one of ours (or the site expression), never the caller's
         where = "" if with_null else f" WHERE {column} IS NOT NULL"
         return conn.execute(
             f"""SELECT {column} AS value, COUNT(*) AS n FROM requests{where}
@@ -1424,9 +1979,16 @@ def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
     with db.connect() as conn, db._read_snapshot(conn):
         statuses = counts(conn, "status", with_null=False)
         providers = counts(conn, "provider", with_null=True)
+        sites = counts(conn, "NULLIF(site, '')", with_null=True)
         media = counts(conn, "media_type", with_null=True)
         errors = counts(conn, "error_code", with_null=False)
         chat_types = counts(conn, "chat_type", with_null=False)
+        versions = counts(conn, "NULLIF(processed_version, '')", with_null=True)
+        backends = counts(conn, "NULLIF(backend, '')", with_null=True)
+        clause, params = outdated_sql(True)
+        outdated = conn.execute(
+            f"SELECT COUNT(*) FROM requests WHERE {clause}", params
+        ).fetchone()[0]
 
     def simple(rows: Iterable[Any]) -> list[dict[str, Any]]:
         return [{"value": row["value"], "count": int(row["n"])} for row in rows]
@@ -1442,9 +2004,25 @@ def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
             }
             for row in providers
         ],
+        "sites": [
+            {
+                "site": row["value"],
+                "name": site_name(row["value"]),
+                "count": int(row["n"]),
+            }
+            for row in sites
+        ],
         "media_types": simple(media),
         "error_codes": simple(errors),
         "chat_types": simple(chat_types),
+        "versions": [
+            {"version": row["value"], "count": int(row["n"])} for row in versions
+        ],
+        "backends": [
+            {"backend": row["value"], "count": int(row["n"])} for row in backends
+        ],
+        "current_version": current_version(),
+        "outdated": int(outdated),
     }
 
 
@@ -1459,9 +2037,10 @@ def export_rows(
     order: str = "desc",
     **filters: Any,
 ) -> list[dict[str, Any]]:
-    """Up to ``limit`` requests matching the ``db.list_requests`` filters,
-    with the :data:`EXPORT_COLUMNS` (plus the text columns) only."""
-    where, params = db._request_filters(status, chat_id, q, **filters)
+    """Up to ``limit`` requests matching the ``db.list_requests`` filters
+    (and ``outdated``), with the :data:`EXPORT_COLUMNS` (plus the text
+    columns) only."""
+    where, params = request_where(status, chat_id, q, **filters)
     order_by = db._request_order(sort, order)
     columns = EXPORT_COLUMNS + (EXPORT_TEXT_COLUMNS if include_text else ())
     # The long texts are clipped by SQLite (as _clip does), so the full ones
@@ -1512,7 +2091,12 @@ def _actor_of(details: Any) -> str | None:
 
 
 def timeline(request_id: int) -> dict[str, Any] | None:
-    """The request's history and event-log rows merged, oldest first."""
+    """The request's history and event-log rows merged, oldest first.
+
+    Event-log items carry the ``version`` of the code that wrote them and the
+    ``backend`` that served the request, when the event has them; the
+    v0.8.x events that name the request only as ``id`` are included.
+    """
     cap = TIMELINE_MAX_ITEMS
     with db.connect() as conn, db._read_snapshot(conn):
         exists = conn.execute(
@@ -1528,8 +2112,8 @@ def timeline(request_id: int) -> dict[str, Any] | None:
         ).fetchall()
         log = conn.execute(
             f"""SELECT id, raw, created_at FROM updates
-                WHERE {_json_field("request_id")} = ? ORDER BY id DESC LIMIT ?""",
-            (request_id, cap),
+                WHERE {_request_event_sql()} ORDER BY id DESC LIMIT ?""",
+            (*_request_event_params(request_id), cap),
         ).fetchall()
     items: list[dict[str, Any]] = []
     for row in history:
@@ -1546,6 +2130,8 @@ def timeline(request_id: int) -> dict[str, Any] | None:
                 "actor": _actor_of(row["details"]),
                 "error_code": None,
                 "fields": None,
+                "version": None,
+                "backend": None,
                 "id": row["id"],
             }
         )
@@ -1559,6 +2145,8 @@ def timeline(request_id: int) -> dict[str, Any] | None:
         if details is None and kind == db.EventType.REQUEST_EVENT:
             details = event.get("event_type")
         actor = event.get("actor")
+        version = event.get("version")
+        backend = event.get("backend")
         items.append(
             {
                 "at": event.get("created_at"),
@@ -1585,6 +2173,8 @@ def timeline(request_id: int) -> dict[str, Any] | None:
                     else None
                 ),
                 "fields": fields,
+                "version": _clip(version, 64) if isinstance(version, str) else None,
+                "backend": _clip(backend, 64) if isinstance(backend, str) else None,
                 "id": event.get("id"),
             }
         )
@@ -1758,7 +2348,14 @@ def chats_page(
 def chat_detail(
     chat_id: int, *, recent_limit: int = 10, now: datetime | None = None
 ) -> dict[str, Any] | None:
-    """One chat: its counters, breakdowns and latest requests (None: unknown)."""
+    """One chat: its counters, breakdowns and latest requests (None: unknown).
+
+    ``sites`` and ``providers`` count every request of the chat,
+    ``media_types`` the delivered ones only (as in :func:`dashboard`),
+    ``error_codes`` the failures only (:data:`NO_ERROR_CODE`: recorded
+    without a code) and ``refusal_reasons`` the refusals (their error code,
+    else their status).
+    """
     current = (now or datetime.now(UTC)).astimezone(UTC)
     now_iso = _iso_from_dt(current)
     since = _iso_from_dt(current - timedelta(hours=24))
@@ -1769,22 +2366,35 @@ def chat_detail(
         if row is None:
             return None
 
-        def breakdown(column: str) -> list[Any]:
-            # column is one of ours, never the caller's
+        def breakdown(column: str, where: str = "", *params: Any) -> list[Any]:
+            # column and where are ours, never the caller's
             return conn.execute(
                 f"""SELECT {column} AS value, COUNT(*) AS n FROM requests
-                    WHERE chat_id = ? GROUP BY {column}
+                    WHERE chat_id = ?{where} GROUP BY {column}
                     ORDER BY n DESC, value IS NULL, value LIMIT 20""",
-                (chat_id,),
+                (chat_id, *params),
             ).fetchall()
 
         providers = breakdown("provider")
-        errors = [item for item in breakdown("error_code") if item["value"] is not None]
-        media = breakdown("media_type")
+        sites = breakdown("NULLIF(site, '')")
+        # failures only: refusals have their own list (duplicates are normal
+        # in groups and would hide the real errors)
+        errors = breakdown(
+            f"COALESCE(NULLIF(error_code, ''), '{NO_ERROR_CODE}')",
+            " AND status = ?",
+            db.Status.FAILED,
+        )
+        refusals = breakdown(
+            "COALESCE(NULLIF(error_code, ''), status)",
+            f" AND status IN ({_marks(len(REFUSED_STATUSES))})",
+            *REFUSED_STATUSES,
+        )
+        media = breakdown("media_type", " AND status = ?", db.Status.DONE)
         recent = conn.execute(
             "SELECT * FROM requests WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
             (chat_id, recent_limit),
         ).fetchall()
+        recent_views = request_views(recent, now_iso=now_iso, conn=conn)
     return {
         "chat": _chat_item(row, current),
         "providers": [
@@ -1795,11 +2405,24 @@ def chat_detail(
             }
             for item in providers
         ],
+        "sites": [
+            {
+                "site": item["value"],
+                "name": site_name(item["value"]),
+                "count": int(item["n"]),
+            }
+            for item in sites
+        ],
         "error_codes": [
             {"error_code": item["value"], "count": int(item["n"])} for item in errors
         ],
-        "media_types": [
-            {"media_type": item["value"], "count": int(item["n"])} for item in media
+        "refusal_reasons": [
+            {"reason": item["value"], "count": int(item["n"])} for item in refusals
         ],
-        "recent": [request_view(dict(item), now_iso=now_iso) for item in recent],
+        # Delivered requests only (see dashboard()).
+        "media_types": [
+            {"media_type": item["value"] or HISTORICAL_MEDIA, "count": int(item["n"])}
+            for item in media
+        ],
+        "recent": recent_views,
     }

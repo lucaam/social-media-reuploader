@@ -181,7 +181,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: WORKER_SHUTDOWN_TIMEOUT
-            value: "165"
+            value: "135"
 
   - it: follows the grace period of the profile or of the override
     set:
@@ -194,7 +194,33 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: WORKER_SHUTDOWN_TIMEOUT
-            value: "45"
+            value: "15"
+
+  - it: leaves 45 s of the large profile's grace period to the rest of the shutdown
+    set:
+      resourceProfile: large
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 300
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WORKER_SHUTDOWN_TIMEOUT
+            value: "255"
+
+  - it: never derives a negative WORKER_SHUTDOWN_TIMEOUT from a short grace period
+    set:
+      terminationGracePeriodSeconds: 30
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 30
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WORKER_SHUTDOWN_TIMEOUT
+            value: "0"
 
   - it: honours an explicit grace period and WORKER_SHUTDOWN_TIMEOUT
     set:
@@ -213,7 +239,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: WORKER_SHUTDOWN_TIMEOUT
-            value: "585"
+            value: "555"
 
   - it: validates MODE
     set:

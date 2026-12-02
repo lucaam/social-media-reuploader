@@ -1,0 +1,13 @@
+# Helm values: downloads through ProtonVPN Free, Telegram direct (docs/vpn.md,
+# "proxy" mode). The WireGuard file downloaded from account.protonvpn.com goes
+# into a Secret first:
+#   kubectl -n smr create secret generic smr-vpn --from-file=wg0.conf=./proton.conf
+#   helm upgrade --install smr oci://ghcr.io/lucaam/charts/social-media-reuploader \
+#     --version <version> -n smr --reuse-values -f examples/vpn/values-proxy.yaml
+# The pod stays within Pod Security "restricted".
+vpn:
+  enabled: true
+  mode: proxy
+  proxy:
+    existingSecret: smr-vpn
+    key: wg0.conf

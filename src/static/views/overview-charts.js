@@ -8,8 +8,14 @@
  * Rifiutate, Fallite) keeps the green/red pair (the closest one for
  * colour-blind readers in the light theme) apart,
  * and the segments are separated by a 2px gap in the surface colour. The
- * provider and error charts open the filtered requests on click; the same
+ * site and error charts open the filtered requests on click; the same
  * destinations are links under the chart, for keyboard and touch users.
+ * "Siti" groups by canonical site (api/dashboard `sites`: TikTok and its
+ * vm.tiktok.com links are one site), "Tipi di contenuto" counts the
+ * delivered requests only. "Errori più frequenti" counts failures only (not
+ * the refusals): the ones of the running version, and in a second series
+ * those decided by older versions; "Esiti" has a segment for every status,
+ * so its table adds up to the total.
  */
 import { h, icon, internalLink } from '../core/dom.js'
 import { fmtDate, fmtNumber, fmtPercent } from '../core/format.js'
@@ -20,6 +26,7 @@ import { href, navigate } from '../core/router.js'
 const BAR = 24 // px: the bars never fill their slot
 const GAP = 2 // px: surface gap between touching marks
 const TICK_LABEL_MAX = 26
+const UNKNOWN_SITE = 'Sito non riconosciuto'
 
 const hourFmt = new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit' })
 const dayFmt = new Intl.DateTimeFormat('it-IT', { day: '2-digit', month: '2-digit' })
@@ -34,8 +41,18 @@ const OUTCOMES = [
   { key: 'rate_limited', label: 'Rifiutate (limite)', color: (t) => t.series.refused },
   { key: 'aborted', label: 'Interrotte', color: (t) => t.categorical[1] },
   { key: 'failed', label: 'Fallite', color: (t) => t.series.failed },
-  { key: 'active', label: 'In corso', color: (t) => t.series.active }
+  { key: 'outdated_failed', label: 'Fallite con versioni precedenti', color: (t) => t.categorical[7], optional: true },
+  { key: 'active', label: 'In corso', color: (t) => t.series.active },
+  // the statuses of v0.8.x (pending, unlimited) and any unknown one
+  { key: 'legacy', label: 'Stato legacy', color: (t) => t.categorical[2], optional: true, value: (totals) => (Number(totals.legacy) || 0) + (Number(totals.other) || 0) }
 ]
+
+/** The count of an outcome segment in the totals. */
+function outcomeValue (item, totals) {
+  return item.value ? item.value(totals) : Number(totals[item.key]) || 0
+}
+const REST_LABEL = 'Altri errori'
+
 
 function sum (values) {
   return values.reduce((total, value) => total + (Number(value) || 0), 0)
@@ -113,8 +130,8 @@ function pointTitle (iso, bucketSeconds) {
   return bucketSeconds >= 86400 ? dayLongFmt.format(d) : hourLongFmt.format(d)
 }
 
-function providerLabel (item) {
-  return item.name || item.provider || 'Sconosciuto'
+function siteLabel (item) {
+  return item.name || item.site || UNKNOWN_SITE
 }
 
 function chartCard (o) {
@@ -151,7 +168,7 @@ export function overviewCharts (getData) {
     trend: chartCard({ key: 'trend', title: 'Andamento', description: 'Richieste ricevute nel periodo, per esito.' }),
     outcomes: chartCard({ key: 'outcomes', title: 'Esiti' }),
     providers: chartCard({ key: 'providers', title: 'Siti', links: 'Richieste per sito' }),
-    media: chartCard({ key: 'media', title: 'Tipi di contenuto' }),
+    media: chartCard({ key: 'media', title: 'Tipi di contenuto', description: 'Consegnate per tipo di contenuto.' }),
     errors: chartCard({ key: 'errors', title: 'Errori più frequenti', links: 'Richieste per errore' }),
     durations: chartCard({ key: 'durations', title: "Durata dell'elaborazione", description: 'Richieste completate, per durata.' })
   }
@@ -166,14 +183,28 @@ export function overviewCharts (getData) {
 
   const points = () => (data() && data().timeseries && data().timeseries.points) || []
   const totals = () => (data() && data().totals) || {}
-  const providers = () => (data() && data().providers) || []
+  const sites = () => (data() && data().sites) || []
   const media = () => (data() && data().media_types) || []
   const errors = () => (data() && data().error_codes) || []
+  const errorRest = () => (data() && data().error_codes_rest) || { count: 0, outdated: 0 }
+  // the bars of "Errori più frequenti": the codes, then the folded rest
+  const errorBars = () => {
+    const list = errors().map((item) => ({ ...item, label: errorMeta(item.error_code).label, outdated: Number(item.outdated) || 0 }))
+    const rest = errorRest()
+    if (Number(rest.count) || Number(rest.outdated)) list.push({ error_code: null, label: REST_LABEL, count: Number(rest.count) || 0, outdated: Number(rest.outdated) || 0, last_at: null })
+    return list
+  }
+  const hasOutdated = () => errorBars().some((item) => item.outdated > 0)
   const histogram = () => (data() && data().duration_histogram) || { labels: [], counts: [] }
   const bucket = () => period().bucket_seconds || 3600
 
   const charts = []
   let created = false
+
+  /** The requests of a code; error_code=none (no code) needs status=failed. */
+  function errorQuery (item) {
+    return item.error_code === 'none' ? { error_code: item.error_code, status: 'failed' } : { error_code: item.error_code }
+  }
 
   function openRequests (query) {
     const start = period().start
@@ -245,14 +276,14 @@ export function overviewCharts (getData) {
       isEmpty: () => !(totals().total > 0),
       build: (theme) => {
         const t = totals()
-        const shown = OUTCOMES.filter((item) => Number(t[item.key]) > 0)
+        const shown = OUTCOMES.filter((item) => outcomeValue(item, t) > 0)
         return {
           type: 'doughnut',
           data: {
             labels: shown.map((item) => item.label),
             datasets: [{
               label: 'Richieste',
-              data: shown.map((item) => Number(t[item.key])),
+              data: shown.map((item) => outcomeValue(item, t)),
               backgroundColor: shown.map((item) => item.color(theme)),
               hoverBackgroundColor: shown.map((item) => item.color(theme)),
               borderColor: theme.surface,
@@ -276,19 +307,21 @@ export function overviewCharts (getData) {
       },
       table: () => {
         const t = totals()
+        // the optional segments only when they have requests (older versions)
+        const listed = OUTCOMES.filter((item) => !item.optional || outcomeValue(item, t) > 0)
         return {
           columns: ['Esito', 'Richieste', 'Quota'],
-          rows: OUTCOMES.map((item) => [item.label, Number(t[item.key]) || 0, fmtPercent((Number(t[item.key]) || 0) / (t.total || 1))])
+          rows: listed.map((item) => [item.label, outcomeValue(item, t), fmtPercent(outcomeValue(item, t) / (t.total || 1))])
         }
       }
     }))
 
     charts.push(createChart(cards.providers.host, {
-      label: () => 'Siti: ' + plural(providers().length, 'sito', 'siti') + (providers().length ? ', il primo è ' + providerLabel(providers()[0]) : ''),
+      label: () => 'Siti: ' + plural(sites().length, 'sito', 'siti') + (sites().length ? ', il primo è ' + siteLabel(sites()[0]) : ''),
       height: 280,
-      isEmpty: () => !providers().length,
+      isEmpty: () => !sites().length,
       build: (theme) => {
-        const list = providers()
+        const list = sites()
         const series = [
           ['Completate', 'done', theme.series.done],
           ['Rifiutate', 'refused', theme.series.refused],
@@ -297,7 +330,7 @@ export function overviewCharts (getData) {
         return {
           type: 'bar',
           data: {
-            labels: list.map(providerLabel),
+            labels: list.map(siteLabel),
             datasets: series.map(([label, key, color]) => barDataset(label, list.map((item) => item[key] || 0), color, theme, { stack: 'siti' }))
           },
           options: {
@@ -313,19 +346,19 @@ export function overviewCharts (getData) {
             },
             ...clickable((index) => {
               const item = list[index]
-              if (item) openRequests({ provider: item.provider || 'none' })
+              if (item) openRequests({ site: item.site || 'none' })
             })
           }
         }
       },
       table: () => ({
         columns: ['Sito', 'Richieste', 'Completate', 'Rifiutate', 'Fallite'],
-        rows: providers().map((item) => [providerLabel(item), item.total, item.done, item.refused, item.failed])
+        rows: sites().map((item) => [siteLabel(item), item.total, item.done, item.refused, item.failed])
       })
     }))
 
     charts.push(createChart(cards.media.host, {
-      label: () => 'Tipi di contenuto: ' + media().map((item) => mediaMeta(item.media_type).label + ' ' + fmtNumber(item.total)).join(', '),
+      label: () => 'Consegnate per tipo di contenuto: ' + (media().length ? media().map((item) => mediaMeta(item.media_type).label + ' ' + fmtNumber(item.total)).join(', ') : 'nessuna'),
       height: 280,
       isEmpty: () => !media().length,
       build: (theme) => {
@@ -334,7 +367,7 @@ export function overviewCharts (getData) {
           type: 'bar',
           data: {
             labels: list.map((item) => mediaMeta(item.media_type).label),
-            datasets: [barDataset('Richieste', list.map((item) => item.total), theme.categorical[0], theme)]
+            datasets: [barDataset('Consegnate', list.map((item) => item.total), theme.categorical[0], theme)]
           },
           options: {
             indexAxis: 'y',
@@ -344,40 +377,60 @@ export function overviewCharts (getData) {
         }
       },
       table: () => ({
-        columns: ['Tipo', 'Richieste', 'Completate', 'Fallite'],
-        rows: media().map((item) => [mediaMeta(item.media_type).label, item.total, item.done, item.failed])
+        columns: ['Tipo', 'Consegnate'],
+        rows: media().map((item) => [mediaMeta(item.media_type).label, item.total])
       })
     }))
 
     charts.push(createChart(cards.errors.host, {
-      label: () => 'Errori più frequenti: ' + (errors().length ? errors().slice(0, 3).map((item) => errorMeta(item.error_code).label + ' ' + fmtNumber(item.count)).join(', ') : 'nessuno'),
+      label: () => {
+        const list = errorBars()
+        const t = totals()
+        const head = list.length
+          ? list.slice(0, 3).map((item) => item.label + ' ' + fmtNumber(item.count + item.outdated)).join(', ')
+          : 'nessuno'
+        const old = Number(t.outdated_failed) || 0
+        return 'Errori più frequenti: ' + head + (old ? ' (' + plural(old, 'da una versione precedente', 'da versioni precedenti') + ')' : '')
+      },
       height: 320,
-      isEmpty: () => !errors().length,
+      isEmpty: () => !errorBars().length,
       build: (theme) => {
-        const list = errors()
+        const list = errorBars()
+        const datasets = [barDataset('Versione attuale', list.map((item) => item.count), theme.series.failed, theme, { stack: 'errori' })]
+        if (hasOutdated()) {
+          datasets.push(barDataset('Versioni precedenti', list.map((item) => item.outdated), theme.categorical[7], theme, { stack: 'errori' }))
+        }
         return {
           type: 'bar',
-          data: {
-            labels: list.map((item) => errorMeta(item.error_code).label),
-            datasets: [barDataset('Richieste', list.map((item) => item.count), theme.series.failed, theme)]
-          },
+          data: { labels: list.map((item) => item.label), datasets },
           options: {
             indexAxis: 'y',
-            scales: { x: valueAxis(theme), y: categoryAxis(theme, { ticks: shortTicks(theme) }) },
+            interaction: { mode: 'index', intersect: false, axis: 'y' },
+            scales: { x: valueAxis(theme, { stacked: true }), y: categoryAxis(theme, { stacked: true, ticks: shortTicks(theme) }) },
             plugins: {
-              legend: { display: false },
-              tooltip: { callbacks: { footer: (items) => (items.length ? 'Ultima: ' + fmtDate(list[items[0].dataIndex].last_at) + ' · clic per aprire le richieste' : '') } }
+              legend: hasOutdated() ? legend(theme) : { display: false },
+              tooltip: {
+                callbacks: {
+                  footer: (items) => {
+                    const item = items.length ? list[items[0].dataIndex] : null
+                    if (!item) return ''
+                    return item.error_code ? 'Ultima: ' + fmtDate(item.last_at) + ' · clic per aprire le richieste' : ''
+                  }
+                }
+              }
             },
             ...clickable((index) => {
               const item = list[index]
-              if (item) openRequests({ error_code: item.error_code })
+              if (item && item.error_code) openRequests(errorQuery(item))
             })
           }
         }
       },
       table: () => ({
-        columns: ['Errore', 'Richieste', 'Ultima volta'],
-        rows: errors().map((item) => [errorMeta(item.error_code).label, item.count, fmtDate(item.last_at)])
+        columns: hasOutdated() ? ['Errore', 'Versione attuale', 'Versioni precedenti', 'Ultima volta'] : ['Errore', 'Richieste', 'Ultima volta'],
+        rows: errorBars().map((item) => (hasOutdated()
+          ? [item.label, item.count, item.outdated, item.last_at ? fmtDate(item.last_at) : '—']
+          : [item.label, item.count, item.last_at ? fmtDate(item.last_at) : '—']))
       })
     }))
 
@@ -411,15 +464,15 @@ export function overviewCharts (getData) {
     if (!created) create()
     else for (const chart of charts) chart.update()
     const start = period().start
-    renderLinks(cards.providers.links, 'Apri le richieste:', providers().map((item) => ({
-      href: href('requests', { provider: item.provider || 'none', from: start }),
-      label: providerLabel(item),
-      title: providerLabel(item) + ': ' + plural(item.total, 'richiesta', 'richieste')
+    renderLinks(cards.providers.links, 'Apri le richieste:', sites().map((item) => ({
+      href: href('requests', { site: item.site || 'none', from: start }),
+      label: siteLabel(item),
+      title: siteLabel(item) + ': ' + plural(item.total, 'richiesta', 'richieste')
     })))
     renderLinks(cards.errors.links, 'Apri le richieste:', errors().map((item) => ({
-      href: href('requests', { error_code: item.error_code, from: start }),
+      href: href('requests', { ...errorQuery(item), from: start }),
       label: errorMeta(item.error_code).label,
-      title: errorMeta(item.error_code).label + ': ' + plural(item.count, 'richiesta', 'richieste')
+      title: errorMeta(item.error_code).label + ': ' + plural((Number(item.count) || 0) + (Number(item.outdated) || 0), 'richiesta fallita', 'richieste fallite')
     })))
   }
 

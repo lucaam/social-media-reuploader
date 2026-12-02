@@ -5,6 +5,7 @@
  */
 import * as api from './api.js'
 import { displayName, logout, showScreen } from './auth.js'
+import { chooseDialog } from './dialog.js'
 import { announce, h, icon, internalLink, refreshRelativeTimes } from './dom.js'
 import { fmtAgo, fmtSeconds } from './format.js'
 import { AUTH_METHOD, LIVE_STATE, WORKER_STATE } from './labels.js'
@@ -307,10 +308,53 @@ function renderUser (me) {
 // ---------------------------------------------------------------------------
 // Global search
 // ---------------------------------------------------------------------------
+/** Does GET path answer (true), say 404 (false), or fail (null)? */
+async function found (path) {
+  try {
+    await api.get(path, null, { quiet: true })
+    return true
+  } catch (error) {
+    return error && error.status === 404 ? false : null
+  }
+}
+
+/**
+ * A bare positive number: a request id or a private chat id (a Telegram
+ * user id). The request opens when only it exists, the chat when only the
+ * chat does; both: a small chooser; neither: the requests search.
+ */
+async function searchNumber (id) {
+  const [request, chat] = await Promise.all([found('api/requests/' + id), found('api/chats/' + id)])
+  if (request === null && chat === null) {
+    openOverlay('request', id) // the API is down: the drawer shows the error
+    return
+  }
+  if (request && chat) {
+    const choice = await chooseDialog({
+      title: 'Cosa vuoi aprire?',
+      message: id + " è sia l'ID di una richiesta sia quello di una chat.",
+      choices: [
+        { value: 'request', label: 'Richiesta #' + id, tone: 'primary' },
+        { value: 'chat', label: 'Chat ' + id, tone: 'outline-primary' }
+      ]
+    })
+    if (choice) openOverlay(choice, id)
+    return
+  }
+  if (request) openOverlay('request', id)
+  else if (chat) openOverlay('chat', id)
+  else navigate('requests', { q: id })
+}
+
+/**
+ * The global search: "#id" opens a request, "chat:<id>" or a negative id a
+ * chat, a bare number whichever of the two exists (searchNumber), anything
+ * else searches the requests.
+ */
 function search (text) {
   const value = String(text || '').trim()
   if (!value) return
-  let match = /^#?(\d{1,18})$/.exec(value)
+  let match = /^#(\d{1,18})$/.exec(value)
   if (match) {
     openOverlay('request', match[1])
     return
@@ -318,6 +362,11 @@ function search (text) {
   match = /^chat:\s*(-?\d{1,19})$/i.exec(value) || /^(-\d{5,19})$/.exec(value)
   if (match) {
     openOverlay('chat', match[1])
+    return
+  }
+  match = /^(\d{1,18})$/.exec(value)
+  if (match) {
+    searchNumber(match[1])
     return
   }
   navigate('requests', { q: value })

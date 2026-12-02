@@ -983,15 +983,18 @@ class _Job:
         out = await probe(dst)
         if out is None:
             raise ConversionFailed(f"{label}: the output cannot be read back")
+        if out.vcodec is None:  # an audio file: no picture to describe
+            streams = f"audio {out.acodec}"
+        else:
+            streams = (
+                f"{out.display_width}x{out.display_height} {out.vcodec}/{out.acodec}"
+            )
         logger.info(
-            "%s done: %.1f MiB -> %.1f MiB (%sx%s %s/%s)",
+            "%s done: %.1f MiB -> %.1f MiB (%s)",
             label,
             self.original_size / MIB,
             out.size / MIB,
-            out.display_width,
-            out.display_height,
-            out.vcodec,
-            out.acodec,
+            streams,
         )
         return PreparedMedia(
             dst, out, action == Action.COMPRESS, action, self.original_size

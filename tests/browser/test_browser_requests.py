@@ -29,6 +29,7 @@ EXPORT_COLUMNS = [
     "user_id",
     "url",
     "provider",
+    "site",
     "media_type",
     "attempts",
     "error_code",
@@ -38,6 +39,9 @@ EXPORT_COLUMNS = [
     "processing_duration_seconds",
     "not_before",
     "sent_message_id",
+    "created_version",
+    "processed_version",
+    "backend",
 ]
 
 
@@ -148,12 +152,29 @@ def test_each_filter_narrows_the_rows_like_the_api(console, api):
     assert route_query(page) == {}
     assert_rows(page, all_ids)
 
-    # provider (from the facets) and media type
-    expect(form.get_by_label("Sito").locator("option[value=tiktok]")).to_have_count(1)
-    form.get_by_label("Sito").select_option("tiktok")
-    assert route_query(page) == {"provider": "tiktok"}
-    assert_rows(page, api_ids(api, provider="tiktok"))
-    form.get_by_label("Sito").select_option("")
+    # site (from the facets: one option per site, not per extractor key)
+    site = form.get_by_label("Sito")
+    expect(site.locator("option[value=tiktok]")).to_have_count(1)
+    expect(site.locator("option[value=tiktok]")).to_contain_text("TikTok (")
+    expect(site.locator("option", has_text="TikTok")).to_have_count(1)
+    expect(site.locator("option[value=none]")).to_contain_text("Sito non riconosciuto")
+    expect(site.locator("option[value=tiktokvm]")).to_have_count(0)
+    site.select_option("tiktok")
+    assert route_query(page) == {"site": "tiktok"}
+    tiktok = api_page(api, site="tiktok", limit=100)["items"]
+    assert {item["provider"] for item in tiktok} >= {"TikTok", "TikTokVM", None}
+    assert_rows(page, [item["id"] for item in tiktok])
+    expect(page.locator(ROWS).first).to_contain_text("TikTok")
+    site.select_option("none")
+    assert route_query(page) == {"site": "none"}
+    unknown = api_ids(api, site="none")
+    assert set(unknown) == {
+        seed.requests["done_9"],
+        seed.requests["failed_invalid_request"],
+    }
+    assert_rows(page, unknown)
+    expect(page.locator(ROWS).first).to_contain_text("Sito non riconosciuto")
+    site.select_option("")
     form.get_by_label("Tipo di contenuto").select_option("photo")
     assert route_query(page) == {"media_type": "photo"}
     photos = api_ids(api, media_type="photo")
@@ -255,13 +276,14 @@ def test_quick_filters(console, api):
     expect(quick.get_by_role("button", name="Rifiutate")).to_have_attribute(
         "aria-pressed", "true"
     )
+    # the pseudo-status "deferred": queued with a future not_before only
     quick.get_by_role("button", name="Differite").click()
     assert route_query(page) == {
-        "status": "queued",
+        "status": "deferred",
         "sort": "not_before",
         "order": "asc",
     }
-    assert_rows(page, api_ids(api, status="queued", sort="not_before", order="asc"))
+    assert_rows(page, api_ids(api, status="deferred", sort="not_before", order="asc"))
     quick.get_by_role("button", name="Differite").click()  # toggles off
     assert route_query(page) == {}
     quick.get_by_role("button", name="Fallite oggi").click()
@@ -279,7 +301,7 @@ def test_filters_live_in_the_url_and_survive_a_reload(console, api):
     form.get_by_label("Cerca").fill("example")
     expect(page).to_have_url(re.compile(r"q=example"))
     query = route_query(page)
-    assert query == {"status": "failed", "provider": "youtube", "q": "example"}
+    assert query == {"status": "failed", "site": "youtube", "q": "example"}
     expected = api_ids(api, **query)
     assert expected
     assert_rows(page, expected)
@@ -295,6 +317,22 @@ def test_filters_live_in_the_url_and_survive_a_reload(console, api):
     assert_rows(page, expected)
 
 
+def test_a_legacy_provider_link_filters_by_site(console, api):
+    """Links of older versions (?provider=youtube) open the site filter."""
+    page = console.page
+    console.open("#/requests?provider=youtube", "requests")
+    form = filters(page)
+    expect(form.get_by_label("Sito")).to_have_value("youtube")
+    youtube = api_page(api, site="youtube", limit=100)["items"]
+    assert {item["provider"] for item in youtube} >= {"Youtube", "YoutubeClip"}
+    assert_rows(page, [item["id"] for item in youtube][:25])
+    # the next change rewrites the legacy key
+    form.get_by_role("button", name="Fallita", exact=True).click()
+    expect(page).to_have_url(re.compile(r"status=failed"))
+    assert route_query(page) == {"status": "failed", "site": "youtube"}
+    assert_rows(page, api_ids(api, status="failed", site="youtube"))
+
+
 def test_the_back_button_restores_the_previous_filters(console, api):
     page = console.page
     console.open("#/requests", "requests")
@@ -302,7 +340,7 @@ def test_the_back_button_restores_the_previous_filters(console, api):
     form.get_by_role("button", name="Fallita", exact=True).click()
     assert_rows(page, api_ids(api, status="failed"))
     form.get_by_label("Sito").select_option("youtube")
-    assert_rows(page, api_ids(api, status="failed", provider="youtube"))
+    assert_rows(page, api_ids(api, status="failed", site="youtube"))
 
     page.go_back()
     expect(page).to_have_url(re.compile(r"#/requests\?status=failed$"))
@@ -458,7 +496,8 @@ def test_export_csv_and_json(console, api):
     formula = db.create_request(
         seed.chats["group"],
         "=cmd|' /C calc'!A0",
-        provider="instagram",
+        provider="Instagram",
+        site="instagram",
         description="+1 SUM(A1)",
     )
     console.open("#/requests?q=cmd", "requests")
@@ -486,6 +525,7 @@ def test_export_csv_and_json(console, api):
     assert by_id[formula]["description"] == "'+1 SUM(A1)"
     assert by_id[formula]["chat_id"] == str(seed.chats["group"])  # a number
     assert by_id[seed.requests["done_csv"]]["url"] == "https://example.com/=cmd"
+    assert by_id[formula]["site"] == "instagram"
 
     page.click("#requestsExportBtn")
     with page.expect_download() as info:

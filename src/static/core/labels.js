@@ -22,8 +22,8 @@ export const STATUS = freeze({
   duplicate: { label: 'Duplicato', tone: 'secondary', icon: 'files' },
   cancelled: { label: 'Annullata', tone: 'secondary', icon: 'slash-circle' },
   aborted: { label: 'Interrotta', tone: 'secondary', icon: 'stop-circle' },
-  pending: { label: 'In attesa (versione precedente)', tone: 'secondary', icon: 'hourglass' },
-  unlimited: { label: 'Sbloccata (versione precedente)', tone: 'secondary', icon: 'unlock' },
+  pending: { label: 'In attesa (stato legacy)', tone: 'secondary', icon: 'hourglass' },
+  unlimited: { label: 'Sbloccata (stato legacy)', tone: 'secondary', icon: 'unlock' },
   unknown: { label: 'Sconosciuto', tone: 'secondary', icon: 'question-circle' }
 })
 
@@ -36,12 +36,18 @@ export function statusMeta (status) {
 export const REQUEUEABLE = Object.freeze(['rate_limited', 'failed', 'cancelled', 'aborted', 'duplicate', 'unlimited', 'pending'])
 export const ACTIVE = Object.freeze(['queued', 'processing', 'sending'])
 export const REFUSED = Object.freeze(['rate_limited', 'duplicate'])
+/** Statuses written only by older versions (v0.8.x). */
+export const LEGACY = Object.freeze(['pending', 'unlimited'])
 
-/** Status chips of the Richieste filter bar. */
+/**
+ * Status chips of the Richieste filter bar. A group with `onlyWithData` is
+ * shown only when the facets report one of its statuses.
+ */
 export const STATUS_GROUPS = Object.freeze([
   Object.freeze({ id: 'active', label: 'Attive', statuses: Object.freeze(['queued', 'processing', 'sending']) }),
   Object.freeze({ id: 'finished', label: 'Concluse', statuses: Object.freeze(['done', 'failed', 'cancelled', 'aborted']) }),
-  Object.freeze({ id: 'refused', label: 'Rifiutate', statuses: Object.freeze(['rate_limited', 'duplicate']) })
+  Object.freeze({ id: 'refused', label: 'Rifiutate', statuses: Object.freeze(['rate_limited', 'duplicate']) }),
+  Object.freeze({ id: 'legacy', label: 'Stato legacy', statuses: LEGACY, onlyWithData: true })
 ])
 
 /**
@@ -65,13 +71,57 @@ export const ERROR = freeze({
   conversion_timeout: { label: 'Conversione troppo lenta', hint: 'La conversione ha superato il tempo massimo: riprova o riduci il carico.', action: 'requeue' },
   rate_limited: { label: 'Troppi link in poco tempo', hint: 'La chat ha inviato troppi link in poco tempo: sbloccala se è legittima.', action: 'unlimit' },
   pending_cap: { label: 'Troppe richieste in attesa', hint: 'La chat ha troppe richieste in attesa.', action: 'unlimit' },
-  duplicate: { label: 'Link già inviato di recente', hint: 'Lo stesso link è stato inviato di recente in questa chat.', action: 'requeue' },
+  duplicate: { label: 'Link già inviato di recente', hint: 'Lo stesso link è stato inviato di recente in questa chat.', action: 'none' },
   interrupted: { label: 'Interrotta da un riavvio', hint: "Il worker si è riavviato durante l'elaborazione: rimettila in coda.", action: 'requeue' },
   interrupted_while_sending: { label: "Interrotta durante l'invio", hint: "Interrotta durante l'invio: verifica in chat prima di riprovare.", action: 'requeue' },
   send_failed: { label: 'Invio a Telegram non riuscito', hint: "Telegram ha rifiutato l'invio: riprova.", action: 'requeue' },
   forbidden: { label: 'Il bot non può scrivere nella chat', hint: 'Il bot non può scrivere nella chat (rimosso o senza permessi).', action: 'none' },
-  invalid_request: { label: 'Richiesta non valida (chat o link mancante)', hint: 'La richiesta non ha chat o link validi.', action: 'none' }
+  invalid_request: { label: 'Richiesta non valida (chat o link mancante)', hint: 'La richiesta non ha chat o link validi.', action: 'none' },
+  // the failures recorded without a code (versions before v0.9.0): error_code=none
+  none: { label: 'Senza codice (versione precedente)', hint: "Registrata da una versione precedente, che non salvava il codice dell'errore.", action: 'requeue' }
 })
+
+/**
+ * The hint of an "interrupted" request that used every attempt: each
+ * attempt ended with the bot restarting, so the content itself probably
+ * crashed it.
+ */
+export const CRASH_HINT = 'Il bot si è riavviato a ogni tentativo mentre elaborava questo contenuto: probabilmente è stato il contenuto a bloccarlo (memoria o tempo di elaborazione). Controllalo prima di rimetterlo in coda.'
+
+/** Refusal reasons (dashboard refusal_reasons, chat refusal_reasons). */
+export const REFUSAL = Object.freeze({
+  rate_limited: 'Limite di frequenza',
+  pending_cap: 'Troppe richieste in attesa',
+  duplicate: 'Duplicati'
+})
+
+export function refusalLabel (reason) {
+  if (Object.prototype.hasOwnProperty.call(REFUSAL, reason)) return REFUSAL[reason]
+  return errorMeta(reason) ? errorMeta(reason).label : String(reason || '')
+}
+
+/** The methods that serve a request (requests.backend). */
+export const BACKEND = freeze({
+  'yt-dlp': { label: 'yt-dlp', short: 'yt-dlp' },
+  tiktok_player: { label: 'API del player TikTok (senza cookie)', short: 'Player TikTok' },
+  instagram_page: { label: 'Pagina del post Instagram (senza cookie)', short: 'Pagina Instagram' },
+  instagram_embed: { label: 'Pagina embed Instagram (senza cookie)', short: 'Embed Instagram' }
+})
+export const NO_BACKEND = 'Non registrato'
+
+export function backendMeta (backend) {
+  if (backend === null || backend === undefined || backend === '' || backend === 'none') return { label: NO_BACKEND, short: NO_BACKEND }
+  if (Object.prototype.hasOwnProperty.call(BACKEND, backend)) return BACKEND[backend]
+  return { label: String(backend), short: String(backend) }
+}
+
+/** A version as shown ("v0.13.0"); null for a missing one. */
+export function versionLabel (version) {
+  if (version === null || version === undefined || version === '' || version === 'none') return null
+  const text = String(version)
+  return /^\d/.test(text) ? 'v' + text : text
+}
+export const NO_VERSION = 'versione non registrata'
 
 /** ERROR entry of a code; unknown codes get the raw code as label. */
 export function errorMeta (code) {
@@ -110,10 +160,29 @@ export function stageStep (stage) {
   return STAGE_STEPS.indexOf(stage)
 }
 
-/** Request history entries that are not statuses (the others use STATUS). */
+/**
+ * Request history entries that are not statuses (the others use STATUS),
+ * the kinds written by older versions (v0.8.x) included.
+ */
 export const HISTORY = Object.freeze({
   requeued: 'Rimessa in coda',
-  interrupted: 'Interrotta da un riavvio'
+  interrupted: 'Interrotta da un riavvio',
+  created: 'Richiesta creata',
+  error: 'Errore',
+  compress: 'Compressione',
+  redownload: 'Nuovo download',
+  aborted_on_startup: "Interrotta all'avvio",
+  auth_required: 'Accesso richiesto dal sito'
+})
+export const HISTORY_ICON = Object.freeze({
+  requeued: 'arrow-counterclockwise',
+  interrupted: 'arrow-repeat',
+  created: 'plus-circle',
+  error: 'exclamation-triangle',
+  compress: 'file-zip',
+  redownload: 'cloud-download',
+  aborted_on_startup: 'stop-circle',
+  auth_required: 'key'
 })
 
 export function historyLabel (type) {
@@ -138,7 +207,13 @@ export const EVENT = freeze({
   gui_logout: { label: 'Uscita dalla console', icon: 'box-arrow-right', category: 'access' },
   gui_sessions_revoked: { label: 'Sessioni terminate', icon: 'person-x', category: 'access' },
   update_created: { label: 'Riga non strutturata', icon: 'file-earmark-text', category: 'maintenance' },
-  gui_export: { label: 'Esportazione dati', icon: 'download', category: 'admin' }
+  gui_export: { label: 'Esportazione dati', icon: 'download', category: 'admin' },
+  // written by older versions (v0.8.x): labelled, not offered as filters
+  request_started: { label: 'Elaborazione avviata', icon: 'gear-wide-connected', category: 'request', legacy: true },
+  request_finished: { label: 'Elaborazione terminata', icon: 'flag', category: 'request', legacy: true },
+  unlimited: { label: 'Chat sbloccata', icon: 'unlock', category: 'limit', legacy: true },
+  unlimited_all: { label: 'Tutte le chat sbloccate', icon: 'unlock-fill', category: 'limit', legacy: true },
+  db_cleared: { label: 'Storico eliminato', icon: 'trash', category: 'maintenance', legacy: true }
 })
 
 export function eventMeta (type) {
@@ -151,11 +226,13 @@ export const FIELD = Object.freeze({
   original_size: 'dimensione originale',
   final_size: 'dimensione finale',
   compressed: 'compressione',
-  provider: 'sito',
+  provider: 'estrattore',
+  site: 'sito',
   media_type: 'tipo di media',
   error_code: 'codice errore',
   error_message: 'messaggio di errore',
-  sent_message_id: 'messaggio inviato'
+  sent_message_id: 'messaggio inviato',
+  backend: 'metodo di download'
 })
 
 /** Field names of 422 validation errors ("Dati non validi: <campo>"). */
@@ -176,13 +253,17 @@ export const FIELD_NAMES = Object.freeze({
   type: 'tipo'
 })
 
-/** Media types; the key "null" is the label of a missing type. */
+/**
+ * Media types; the key "null" is the label of a missing type, "historical"
+ * the delivered requests recorded before the type was stored.
+ */
 export const MEDIA = Object.freeze({
   video: 'Video',
   audio: 'Audio',
   photo: 'Foto',
   image: 'Immagine',
   album: 'Album',
+  historical: 'Non registrato',
   null: 'Sconosciuto'
 })
 export const MEDIA_ICON = Object.freeze({
@@ -191,6 +272,7 @@ export const MEDIA_ICON = Object.freeze({
   photo: 'image',
   image: 'image',
   album: 'images',
+  historical: 'clock-history',
   null: 'question-square'
 })
 
@@ -290,5 +372,16 @@ export const SETTINGS = freeze({
   worker_poll_seconds: { label: 'Intervallo di controllo della coda', unit: 'seconds' },
   sqlite_journal_mode: { label: 'Journal di SQLite', unit: 'text' },
   cookies_configured: { label: 'Cookie di yt-dlp', unit: 'bool' },
-  proxy_configured: { label: 'Proxy di yt-dlp', unit: 'bool' }
+  proxy_configured: { label: 'Proxy di yt-dlp', unit: 'bool' },
+  tiktok_fallback: { label: 'TikTok senza cookie (API del player)', unit: 'bool' },
+  instagram_fallback: { label: 'Instagram senza cookie (pagina del post)', unit: 'bool' },
+  fallback_with_cookies: { label: 'Metodi senza cookie anche con i cookie', unit: 'bool' },
+  fallback_timeout: { label: 'Tempo massimo dei metodi senza cookie', unit: 'seconds' },
+  fallback_rate_limit: { label: 'Richieste al minuto dei metodi senza cookie', unit: 'count' }
+})
+
+/** Where the bot settings and warnings of Sistema come from (api/config settings_source). */
+export const SETTINGS_SOURCE = Object.freeze({
+  bot: 'dal bot',
+  gui: 'valori della GUI (il bot non ha ancora pubblicato i suoi)'
 })

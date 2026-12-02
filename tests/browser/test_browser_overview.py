@@ -17,7 +17,8 @@ from playwright.sync_api import expect
 from src import db
 
 KPI_TOTALS = ("total", "done", "failed", "refused")
-MEDIA_LABELS = ("Video", "Audio", "Foto", "Album", "Sconosciuto")
+# delivered requests only; "Non registrato" = done without a stored type
+MEDIA_LABELS = ("Video", "Audio", "Foto", "Album", "Non registrato")
 NO_OVERFLOW = "() => document.documentElement.scrollWidth <= innerWidth + 1"
 # JavaScript values that must never reach the page as text (texts are glued
 # together without spaces; "(?<!n)" skips "annullata" and friends)
@@ -103,8 +104,13 @@ def test_overview_renders_the_seed(themed_console, api):
     rate = data["success_rate"]
     expect(view.locator("[data-kpi=done] .smr-kpi-sub")).to_contain_text("successo ")
     assert rate is not None
+    # the refusal reasons: the rate limit, the pending cap and the duplicates
+    reasons = {item["reason"]: item["count"] for item in data["refusal_reasons"]}
+    pending = reasons.get("pending_cap", 0)
+    assert pending == 1  # rate_limited_4
     expect(view.locator("[data-kpi=refused] .smr-kpi-sub")).to_have_text(
-        f"limite {data['totals']['rate_limited']}"
+        f"limite {data['totals']['rate_limited'] - pending}"
+        f" · troppe in attesa {pending}"
         f" · duplicati {data['totals']['duplicate']}"
     )
     expect(view.locator("[data-kpi=duration] .smr-kpi-sub")).to_contain_text("p95 ")
@@ -162,14 +168,37 @@ def test_overview_renders_the_seed(themed_console, api):
     summaries = view.locator("details.smr-chart-data > summary")
     expect(summaries).to_have_count(6)
     expect(summaries.first).to_have_text("Mostra i dati")
-    providers = view.locator("[data-chart=providers] details table")
-    for name in ("Instagram", "TikTok", "YouTube", "Reddit", "Sconosciuto"):
-        expect(providers).to_contain_text(name)
+    sites = view.locator("[data-chart=providers] details table")
+    for name in ("Instagram", "TikTok", "YouTube", "Reddit", "Sito non riconosciuto"):
+        expect(sites).to_contain_text(name)
+    # one row per site, whatever extractor keys it was recorded with
+    expect(sites.locator("tbody tr")).to_have_count(len(data["sites"]))
+    expect(sites.locator("tbody tr", has_text="TikTok")).to_have_count(1)
+    expect(sites.locator("tbody tr", has_text="YouTube")).to_have_count(1)
+    by_site = {item["site"]: item for item in data["sites"]}
+    keys = Counter(
+        item["provider"]
+        for item in api.get(
+            "/api/requests",
+            params={"site": "tiktok", "created_from": data["window"]["start"]},
+        ).json()["items"]
+    )
+    assert {"TikTok", "TikTokVM"} <= set(keys)
+    assert by_site["tiktok"]["total"] == sum(keys.values())
+    assert sum(item["total"] for item in data["sites"]) == data["totals"]["total"]
+    expect(view.locator("[data-chart=providers] canvas")).to_have_attribute(
+        "aria-label", re.compile(rf"^Siti: {len(data['sites'])} siti, il primo è ")
+    )
     media = view.locator("[data-chart=media] details table")
     for label in MEDIA_LABELS:
         expect(media).to_contain_text(label)
+    expect(media.locator("thead")).to_contain_text("Consegnate")
+    expect(view.locator("[data-chart-card=media]")).to_contain_text(
+        "Consegnate per tipo di contenuto"
+    )
     media_rows = {item["media_type"] for item in data["media_types"]}
-    assert {"photo", "album", None} <= media_rows
+    assert {"photo", "album", "historical"} <= media_rows
+    assert sum(item["total"] for item in data["media_types"]) == data["totals"]["done"]
     trend_rows = view.locator("[data-chart=trend] details table tbody tr")
     expect(trend_rows).to_have_count(len(data["timeseries"]["points"]))
     outcomes = view.locator("[data-chart=outcomes] details table")
@@ -177,9 +206,9 @@ def test_overview_renders_the_seed(themed_console, api):
     expect(outcomes.locator("tbody tr").first).to_contain_text(
         str(data["totals"]["done"])
     )
-    # provider and error charts: the click targets are links as well
+    # site and error charts: the click targets are links as well
     expect(view.locator("[data-chart-card=providers] .smr-chart-link")).to_have_count(
-        len(data["providers"])
+        len(data["sites"])
     )
 
     # the "Mostra i dati" table opens
@@ -267,22 +296,29 @@ def test_overview_attention_and_chart_links(console, api):
     view = page.locator("#view-overview")
     data = api.get("/api/dashboard", params={"hours": 24, "top": 10}).json()
     start = data["window"]["start"]
-    instagram = next(
-        item for item in data["providers"] if item["provider"] == "instagram"
-    )
+    instagram = next(item for item in data["sites"] if item["site"] == "instagram")
     link = view.locator(
         "[data-chart-card=providers] .smr-chart-link", has_text="Instagram"
     )
-    assert_route(link, "requests", start, provider="instagram")
+    assert_route(link, "requests", start, site="instagram")
     assert instagram["total"] > 0
     unknown = view.locator(
-        "[data-chart-card=providers] .smr-chart-link", has_text="Sconosciuto"
+        "[data-chart-card=providers] .smr-chart-link", has_text="Sito non riconosciuto"
     )
-    assert_route(unknown, "requests", start, provider="none")
-    # clicking a bar of the provider chart opens the filtered requests
-    first = data["providers"][0]["provider"] or "none"
+    assert_route(unknown, "requests", start, site="none")
+    # clicking a bar of the site chart opens the filtered requests: the same
+    # rows as the chart counted
+    first = data["sites"][0]
     click_bar(page, "#view-overview [data-chart=providers] canvas")
-    expect(page).to_have_url(re.compile(rf"#/requests\?provider={first}&from="))
+    expect(page).to_have_url(
+        re.compile(rf"#/requests\?site={first['site'] or 'none'}&from=")
+    )
+    expect(page.locator("#view-requests .smr-pager-range")).to_have_text(
+        re.compile(rf" di {first['total']}$")
+    )
+    expect(page.locator("#requestFilters").get_by_label("Sito")).to_have_value(
+        first["site"] or "none"
+    )
     page.go_back()
     console.wait_view("overview")
     top = data["error_codes"][0]["error_code"]
@@ -446,7 +482,8 @@ def test_overview_startup_fetches_the_dashboard_once(console):
     page.wait_for_timeout(700)
     dashboards = [url for url in seen if "/api/dashboard" in url]
     assert len(dashboards) == 1, dashboards
-    assert dashboards[0].endswith("api/dashboard?hours=24&top=10")
+    # with the browser's time zone (the daily buckets of 7 and 30 days)
+    assert dashboards[0].endswith("api/dashboard?hours=24&top=10&tz=Europe%2FRome")
     assert not [url for url in seen if url.split("?")[0].endswith("/api/config")][1:]
 
 

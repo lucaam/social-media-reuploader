@@ -1,0 +1,22 @@
+# VPN proxy mode (wireproxy sidecar) with the inbound NetworkPolicy.
+secret:
+  name: smr-bot
+vpn:
+  enabled: true
+  mode: proxy
+  proxy:
+    existingSecret: smr-vpn
+    key: proton.conf
+    checkAlive:
+      - 1.1.1.1
+      - 10.2.0.1
+  networkPolicy:
+    ingress:
+      enabled: true
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+metrics:
+  serviceMonitor:
+    enabled: true

@@ -32,7 +32,9 @@ import logging
 import re
 import sqlite3
 import string
+import threading
 import time
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -69,6 +71,16 @@ from . import __version__, config, db, gui_auth, gui_queries, ws_broadcast
 from .gui_auth import AuthError, AuthMethod, AuthSettings, Principal
 
 logger = logging.getLogger(__name__)
+
+# authlib warns at every start that its httpx integration is deprecated (a
+# notice for authlib's own maintainers: the console only uses its Starlette
+# client). authlib.deprecate turns its warnings "always" on when imported, so
+# this filter is added after it, in front of that one.
+with contextlib.suppress(ImportError):
+    import authlib.deprecate  # noqa: F401
+warnings.filterwarnings(
+    "ignore", message=r"The httpx module is deprecated", category=DeprecationWarning
+)
 
 SRC_DIR = Path(__file__).resolve().parent
 STATIC_DIR = SRC_DIR / "static"
@@ -143,6 +155,9 @@ _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z_]{1,64}$")
 _CHAT_QUERY_RE = re.compile(r"^-?\d{1,19}$")
+# a version as stored ("0.13.0", "0.0.0-dev", "1.2.0rc1+abc"); "none" = NULL
+_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$")
+_TIME_ZONE_PARAM_MAX = 64
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MEDIA_TYPES = frozenset({"video", "audio", "photo", "album", "image", "none"})
 CHAT_TYPES = frozenset({"private", "group", "supergroup", "channel"})
@@ -163,6 +178,7 @@ class GuiState:
     asset_version: str
     ws_recheck_seconds: float
     requeue_max_age: float
+    startup_error: str | None = None  # set when the lifespan cannot start
 
     @property
     def oauth_client(self) -> Any | None:
@@ -816,9 +832,13 @@ class RequeueBody(_Body):
     q: str | None = Field(default=None, max_length=200)
     chat_id: DbInt | None = None
     provider: str | None = Field(default=None, max_length=800)
+    site: str | None = Field(default=None, max_length=800)
     media_type: str | None = Field(default=None, max_length=200)
     error_code: str | None = Field(default=None, max_length=800)
     chat_type: str | None = Field(default=None, max_length=200)
+    processed_version: str | None = Field(default=None, max_length=800)
+    backend: str | None = Field(default=None, max_length=800)
+    outdated: bool | None = None
     created_from: str | None = Field(default=None, max_length=40)
     created_to: str | None = Field(default=None, max_length=40)
 
@@ -895,6 +915,12 @@ def _providers(raw: str | None) -> list[str] | None:
     return _list_param(raw, _PROVIDER_RE, "Filtro sito non valido")
 
 
+def _sites(raw: str | None) -> list[str] | None:
+    """``site`` filter: canonical sites ("tiktok", "example.com"); "none"
+    is the requests whose site was not recognised."""
+    return _list_param(raw, _PROVIDER_RE, "Filtro sito non valido")
+
+
 def _media_types(raw: str | None) -> list[str] | None:
     return _list_param(raw, _PROVIDER_RE, "Filtro tipo non valido", allowed=MEDIA_TYPES)
 
@@ -907,6 +933,27 @@ def _chat_types(raw: str | None) -> list[str] | None:
     return _list_param(
         raw, _PROVIDER_RE, "Filtro tipo di chat non valido", allowed=CHAT_TYPES
     )
+
+
+def _versions(raw: str | None) -> list[str] | None:
+    """``processed_version`` filter: versions as stored (case kept); "none"
+    is the requests without one (never processed, or by an older version)."""
+    if raw is None:
+        return None
+    values = list(
+        dict.fromkeys(item.strip() for item in raw.split(",") if item.strip())
+    )
+    if not values:
+        return None
+    values = ["none" if item.lower() == "none" else item for item in values]
+    if len(values) > MAX_LIST_ITEMS or not all(_VERSION_RE.match(v) for v in values):
+        raise HTTPException(400, "Filtro versione non valido")
+    return values
+
+
+def _backends(raw: str | None) -> list[str] | None:
+    """``backend`` filter ("yt-dlp", "tiktok_player", ...; "none": not recorded)."""
+    return _list_param(raw, _PROVIDER_RE, "Filtro metodo non valido")
 
 
 def parse_date(raw: str | None) -> str | None:
@@ -953,28 +1000,40 @@ def request_filters(
     q: Annotated[str | None, Query(max_length=200)] = None,
     chat_id: DbIntQuery = None,
     provider: Annotated[str | None, Query(max_length=800)] = None,
+    site: Annotated[str | None, Query(max_length=800)] = None,
     media_type: Annotated[str | None, Query(max_length=200)] = None,
     error_code: Annotated[str | None, Query(max_length=800)] = None,
     chat_type: Annotated[str | None, Query(max_length=200)] = None,
+    processed_version: Annotated[str | None, Query(max_length=800)] = None,
+    backend: Annotated[str | None, Query(max_length=800)] = None,
+    outdated: bool | None = None,
     user_id: DbIntQuery = None,
     created_from: Annotated[str | None, Query(max_length=40)] = None,
     created_to: Annotated[str | None, Query(max_length=40)] = None,
 ) -> dict[str, Any]:
     """FastAPI dependency: the request filters shared by list and export
-    (keyword arguments of ``db.list_requests``)."""
+    (keyword arguments of ``db.list_requests``, plus ``outdated``: the
+    failures of another version, see ``gui_queries.is_outdated``).
+    """
     start, end = _date_range(created_from, created_to)
-    return {
+    filters: dict[str, Any] = {
         "status": _statuses(status),
         "q": _query_text(q),
         "chat_id": chat_id,
         "provider": _providers(provider),
+        "site": _sites(site),
         "media_type": _media_types(media_type),
         "error_code": _error_codes(error_code),
         "chat_type": _chat_types(chat_type),
+        "processed_version": _versions(processed_version),
+        "backend": _backends(backend),
         "user_id": user_id,
         "created_from": start,
         "created_to": end,
     }
+    if outdated is not None:
+        filters["outdated"] = outdated
+    return filters
 
 
 RequestFilters = Annotated[dict[str, Any], Depends(request_filters)]
@@ -1173,16 +1232,20 @@ def requeue_requests(body: RequeueBody, principal: AdminPrincipal) -> dict[str, 
         if status not in db.REQUEUEABLE_STATUSES:
             raise HTTPException(400, "Questo stato non può essere rimesso in coda")
         start, end = _date_range(body.created_from, body.created_to)
-        rows = db.list_requests(
+        _total, rows = gui_queries.filtered_requests(
             FILTER_REQUEUE_LIMIT,
             0,
             status=status,
             chat_id=body.chat_id,
             q=_query_text(body.q),
             provider=_providers(body.provider),
+            site=_sites(body.site),
             media_type=_media_types(body.media_type),
             error_code=_error_codes(body.error_code),
             chat_type=_chat_types(body.chat_type),
+            processed_version=_versions(body.processed_version),
+            backend=_backends(body.backend),
+            outdated=body.outdated,
             created_from=start,
             created_to=end,
         )
@@ -1262,9 +1325,14 @@ def chat_detail(chat_id: DbIdPath) -> dict[str, Any]:
 def dashboard(
     hours: Annotated[int, Query(ge=1, le=720)] = 24,
     top: Annotated[int, Query(ge=1, le=50)] = 10,
+    tz: Annotated[str | None, Query(max_length=_TIME_ZONE_PARAM_MAX)] = None,
 ) -> dict[str, Any]:
-    """The Panoramica data for the last ``hours`` hours (and the window before)."""
-    return gui_queries.dashboard(hours=hours, top=top)
+    """The Panoramica data for the last ``hours`` hours (and the window before).
+
+    ``tz`` is the browser's IANA time zone ("Europe/Rome"): the daily buckets
+    of the longer windows are its days. Unknown zones fall back to UTC.
+    """
+    return gui_queries.dashboard(hours=hours, top=top, zone=gui_queries.time_zone(tz))
 
 
 @api.get("/api/rate_limits")
@@ -1306,6 +1374,9 @@ def unlimit_chat(
 def unlimit_all(
     request: Request, principal: AdminPrincipal, body: UnlimitAllBody | None = None
 ) -> dict[str, Any]:
+    """Reset the limits of every chat; ``unblocked`` counts the chats that
+    were blocked (``chats`` every chat whose window was reset)."""
+    unblocked = len(db.list_chat_limits(only_blocked=True))
     count = db.reset_all_chat_limits(actor=principal.actor)
     requeued = []
     if body is not None and body.requeue:
@@ -1313,9 +1384,13 @@ def unlimit_all(
             _state(request), chat_id=None, actor=principal.actor
         )
     logger.info(
-        "%s unlimited %d chat(s) (requeued %d)", principal.actor, count, len(requeued)
+        "%s unblocked %d chat(s) and reset the limits of %d (requeued %d)",
+        principal.actor,
+        unblocked,
+        count,
+        len(requeued),
     )
-    return {"ok": True, "chats": count, "requeued": requeued}
+    return {"ok": True, "chats": count, "unblocked": unblocked, "requeued": requeued}
 
 
 @api.get("/api/stats")
@@ -1376,13 +1451,14 @@ def _whole(seconds: float) -> float | int:
 
 @api.get("/api/config")
 def runtime_config(request: Request) -> dict[str, Any]:
-    """GUI settings, effective limits and this process's configuration."""
+    """GUI settings, effective limits, and the bot settings and warnings
+    (published by the bot, else this process's: ``settings_source``)."""
     state = _state(request)
     settings = state.settings
-    worker = gui_queries.load_worker()
+    status = db.get_worker_status()
+    worker = gui_queries.worker_summary(status)
     limits = gui_queries.effective_limits(worker)
-    summary = getattr(config, "summary", None)
-    validate = getattr(config, "validate", None)
+    bot_settings, warning_items = _bot_settings_and_warnings(state, status, worker)
     return {
         "version": __version__,
         "auth": {
@@ -1416,9 +1492,53 @@ def runtime_config(request: Request) -> dict[str, Any]:
         },
         "worker": worker,
         "limits": limits,
-        "settings": summary() if callable(summary) else {},
-        "warnings": [*settings.warnings, *(validate() if callable(validate) else [])],
+        "settings": bot_settings["values"],
+        "settings_source": bot_settings["source"],
+        "bot": worker.get("bot"),
+        "warnings": [item["text"] for item in warning_items],
+        "warning_items": warning_items,
     }
+
+
+PRIVACY_WARNING = (
+    "Modalità privacy attiva: nei gruppi il bot vede i link solo dove è"
+    " amministratore (disattivala con /setprivacy in @BotFather)."
+)
+
+
+def _bot_settings_and_warnings(
+    state: GuiState, status: Mapping[str, Any] | None, worker: Mapping[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """The bot settings and the warnings of Sistema.
+
+    The bot publishes its own ``config.summary()`` and warnings in the
+    heartbeat (``bot``): the GUI runs in another container, often without the
+    bot's cookies, proxy or webhook variables, so its own values would be
+    wrong. Without them (no heartbeat yet, an older bot) the GUI's values
+    are shown, marked as such. The GUI's own warnings (session secret,
+    OAuth) are always listed.
+    """
+    items = [
+        {"text": text, "source": "gui", "kind": "gui"}
+        for text in state.settings.warnings
+    ]
+    published = gui_queries.bot_config(status)
+    if published is not None:
+        values, bot_warnings = published
+        source = "bot"
+    else:
+        summary = getattr(config, "summary", None)
+        validate = getattr(config, "validate", None)
+        values = summary() if callable(summary) else {}
+        bot_warnings = list(validate() if callable(validate) else [])
+        source = "gui"
+    items.extend(
+        {"text": str(text), "source": source, "kind": "config"} for text in bot_warnings
+    )
+    bot = worker.get("bot") or {}
+    if bot.get("can_read_all_group_messages") is False:
+        items.append({"text": PRIVACY_WARNING, "source": "bot", "kind": "privacy"})
+    return {"values": values, "source": source}, items
 
 
 @api.post("/api/history/clear")
@@ -1681,9 +1801,12 @@ class GuiApp(FastAPI):
     headers too)."""
 
     def build_middleware_stack(self) -> ASGIApp:
-        return SecurityHeadersMiddleware(
-            super().build_middleware_stack(),
-            asset_version=self.state.gui.asset_version,
+        return StartupErrorMiddleware(
+            SecurityHeadersMiddleware(
+                super().build_middleware_stack(),
+                asset_version=self.state.gui.asset_version,
+            ),
+            state=self.state.gui,
         )
 
 
@@ -1760,11 +1883,25 @@ _LOG_FILTERS = {
 }
 
 
+UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+
+
 def _configure_logging() -> None:
+    """Our filters on uvicorn's loggers, and LOG_LEVEL above INFO for them
+    too (uvicorn sets them to INFO itself, whatever the root level): with
+    LOG_LEVEL=WARNING no access line is written for successful requests."""
     for name, log_filter in _LOG_FILTERS.items():
         uvicorn_logger = logging.getLogger(name)
         if log_filter not in uvicorn_logger.filters:
             uvicorn_logger.addFilter(log_filter)
+    level = logging.getLevelNamesMapping().get(
+        str(getattr(config, "LOG_LEVEL", "INFO")).upper(), logging.INFO
+    )
+    if level > logging.INFO:
+        for name in UVICORN_LOGGERS:
+            target = logging.getLogger(name)
+            if target.level < level:
+                target.setLevel(level)
     root = logging.getLogger()
     if not root.handlers:  # plain uvicorn: give our loggers a handler
         logging.basicConfig(
@@ -1773,20 +1910,121 @@ def _configure_logging() -> None:
         )
 
 
+BACKFILL_STOP_SECONDS = 10.0
+
+
+def backfill_sites(stop: threading.Event | None = None) -> int:
+    """Fill the site of the requests that have none (blocking; run in a thread).
+
+    Requests recorded before schema version 6 have ``site`` NULL; this
+    classifies them with ``providers.site_of``. Failures are logged, never
+    raised: the backfill is retried at the next start.
+    """
+    try:
+        from . import providers  # yt-dlp's extractor list: loaded only here
+
+        count = db.backfill_sites(
+            providers.site_of, should_stop=stop.is_set if stop else None
+        )
+    except Exception:
+        logger.warning("Cannot backfill the site of the requests", exc_info=True)
+        return 0
+    if count:
+        logger.info("Backfilled the site of %d requests", count)
+    return count
+
+
+class GuiStartupError(RuntimeError):
+    """The console cannot start; the message says why and what to check.
+
+    Logged as one ERROR line, without a traceback (see
+    :class:`StartupErrorMiddleware`)."""
+
+
+DB_PERMISSION_HINT = (
+    "la directory deve essere scrivibile dall'utente uid 1000 (controlla il"
+    " volume / fsGroup; su NFS imposta SQLITE_JOURNAL_MODE=delete)"
+)
+DB_LOCKED_HINT = (
+    "un altro processo tiene bloccato il database (un aggiornamento dello schema"
+    " ancora in corso?): riavvia la console tra poco"
+)
+
+
+def _database_startup_error(exc: sqlite3.Error | OSError) -> GuiStartupError:
+    path = db._db_path()
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        busy = code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    else:  # the message may quote the path, which may contain "locked"
+        busy = "locked" in str(exc).replace(path, "").lower()
+    hint = DB_LOCKED_HINT if busy else DB_PERMISSION_HINT
+    return GuiStartupError(
+        f"Impossibile aprire il database REQUESTS_DB={path} ({exc}): {hint}"
+    )
+
+
+def _fail_startup(state: GuiState, error: GuiStartupError) -> GuiStartupError:
+    logger.error("%s", error)
+    state.startup_error = str(error)
+    return error
+
+
+class StartupErrorMiddleware:
+    """A :class:`GuiStartupError` ends the startup with one ERROR line.
+
+    Starlette reports any lifespan error to the server with its traceback,
+    which uvicorn logs (three chained tracebacks for a database that cannot
+    be opened). Our own startup errors are already logged as one line
+    (:func:`_fail_startup`): the server gets an empty message instead, and
+    still exits with an error.
+    """
+
+    def __init__(self, app: ASGIApp, *, state: GuiState) -> None:
+        self.app = app
+        self.state = state
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "lifespan":
+            await self.app(scope, receive, send)
+            return
+
+        async def quiet_send(message: Message) -> None:
+            if (
+                message["type"] == "lifespan.startup.failed"
+                and self.state.startup_error is not None
+            ):
+                message = {"type": message["type"], "message": ""}
+            await send(message)
+
+        await self.app(scope, receive, quiet_send)
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     state: GuiState = app.state.gui
+    state.startup_error = None
     _configure_logging()
     for warning in state.settings.warnings:
         logger.warning("GUI configuration: %s", warning)
     if not state.settings.token_enabled and state.oauth_client is None:
-        raise RuntimeError(
-            "The admin GUI needs ADMIN_TOKEN or a complete OAuth configuration"
-            " (OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and OAUTH_SERVER_METADATA_URL"
-            " or OAUTH_AUTHORIZE_URL + OAUTH_TOKEN_URL)"
+        raise _fail_startup(
+            state,
+            GuiStartupError(
+                "The admin GUI needs ADMIN_TOKEN or a complete OAuth configuration"
+                " (OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET and OAUTH_SERVER_METADATA_URL"
+                " or OAUTH_AUTHORIZE_URL + OAUTH_TOKEN_URL)"
+            ),
         )
-    await db.aio(db.init_db)
+    try:
+        await db.aio(db.init_db)
+    except (sqlite3.OperationalError, OSError) as exc:  # OSError: makedirs
+        raise _fail_startup(state, _database_startup_error(exc)) from None
     await state.tailer.start()
+    # The site of requests recorded by older versions, in the background:
+    # the console is usable meanwhile (their site shows as unknown).
+    backfill_stop = threading.Event()
+    backfill = asyncio.create_task(asyncio.to_thread(backfill_sites, backfill_stop))
     logger.info(
         "Admin GUI v%s started (token login: %s, OAuth: %s)",
         __version__,
@@ -1796,6 +2034,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        backfill_stop.set()  # checked between batches
+        await asyncio.wait({backfill}, timeout=BACKFILL_STOP_SECONDS)
         await state.tailer.stop()
         state.hub.close_all()
 

@@ -6,6 +6,11 @@
  * Data: GET api/config (primary; also stored as 'runtimeConfig' so the
  * banner and the nav badge follow) and GET health (quiet: a database error
  * is shown in the Stato card, not as a view error).
+ *
+ * The bot settings and their warnings are the ones the bot published in its
+ * heartbeat (settings_source 'bot'): the console runs in another container,
+ * without the bot's cookies, proxy or webhook variables. Until the bot has
+ * published them, the console's own values are shown, marked as such.
  */
 import { runAction } from '../core/actions.js'
 import * as api from '../core/api.js'
@@ -14,7 +19,7 @@ import { confirmDialog } from '../core/dialog.js'
 import { emptyState, errorState, h, icon, loadStylesheet, timeEl } from '../core/dom.js'
 import { switchField } from '../core/filters.js'
 import { fmtNumber, fmtRateLimit, fmtSetting, fmtWindow } from '../core/format.js'
-import { LIMIT_SOURCE, SETTINGS, WORKER_STATE } from '../core/labels.js'
+import { LIMIT_SOURCE, SETTINGS, SETTINGS_SOURCE, WORKER_STATE } from '../core/labels.js'
 import { pageSizeSelect } from '../core/pager.js'
 import * as store from '../core/state.js'
 import { getPref, getPreference, getPrivacy, setPref, setPreference, setPrivacy } from '../core/theme.js'
@@ -160,8 +165,9 @@ export default function createView (ctx) {
   const warningsCard = card('Avvisi', { icon: 'exclamation-triangle' }, warningsBody)
   const accessCard = card('Accesso', { icon: 'shield-lock' }, accessBody)
   const limitsCard = card('Limiti effettivi', { icon: 'speedometer' }, limitsBody)
+  const settingsNote = h('p', { class: 'smr-system-note text-body-secondary', data: { field: 'settings-source' } })
   const settingsCard = card('Impostazioni del bot', { icon: 'sliders', class: 'smr-system-wide' },
-    h('p', { class: 'smr-system-note text-body-secondary', text: 'Lette dalla configurazione di questo processo (le stesse variabili del bot).' }),
+    settingsNote,
     settingsBody)
 
   // --------------------------------------------------------- preferences
@@ -261,19 +267,32 @@ export default function createView (ctx) {
     ]))
   }
 
+  /** [{ text, source: 'gui' | 'bot', kind }] (older consoles: warnings only). */
+  function warningItems () {
+    if (Array.isArray(config.warning_items)) return config.warning_items.filter((item) => item && item.text)
+    const source = config.settings_source === 'bot' ? 'bot' : 'gui'
+    return (Array.isArray(config.warnings) ? config.warnings : []).map((text) => ({ text: String(text), source, kind: 'config' }))
+  }
+
+  function sourceBadge (item) {
+    if (item.kind === 'gui') return toneBadge('console', 'secondary', 'window')
+    return item.source === 'bot' ? toneBadge('dal bot', 'info', 'robot') : toneBadge('valori della GUI', 'secondary', 'window')
+  }
+
   function renderWarnings () {
     const auth = config.auth || {}
-    const list = [...(Array.isArray(config.warnings) ? config.warnings : [])]
-    if (auth.secret_key_ephemeral) list.push(EPHEMERAL_TEXT)
+    const list = warningItems()
+    if (auth.secret_key_ephemeral) list.push({ text: EPHEMERAL_TEXT, source: 'gui', kind: 'gui' })
     if (!list.length) {
       warningsBody.replaceChildren(emptyState({ icon: 'check2-circle', title: 'Nessun avviso' }))
       return
     }
     warningsBody.replaceChildren(
       h('p', { class: 'smr-system-note text-body-secondary', text: plural(list.length, 'avviso di configurazione', 'avvisi di configurazione') }),
-      h('ul', { class: 'smr-system-warnings' }, ...list.map((text) => h('li', { class: 'tone-warning' },
-        icon('exclamation-triangle'),
-        h('span', { text: String(text) })))))
+      h('ul', { class: 'smr-system-warnings' }, ...list.map((item) => h('li', { class: 'tone-warning', data: { kind: item.kind || 'config', source: item.source || 'gui' } },
+        icon(item.kind === 'privacy' ? 'eye-slash' : 'exclamation-triangle'),
+        h('span', { class: 'smr-system-warning-text', text: String(item.text) }),
+        sourceBadge(item)))))
   }
 
   function renderAccess () {
@@ -315,6 +334,15 @@ export default function createView (ctx) {
   }
 
   function renderSettings () {
+    const source = config.settings_source === 'bot' ? 'bot' : 'gui'
+    const bot = config.bot || {}
+    settingsNote.replaceChildren(
+      toneBadge(source === 'bot' ? 'Dal bot' : 'Dalla console', source === 'bot' ? 'info' : 'warning', source === 'bot' ? 'robot' : 'window'),
+      ' ',
+      source === 'bot'
+        ? 'Pubblicate dal bot' + (bot.username ? ' (@' + bot.username + ')' : '') + ' con il suo ultimo segnale: sono quelle che usa davvero.'
+        : SETTINGS_SOURCE.gui + ': le variabili del bot (cookie, proxy, webhook) possono essere diverse da quelle della console.')
+    settingsNote.dataset.source = source
     const settings = config.settings && typeof config.settings === 'object' ? config.settings : {}
     const known = Object.keys(SETTINGS).filter((key) => Object.prototype.hasOwnProperty.call(settings, key))
     const unknown = Object.keys(settings).filter((key) => !Object.prototype.hasOwnProperty.call(SETTINGS, key)).sort()

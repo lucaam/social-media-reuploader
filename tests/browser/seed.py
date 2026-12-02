@@ -20,16 +20,24 @@ Requests (``Seed.requests``: role -> id; ``Seed.by_status``: status -> ids;
 * ``processing`` x1 (``processing``, GROUP, instagram): the worker heartbeat
   reports it at stage ``downloading``;
 * ``sending`` x1 (``sending``, PRIVATE, youtube);
-* ``done`` x30 (``done_0`` .. ``done_29``, ``done_0`` the newest): providers
-  cycle instagram, tiktok, youtube, reddit, None; media types cycle video,
-  audio, photo, album, None; sizes and durations spread so that p50 != p95;
+* ``done`` x30 (``done_0`` .. ``done_29``, ``done_0`` the newest): sites
+  cycle instagram, tiktok, youtube, reddit and a *legacy* row, each site with
+  two extractor keys in turn (``SITE_KEYS``: Instagram / InstagramStory,
+  TikTok / TikTokVM, Youtube / YoutubeClip, Reddit); the legacy rows
+  (``done_4``, ``done_9``, ...) have provider and site NULL like the rows of
+  versions before v0.9.0 and the URLs of ``LEGACY_URLS`` (a vm.tiktok.com
+  link, a non-URL, youtu.be, an Instagram share link, example.org, fb.watch);
+  media types cycle video, audio, photo, album, None (the legacy rows: done
+  without a media type, the "historical" bucket); sizes and durations spread
+  so that p50 != p95;
   ``done_0`` .. ``done_9`` were created in the last 24 hours, the others up to
   10 days ago. Special rows: ``done_csv`` (= ``done_3``) has the URL
   ``https://example.com/=cmd`` (CSV formula neutralisation), ``done_xss``
   (= ``done_4``) has the description ``<img src=x onerror=alert(1)>``,
   ``related_a`` (= ``done_5``) shares its normalized URL with
   ``related_b`` (a ``duplicate`` row), both in GROUP;
-* ``failed`` x18: ``failed_<code>`` for each of the 18 error codes that are
+* ``failed`` x18 (sites as the done rows; ``failed_invalid_request`` has
+  no provider): ``failed_<code>`` for each of the 18 error codes that are
   not refusals (failed, unsupported, blocked, auth_required, unavailable,
   geo_blocked, live, too_long, too_large, no_media, timeout,
   conversion_failed, conversion_timeout, interrupted,
@@ -46,7 +54,20 @@ Requests (``Seed.requests``: role -> id; ``Seed.by_status``: status -> ids;
   ``gui:token`` with ``db.cancel_requests`` (one ``queue_cleared`` event with
   ``"selection": true``);
 * ``aborted`` x1 (``aborted``, code interrupted); ``pending`` x1
-  (``pending``, the legacy status).
+  (``pending``, the legacy status); both without provider and site.
+
+Every row with a provider gets the site the bot stores
+(``providers.site_of``); the rows without one are left NULL and then filled
+by ``db.backfill_sites`` (what the bot and the console do at startup), so
+``done_9`` and ``failed_invalid_request`` are "not recognised" ("") and the
+others get the site of their URL (``Seed.backfilled`` rows in total).
+
+Backends (``db.set_backend``, the method that served the request): the done
+rows with a provider get ``SITE_BACKENDS`` of their site in turn (TikTok
+alternates tiktok_player / yt-dlp, Instagram yt-dlp / instagram_page, the
+others yt-dlp), ``failed_geo_blocked`` (Instagram) instagram_embed; the legacy
+rows and the other failures have none. Every request was created and
+processed by this version (``created_version`` / ``processed_version``).
 
 Every transition left its ``request_events`` history; ``done_0`` also has
 an extra ``request_events`` row ``note``.
@@ -75,14 +96,34 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from src import __version__, db
+from src import __version__, db, providers
 
 PRIVATE = 111
 GROUP = -1001
 CHANNEL = -1002
 CHAT_TYPES = {PRIVATE: "private", GROUP: "group", CHANNEL: "channel"}
-PROVIDERS = ("instagram", "tiktok", "youtube", "reddit", None)
+# extractor keys of one site, used in turn; None = a legacy row (no provider)
+SITE_KEYS: tuple[tuple[str, ...] | None, ...] = (
+    ("Instagram", "InstagramStory"),
+    ("TikTok", "TikTokVM"),
+    ("Youtube", "YoutubeClip"),
+    ("Reddit",),
+    None,
+)
+LEGACY_URLS = (
+    "https://vm.tiktok.com/ZMseed{n}/",
+    "link-non-valido-{n}",
+    "https://youtu.be/seedLegacy{n}",
+    "https://www.instagram.com/share/reel/seed{n}/",
+    "https://example.org/site/{n}",
+    "https://fb.watch/seed{n}/",
+)
 MEDIA_TYPES = ("video", "audio", "photo", "album", None)
+# backends of the done rows, by site, in turn (fallback contract)
+SITE_BACKENDS: dict[str, tuple[str, ...]] = {
+    "tiktok": ("tiktok_player", "yt-dlp"),
+    "instagram": ("yt-dlp", "instagram_page"),
+}
 FAILED_CODES = (
     "failed",
     "unsupported",
@@ -122,6 +163,7 @@ class Seed:
     users: dict[str, int]
     sessions: dict[str, int]
     worker: dict[str, Any] = field(default_factory=dict)
+    backfilled: int = 0
 
 
 def _iso(moment: datetime) -> str:
@@ -154,6 +196,17 @@ def _place(
         )
 
 
+def _key(n: int) -> str | None:
+    """Extractor key of the n-th done/failed row (None: a legacy row)."""
+    keys = SITE_KEYS[n % len(SITE_KEYS)]
+    return None if keys is None else keys[(n // len(SITE_KEYS)) % len(keys)]
+
+
+def _site(provider: str | None, url: str) -> str | None:
+    """The site the bot stores with a request (None for the legacy rows)."""
+    return providers.site_of(provider, url) if provider else None
+
+
 def seed_database(now: datetime | None = None) -> Seed:
     """Fill the (initialised, empty) database; see the module docstring."""
     current = (now or datetime.now(UTC)).astimezone(UTC)
@@ -170,7 +223,8 @@ def seed_database(now: datetime | None = None) -> Seed:
         db.create_request(
             CHANNEL,
             f"https://www.tiktok.com/@seed/video/{n}",
-            provider="tiktok",
+            provider="TikTok",
+            site="tiktok",
             chat_type="channel",
             user_id=7001,
         )
@@ -186,8 +240,11 @@ def seed_database(now: datetime | None = None) -> Seed:
     # done x30
     for n in range(30):
         chat = (PRIVATE, GROUP, CHANNEL)[n % 3]
-        provider = PROVIDERS[n % 5]
-        url = f"https://example.org/{provider or 'site'}/{n}"
+        provider = _key(n)
+        if provider is None:
+            url = LEGACY_URLS[(n // 5) % len(LEGACY_URLS)].format(n=n)
+        else:
+            url = f"https://example.org/{provider.lower()}/{n}"
         normalized = url
         description = f"Contenuto di prova {n}"
         if n == 3:
@@ -199,13 +256,14 @@ def seed_database(now: datetime | None = None) -> Seed:
                 GROUP,
                 RELATED_URL,
                 RELATED_URL,
-                "instagram",
+                "Instagram",
             )
         request_id = db.create_request(
             chat,
             url,
             normalized_url=normalized,
             provider=provider,
+            site=_site(provider, url),
             chat_type=CHAT_TYPES[chat],
             user_id=5000 + n,
             description=description,
@@ -217,11 +275,14 @@ def seed_database(now: datetime | None = None) -> Seed:
         assert db.mark_done(
             request_id,
             sent_message_id=900 + n,
-            media_type=MEDIA_TYPES[n % 5],
+            media_type=None if provider is None else MEDIA_TYPES[n % 5],
             original_size=original,
             final_size=final,
             compressed=final < original,
         )
+        if provider is not None:
+            backends = SITE_BACKENDS.get(_site(provider, url) or "", ("yt-dlp",))
+            assert db.set_backend(request_id, backends[(n // 5) % len(backends)])
         hours = 1 + n * 2 if n < 10 else 24 + (n - 9) * 10
         duration = (3, 6, 9, 14, 20, 28, 41, 65, 130, 420)[n % 10]
         _place(request_id, current - timedelta(hours=hours), duration=duration)
@@ -234,13 +295,14 @@ def seed_database(now: datetime | None = None) -> Seed:
     # failed x18 (one per error code that is not a refusal)
     for n, code in enumerate(FAILED_CODES):
         chat = (GROUP, PRIVATE, CHANNEL)[n % 3]
-        provider = PROVIDERS[n % 5]
+        provider = None if code == "invalid_request" else _key(n)
         url = JS_URL if code == "invalid_request" else f"https://example.net/f/{code}"
         request_id = db.create_request(
             chat,
             url,
             normalized_url=None if code == "invalid_request" else url,
             provider=provider,
+            site=_site(provider, url),
             chat_type=CHAT_TYPES[chat],
             user_id=6000 + n,
         )
@@ -248,8 +310,10 @@ def seed_database(now: datetime | None = None) -> Seed:
         assert db.mark_failed(
             request_id,
             error_code=code,
-            error_message=f"ERROR: [{provider or 'generic'}] {code}: dettagli tecnici",
+            error_message=f"ERROR: [{(provider or 'generic').lower()}] {code}: dettagli tecnici",
         )
+        if code == "geo_blocked":  # an Instagram failure
+            assert db.set_backend(request_id, "instagram_embed")
         if code == "timeout":  # requeued by an admin, then failed again
             assert db.requeue_requests([request_id], actor="gui:token") == [request_id]
             assert db.claim_request(request_id)
@@ -270,7 +334,8 @@ def seed_database(now: datetime | None = None) -> Seed:
             url,
             status="rate_limited",
             normalized_url=url,
-            provider="youtube",
+            provider="Youtube",
+            site="youtube",
             chat_type="group",
             user_id=7100 + n,
             error_code=code,
@@ -286,7 +351,8 @@ def seed_database(now: datetime | None = None) -> Seed:
             url,
             status="duplicate",
             normalized_url=url,
-            provider="instagram" if n == 0 else "reddit",
+            provider="Instagram" if n == 0 else "Reddit",
+            site="instagram" if n == 0 else "reddit",
             chat_type=CHAT_TYPES[chat],
             user_id=7200 + n,
             error_code="duplicate",
@@ -315,7 +381,8 @@ def seed_database(now: datetime | None = None) -> Seed:
     processing = db.create_request(
         GROUP,
         "https://www.instagram.com/reel/processing/",
-        provider="instagram",
+        provider="Instagram",
+        site="instagram",
         chat_type="group",
         user_id=8001,
     )
@@ -329,7 +396,8 @@ def seed_database(now: datetime | None = None) -> Seed:
     sending = db.create_request(
         PRIVATE,
         "https://youtu.be/sending",
-        provider="youtube",
+        provider="Youtube",
+        site="youtube",
         chat_type="private",
         user_id=8002,
     )
@@ -346,7 +414,8 @@ def seed_database(now: datetime | None = None) -> Seed:
         request_id = db.create_request(
             chat,
             f"https://www.tiktok.com/@seed/video/q{minutes}",
-            provider="tiktok",
+            provider="TikTokVM" if minutes == 5 else "TikTok",
+            site="tiktok",
             chat_type=CHAT_TYPES[chat],
             user_id=8100 + minutes,
         )
@@ -355,13 +424,17 @@ def seed_database(now: datetime | None = None) -> Seed:
     deferred = db.create_request(
         GROUP,
         "https://www.youtube.com/watch?v=deferred",
-        provider="youtube",
+        provider="Youtube",
+        site="youtube",
         chat_type="group",
         user_id=8200,
         not_before=_iso(current + timedelta(minutes=20)),
     )
     _place(deferred, current - timedelta(minutes=1))
     remember("deferred", deferred, "queued")
+
+    # the legacy rows get their site as at the startup of the bot / console
+    backfilled = db.backfill_sites(providers.site_of)
 
     # the group is blocked by the rate limiter
     db.set_chat_blocked_until(GROUP, _iso(current + timedelta(minutes=30)))
@@ -437,4 +510,5 @@ def seed_database(now: datetime | None = None) -> Seed:
         users=users,
         sessions=sessions,
         worker=worker,
+        backfilled=backfilled,
     )

@@ -1,0 +1,95 @@
+{
+ "extra": {
+  "fatal_item_ids": [],
+  "logid": "20261202000000FIXTURE",
+  "now": 1796200000000
+ },
+ "log_pb": {
+  "impr_id": "20261202000000FIXTURE"
+ },
+ "results": [
+  {
+   "code": "ok",
+   "id": 7553302113757990166,
+   "id_str": "7553302113757990166"
+  }
+ ],
+ "status_code": 0,
+ "status_msg": "",
+ "items": [
+  {
+   "author_info": {
+    "avatar_url_list": [
+     "https://p16-common-sign.tiktokcdn-eu.com/fxfa74e054546b/fx2ac45545d319~fx8d016b0082c3:100:100.jpeg?sig=fixture"
+    ],
+    "nickname": "Example Creator",
+    "secret_id": "MS4wLjABAAAAfixture",
+    "unique_id": "example_creator"
+   },
+   "aweme_type": 150,
+   "brand_organic_type": 0,
+   "desc": "",
+   "id": 7553302113757990166,
+   "id_str": "7553302113757990166",
+   "image_post_info": {
+    "cover": {
+     "display_image": {
+      "height": 824,
+      "url_list": [
+       "https://p16-common-sign.tiktokcdn-eu.com/fxb77cc31334bb/fx76d94c01324c~fxec9399ced65c.jpeg?sig=fixture",
+       "https://p19-common-sign.tiktokcdn-eu.com/fxb77cc31334bb/fx76d94c01324c~fxec9399ced65c.jpeg?sig=fixture"
+      ],
+      "width": 1290
+     }
+    },
+    "images": [
+     {
+      "display_image": {
+       "height": 824,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fxb77cc31334bb/fx76d94c01324c~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fxb77cc31334bb/fx76d94c01324c~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1290
+      }
+     },
+     {
+      "display_image": {
+       "height": 2470,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fxb77cc31334bb/fxc267f86b9b11~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fxb77cc31334bb/fxc267f86b9b11~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1440
+      }
+     }
+    ]
+   },
+   "is_ec_video": 0,
+   "location_created": "GB",
+   "marker_info": {
+    "is_ads": false
+   },
+   "music_info": {
+    "author": "example_artist",
+    "id": 7547211051650157329,
+    "id_str": "7547211051650157329",
+    "title": "suono originale"
+   },
+   "other_info": {
+    "is_tiktok_story": false
+   },
+   "region": "GB",
+   "statistics_info": {
+    "comment_count": 1,
+    "digg_count": 2,
+    "share_count": 3
+   },
+   "video_info": {
+    "url_list": [
+     "https://v45.tiktokcdn-eu.com/fx373f34638935/6b1156c0/video/tos/alisg/fx0016b16d6603/fx154570490c55/?mime_type=audio_mpeg&sig=fixture"
+    ]
+   }
+  }
+ ]
+}

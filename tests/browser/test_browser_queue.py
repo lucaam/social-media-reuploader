@@ -47,6 +47,30 @@ def toast(page):
     return page.locator("#toasts .smr-toast-body").last
 
 
+# ERROR codes whose action is 'none' (labels.js): a retry cannot fix them,
+# so "Rimetti in coda queste N" leaves them out (CONSOLE-13)
+HOPELESS_CODES = frozenset(
+    {
+        "unsupported",
+        "unavailable",
+        "no_media",
+        "forbidden",
+        "invalid_request",
+        "duplicate",
+    }
+)
+
+
+def worth_retrying(rows) -> list[int]:
+    """The ids "Rimetti in coda queste N" sends (views/queue.js retryWorth)."""
+    return [
+        row["id"]
+        for row in rows
+        if row["requeueable"]
+        and (row["error_code"] not in HOPELESS_CODES or row["outdated"])
+    ]
+
+
 def worker_with_stage(seed, stage: str) -> dict:
     payload = dict(seed.worker)
     payload["running"] = [dict(item, stage=stage) for item in seed.worker["running"]]
@@ -110,10 +134,13 @@ def test_queue_renders_the_seed(themed_console, api):
     expect(section(view, "deferred").locator(".smr-count")).to_have_text("1")
 
     # retryable: the newest 20 failed or rate-limited rows, an honest button
+    # (the failures a retry cannot fix are left out)
     retry = section(view, "retryable")
     expect(retry.locator("tbody tr[data-key]")).to_have_count(20)
+    worth = worth_retrying(api.get("/api/queue").json()["retryable"])
+    assert 0 < len(worth) < 20
     expect(retry.locator("[data-action=requeue-shown]")).to_have_text(
-        "Rimetti in coda queste 20…"
+        f"Rimetti in coda queste {len(worth)}…"
     )
     expect(retry.get_by_role("link", name="Vedi tutte le fallite")).to_have_attribute(
         "href", "#/requests?status=failed"
@@ -426,9 +453,9 @@ def test_requeue_one_row_and_the_rows_shown(console, api):
     assert status_of(api, target) == "queued"
     expect(row(view, "retryable", target)).to_have_count(0)
     expect(row(view, "queued", target)).to_have_count(1)
-    # 22 retryable rows are left: the newest 20 are shown, the button says so
+    # 22 retryable rows are left: the newest 20 are shown, the button counts
+    # the ones worth retrying
     header = retry.locator("[data-action=requeue-shown]")
-    expect(header).to_have_text("Rimetti in coda queste 20…")
     shown = [
         int(key)
         for key in retry.locator("tbody tr[data-key]").evaluate_all(
@@ -436,10 +463,14 @@ def test_requeue_one_row_and_the_rows_shown(console, api):
         )
     ]
     assert len(shown) == 20
+    rows = api.get("/api/queue").json()["retryable"]
+    assert [row["id"] for row in rows] == shown
+    worth = worth_retrying(rows)
+    expect(header).to_have_text(f"Rimetti in coda queste {len(worth)}…")
 
     header.click()
     expect(dialog(page).locator(".smr-dialog-title")).to_have_text(
-        "Rimettere in coda queste 20 richieste?"
+        f"Rimettere in coda queste {len(worth)} richieste?"
     )
     footer = dialog(page).locator(".smr-dialog-footer > button")
     expect(footer).to_have_text(["Annulla", "Rimetti in coda"])
@@ -448,11 +479,12 @@ def test_requeue_one_row_and_the_rows_shown(console, api):
 
     header.click()
     footer.last.click()
-    expect(toast(page)).to_have_text("20 richieste rimesse in coda")
-    assert all(status_of(api, request_id) == "queued" for request_id in shown)
-    # the two oldest failures are left
-    expect(retry.locator("tbody tr[data-key]")).to_have_count(2)
-    expect(header).to_have_text("Rimetti in coda queste 2…")
+    expect(toast(page)).to_have_text(f"{len(worth)} richieste rimesse in coda")
+    assert all(status_of(api, request_id) == "queued" for request_id in worth)
+    left = [request_id for request_id in shown if request_id not in worth]
+    assert all(status_of(api, request_id) != "queued" for request_id in left)
+    # the ones left out, and the two oldest failures, are still there
+    expect(retry.locator("tbody tr[data-key]")).to_have_count(len(left) + 2)
 
 
 @pytest.mark.parametrize("gui_server_options", [{"seed": False}], indirect=True)

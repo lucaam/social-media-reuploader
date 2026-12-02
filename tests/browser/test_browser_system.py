@@ -131,7 +131,10 @@ def test_an_ephemeral_secret_key_is_a_warning(console):
     page = console.page
     console.open("#/system", "system")
     warnings = page.locator("#view-system .smr-system-warnings > li")
-    expect(warnings.last).to_have_text(EPHEMERAL)
+    expect(warnings.last.locator(".smr-system-warning-text")).to_have_text(EPHEMERAL)
+    # a warning about the console itself, not about the bot
+    expect(warnings.last).to_have_attribute("data-kind", "gui")
+    expect(warnings.last.locator(".smr-badge")).to_have_text("console")
     server = page.evaluate(
         "() => fetch('api/config').then((r) => r.json()).then((c) => c.warnings.length)"
     )

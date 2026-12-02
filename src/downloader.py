@@ -28,6 +28,9 @@ Design notes
 * The info JSON from the extraction is saved in the workdir and every
   download uses it with ``--load-info-json`` (no second extraction). It may
   contain cookies: the workdir must stay private and the JSON is never logged.
+* TikTok and Instagram links yt-dlp cannot serve without cookies go to the
+  cookie-less fallback (:mod:`src.fallback`); its yt-dlp-shaped dict is saved
+  in ``<workdir>/fallback/`` and downloaded by yt-dlp the same way.
 """
 
 from __future__ import annotations
@@ -103,6 +106,11 @@ class DownloadError(Exception):
 
     code: ClassVar[str] = "failed"
     default_retryable: ClassVar[bool] = False
+    #: Minimum seconds before a retry (the pipeline's backoff is at least this).
+    retry_after: float | None = None
+    #: What decided an extraction failure (:func:`fetch_info`): "yt-dlp" or a
+    #: src.fallback backend name; None for failures after the extraction.
+    backend: str | None = None
 
     def __init__(
         self,
@@ -377,6 +385,19 @@ _RULES: tuple[tuple[type[DownloadError], bool, tuple[str, ...]], ...] = (
     ),
 )
 
+# Instagram's "Requested content is not available, rate-limit reached or login
+# required": without cookies it is often a temporary throttle of the bot's IP,
+# so it is retried (with a long wait) before failing as auth_required.
+_THROTTLE_OR_LOGIN_NEEDLES = (
+    "rate-limit reached or login required",
+    "rate limit reached or login required",
+)
+THROTTLE_RETRY_SECONDS = 300.0
+# "Unsupported URL: <url>" / "No suitable extractor found for URL <url>".
+_UNSUPPORTED_URL_RE = re.compile(
+    r"(?i)(?:unsupported url|no suitable extractor found for url)[:\s]+(\S+)"
+)
+
 _BOILERPLATE_RE = re.compile(
     r"[;.]?\s*(please report this issue on|confirm you are on the latest version).*$",
     re.IGNORECASE,
@@ -427,6 +448,50 @@ def classify_message(message: str) -> tuple[type[DownloadError], bool]:
     return DownloadError, False
 
 
+def _url_key(url: str) -> tuple[str, str] | None:
+    """``(host without www., path without trailing /)`` of an http(s) URL."""
+    try:
+        parts = urlsplit(url.strip().strip("'\"<>.,;"))
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not host:
+        return None
+    return host.removeprefix("www."), parts.path.rstrip("/")
+
+
+def _redirected_elsewhere(message: str, url: str | None) -> bool:
+    """yt-dlp's "unsupported URL" names another page than the request's.
+
+    A share link (``vm.tiktok.com/...``) that expired or points nowhere
+    redirects to a page without media (the site's home page): the link is
+    supported, its content is not available.
+    """
+    if not url:
+        return False
+    match = _UNSUPPORTED_URL_RE.search(message)
+    if match is None:
+        return False
+    named, requested = _url_key(match.group(1)), _url_key(url)
+    return named is not None and requested is not None and named != requested
+
+
+def _content_error(
+    message: str, cls: type[DownloadError], retryable: bool, tail: str, url: str | None
+) -> DownloadError:
+    """The error of one decisive message, with the special cases applied."""
+    text = _normalize(message)
+    if cls is UnsupportedUrl and _redirected_elsewhere(message, url):
+        return ContentUnavailable(
+            f"the link leads to a page without media ({message})", stderr_tail=tail
+        )
+    if cls is AuthRequired and any(n in text for n in _THROTTLE_OR_LOGIN_NEEDLES):
+        error = AuthRequired(message, retryable=True, stderr_tail=tail)
+        error.retry_after = THROTTLE_RETRY_SECONDS
+        return error
+    return cls(message, retryable=retryable, stderr_tail=tail)
+
+
 def _js_runtime_warning(stderr: str) -> str | None:
     """yt-dlp's warning about a missing or broken JavaScript runtime, if any."""
     for line in _stderr_lines(stderr):
@@ -442,6 +507,7 @@ def classify_ytdlp_error(
     *,
     stdout: str | None = None,
     returncode: int | None = None,
+    url: str | None = None,
 ) -> DownloadError:
     """Build the typed error for a failed yt-dlp run.
 
@@ -450,6 +516,12 @@ def classify_ytdlp_error(
     formats after a JavaScript runtime warning are a (local) configuration
     error, not :class:`NoMedia`. ``stdout`` is checked for yt-dlp's
     (non-error) "File is larger than max-filesize" notice.
+
+    ``url`` is the requested link: an "unsupported URL" error about another
+    page (a share link that redirected to a page without media) is
+    :class:`ContentUnavailable`. Instagram's "rate-limit reached or login
+    required" is a retryable :class:`AuthRequired` with ``retry_after``
+    :data:`THROTTLE_RETRY_SECONDS` (the last attempt fails as auth_required).
     """
     tail = (stderr or "")[-STDERR_TAIL_CHARS:]
     if stdout:
@@ -468,7 +540,7 @@ def classify_ytdlp_error(
                     f"{message} (yt-dlp warned: {warning})", stderr_tail=tail
                 )
         if cls is not DownloadError or retryable:
-            return cls(message, retryable=retryable, stderr_tail=tail)
+            return _content_error(message, cls, retryable, tail, url)
     if messages:
         return DownloadError(messages[-1], stderr_tail=tail)
     lines = [
@@ -478,7 +550,7 @@ def classify_ytdlp_error(
     ]
     if lines:
         cls, retryable = classify_message(lines[-1])
-        return cls(lines[-1], retryable=retryable, stderr_tail=tail)
+        return _content_error(lines[-1], cls, retryable, tail, url)
     status = "unknown" if returncode is None else str(returncode)
     return DownloadError(f"yt-dlp exited with status {status}", stderr_tail=tail)
 
@@ -764,6 +836,105 @@ def build_format_spec(budget: int, max_download: int, max_side: int = 1280) -> s
     return "/".join(tiers)
 
 
+# A merged H.264 + AAC pick may carry a low-bitrate audio track only because
+# the per-format size filters of the -f selector split the budget in fixed
+# shares (at a 0.95 video share, 5% of 50 MB is too little for 128 kbps AAC
+# on anything longer than ~2.5 minutes). After the selection the audio is
+# upgraded to the best AAC track of the same language whose size, added to
+# the SAME video, still fits the budget (see _upgrade_audio).
+_UPGRADE_AUDIO_EXTS = frozenset({"m4a", "mp4"})
+
+
+def _audio_rate(fmt: dict[str, Any]) -> float:
+    return _as_float(fmt.get("abr")) or _as_float(fmt.get("tbr")) or 0.0
+
+
+def _upgrade_budget() -> int:
+    return min(
+        selection_budget(_int_setting("TELEGRAM_MAX_FILE_SIZE")),
+        selection_budget(_int_setting("MAX_DOWNLOAD_BYTES")),
+    )
+
+
+def _better_audio(fmt: Any, audio: dict[str, Any], room: int) -> bool:
+    """``fmt`` is an AAC track like ``audio`` (same language, preference and
+    protocol) with a higher bitrate and a known size of at most ``room``."""
+    if not isinstance(fmt, dict) or not fmt.get("format_id"):
+        return False
+    if fmt.get("format_id") == audio.get("format_id"):
+        return False
+    if _has_video(fmt) is not False or _has_audio(fmt) is not True:
+        return False
+    if not _DIRECT_AUDIO_RE.match(str(fmt.get("acodec") or "")):
+        return False
+    if str(fmt.get("ext") or "").lower() not in _UPGRADE_AUDIO_EXTS:
+        return False
+    for key in ("protocol", "language", "language_preference"):
+        if fmt.get(key) != audio.get(key):
+            return False
+    size = _format_size(fmt)
+    return size is not None and size <= room and _audio_rate(fmt) > _audio_rate(audio)
+
+
+def _upgrade_audio(entry: Any) -> Any:
+    """``entry`` with a better audio track for its selected video, if one fits.
+
+    Only for the Telegram-ready merges of the default selector (H.264 video +
+    AAC/MP3 audio, ``YTDLP_FORMAT`` unset): the candidates are the entry's
+    AAC (``mp4a``/``aac``) audio-only formats in M4A/MP4 with the language,
+    language preference and protocol of the selected audio, a higher bitrate
+    and a known size such that video + audio <= the selection budget. The
+    highest bitrate wins (DRC variants last). Returns ``entry`` unchanged, or
+    a copy with the new ``format_id`` / ``requested_formats``: the download
+    pins that ``format_id``, so yt-dlp downloads the same pair.
+    """
+    if not isinstance(entry, dict) or setting("YTDLP_FORMAT", ""):
+        return entry
+    requested = entry.get("requested_formats")
+    if not isinstance(requested, list) or len(requested) != 2:
+        return entry
+    video, audio = requested
+    if not isinstance(video, dict) or not isinstance(audio, dict):
+        return entry
+    if _has_video(video) is not True or _has_video(audio) is not False:
+        return entry
+    if not _H264_RE.match(str(video.get("vcodec") or "")):
+        return entry
+    if not _DIRECT_AUDIO_RE.match(str(audio.get("acodec") or "")):
+        return entry
+    video_size, audio_size = _format_size(video), _format_size(audio)
+    if video_size is None or audio_size is None or not video.get("format_id"):
+        return entry
+    room = _upgrade_budget() - video_size
+    candidates = [
+        fmt for fmt in entry.get("formats") or [] if _better_audio(fmt, audio, room)
+    ]
+    if not candidates:
+        return entry
+
+    def rank(fmt: dict[str, Any]) -> tuple[float, bool]:
+        label = f"{fmt.get('format_id')} {fmt.get('format_note') or ''}".lower()
+        return _audio_rate(fmt), "drc" not in label
+
+    best = max(candidates, key=rank)
+    best_size = int(_format_size(best) or 0)
+    upgraded = {
+        **entry,
+        "format_id": f"{video['format_id']}+{best['format_id']}",
+        "requested_formats": [video, best],
+        "acodec": best.get("acodec"),
+    }
+    for key in ("abr", "asr", "audio_channels"):
+        if best.get(key) is not None:
+            upgraded[key] = best[key]
+    if isinstance(video.get("format"), str) and isinstance(best.get("format"), str):
+        upgraded["format"] = f"{video['format']}+{best['format']}"
+    for key in ("filesize", "filesize_approx"):
+        if entry.get(key) is not None:
+            upgraded[key] = video_size + best_size
+    return upgraded
+
+
 def format_spec() -> str:
     """The effective ``-f`` value (``config.YTDLP_FORMAT`` overrides it)."""
     custom = setting("YTDLP_FORMAT", "")
@@ -958,6 +1129,15 @@ def _cookies_source() -> str | None:
     return str(path) if path else None
 
 
+def cookies_configured() -> bool:
+    """Whether yt-dlp runs with an account: a readable cookies file
+    (``YTDLP_COOKIES_PATH``) or ``YTDLP_COOKIES_FROM_BROWSER``."""
+    if setting("YTDLP_COOKIES_FROM_BROWSER", ""):
+        return True
+    source = _cookies_source()
+    return bool(source) and os.path.isfile(source) and os.access(source, os.R_OK)
+
+
 def _copy_private(src: str, dst: str) -> None:
     with open(src, "rb") as inp:
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1038,6 +1218,8 @@ class MediaInfo:
     # additive fields
     entry_count: int = 1  # entries reported by the site (may exceed len(items))
     skipped: dict[int, str] = field(default_factory=dict)  # index -> error code
+    # What extracted the metadata: "yt-dlp" or a src.fallback backend name.
+    backend: str = "yt-dlp"
 
     @property
     def is_playlist(self) -> bool:
@@ -1052,6 +1234,16 @@ class DownloadedFile:
 
 
 INFO_JSON_NAME = "info.json"
+# Name recorded when yt-dlp extracted the link (src.fallback.YTDLP_BACKEND).
+YTDLP_BACKEND = "yt-dlp"
+# Photos of a TikTok slideshow served by the fallback (its "_smr_max_items"),
+# posted as consecutive albums of up to 10.
+MAX_SLIDESHOW_ITEMS = 35
+# Subdirectory of the workdir with the fallback's info JSON(s), so they never
+# mix with yt-dlp's (the yt-dlp result is still used when the fallback fails).
+FALLBACK_DIR = "fallback"
+# Extra seconds over FALLBACK_TIMEOUT before a fallback call is abandoned.
+FALLBACK_GRACE_SECONDS = 5.0
 _LIVE_STATUSES = {"is_live", "is_upcoming", "post_live"}
 _AUDIO_EXTS = {"mp3", "m4a", "aac", "opus", "ogg", "oga", "wav", "flac", "weba", "mka"}
 _VIDEO_EXTS = {"mp4", "m4v", "mov", "webm", "mkv", "flv", "ts", "3gp", "avi"}
@@ -1125,6 +1317,12 @@ def _selected_formats(entry: dict[str, Any]) -> list[dict[str, Any]]:
     requested = entry.get("requested_formats")
     if isinstance(requested, list) and requested:
         return [f for f in requested if isinstance(f, dict)]
+    # yt-dlp copies the chosen format into the entry; a fallback dict may
+    # only name it (format_id): its size and headers come from the format.
+    chosen = entry.get("format_id")
+    for fmt in entry.get("formats") or []:
+        if chosen and isinstance(fmt, dict) and fmt.get("format_id") == chosen:
+            return [{**fmt, **entry}]
     return [entry]
 
 
@@ -1438,8 +1636,17 @@ def _read_json(path: str) -> Any:
             return None
 
 
+def _max_items(data: dict[str, Any]) -> int:
+    """Items kept of a post: ``MAX_ITEMS_PER_LINK``, or the ``_smr_max_items``
+    of a fallback slideshow (every photo, at most :data:`MAX_SLIDESHOW_ITEMS`)."""
+    wanted = _as_int(data.get("_smr_max_items"))
+    if wanted and data.get("_smr_backend"):
+        return max(1, min(wanted, MAX_SLIDESHOW_ITEMS))
+    return max(1, _int_setting("MAX_ITEMS_PER_LINK"))
+
+
 def _build_media_info(url: str, data: dict[str, Any], info_path: str) -> _Extraction:
-    max_items = max(1, _int_setting("MAX_ITEMS_PER_LINK"))
+    max_items = _max_items(data)
     is_playlist = data.get("_type") in ("playlist", "multi_video")
     entries = list(_iter_entries(data))
     items: list[MediaItem] = []
@@ -1447,13 +1654,14 @@ def _build_media_info(url: str, data: dict[str, Any], info_path: str) -> _Extrac
     selected = entries[:max_items]
     extractor_key = data.get("extractor_key") or data.get("ie_key")
     for index, raw_entry in selected:
-        entry = _as_image_entry(raw_entry, extractor_key)
+        image_entry = _as_image_entry(raw_entry, extractor_key)
+        entry = _upgrade_audio(image_entry)
         problem = _entry_problem(entry)
         if problem is not None:
             problems[index] = problem
             continue
         items.append(_make_item(index, entry))
-        if is_playlist or entry is not raw_entry:
+        if is_playlist or image_entry is not raw_entry:
             # An image item is downloaded from its own JSON (with the picture
             # as its format), whether or not the post has several items.
             item_path = os.path.join(os.path.dirname(info_path), _item_info_name(index))
@@ -1485,12 +1693,36 @@ def _load_extraction(url: str, info_path: str) -> _Extraction | None:
 # ---------------------------------------------------------------------------
 
 
+def _log_extracted(media: MediaInfo, elapsed: float) -> None:
+    source = media.extractor_key
+    if media.backend != YTDLP_BACKEND:
+        source = f"{source} via {media.backend}"
+    logger.info(
+        "Extracted %s [%s]: %d item(s) (%s) in %.1fs",
+        redact(media.url),
+        source,
+        len(media.items),
+        ", ".join(f"{it.kind}:{it.format_id}" for it in media.items),
+        elapsed,
+    )
+
+
+def _audio_only_slideshow(media: MediaInfo) -> bool:
+    """What yt-dlp returns for a TikTok photo slideshow: only the music."""
+    return (
+        media.extractor_key.lower().startswith("tiktok")
+        and bool(media.items)
+        and all(item.kind == "audio" for item in media.items)
+    )
+
+
 async def fetch_info(
     url: str,
     workdir: str,
     *,
     timeout: float | None = None,  # noqa: ASYNC109, RUF100
     images: bool = False,
+    provider: str | None = None,
 ) -> MediaInfo:
     """Extract the metadata of ``url`` with ONE yt-dlp run (``-J``).
 
@@ -1500,10 +1732,120 @@ async def fetch_info(
     also returns the pictures of a post as ``"image"`` items. Raises
     :class:`LiveStream`, :class:`TooLong`, :class:`TooLarge`, :class:`NoMedia`
     or the error classified from yt-dlp's stderr.
+
+    TikTok and Instagram links (``provider`` is the request's extractor key,
+    else the host of ``url`` decides) can be served by the cookie-less
+    fallback (:mod:`src.fallback`): first when its breaker says so, otherwise
+    when yt-dlp failed in a way the fallback can help with or returned only
+    the music of a TikTok slideshow. Its yt-dlp-shaped dict goes through the
+    same item mapping (``MediaInfo.backend`` names the backend) and is
+    downloaded by yt-dlp with ``--load-info-json`` like any extraction. When
+    the fallback cannot serve the link the ORIGINAL yt-dlp outcome stands.
     """
     if timeout is None:
         timeout = float(setting("EXTRACT_TIMEOUT"))
     await asyncio.to_thread(os.makedirs, workdir, exist_ok=True)
+    from . import fallback  # here: src.fallback imports this module
+
+    platform = fallback.platform_of(provider, url)
+    if platform is not None and not fallback.enabled(platform):
+        platform = None  # TIKTOK_FALLBACK / INSTAGRAM_FALLBACK off: yt-dlp only
+    cookies = cookies_configured() if platform is not None else False
+    # The fallback runs at most once per link: when it went first (breaker)
+    # and could not serve the link, yt-dlp's outcome is final.
+    tried = False
+    if platform is not None and fallback.prefer_fallback(
+        platform, cookies_configured=cookies
+    ):
+        tried = True
+        media = await _fallback_media(url, platform, workdir)
+        if media is not None:
+            return media
+    try:
+        media = await _ytdlp_media(url, workdir, timeout=timeout, images=images)
+    except DownloadError as err:
+        err.backend = err.backend or YTDLP_BACKEND
+        if platform is None:
+            raise
+        fallback.note_ytdlp_failure(platform, err)
+        if tried or not fallback.should_try(platform, err, cookies_configured=cookies):
+            raise
+        alternative = await _fallback_media(url, platform, workdir)
+        if alternative is None:
+            raise
+        return alternative
+    if (
+        platform == "tiktok"
+        and not tried
+        and _audio_only_slideshow(media)
+        and fallback.should_try(
+            platform, None, cookies_configured=cookies, slideshow=True
+        )
+    ):
+        alternative = await _fallback_media(url, platform, workdir)
+        if alternative is not None:
+            return alternative
+    return media
+
+
+async def _fallback_media(url: str, platform: str, workdir: str) -> MediaInfo | None:
+    """The fallback's extraction of ``url`` as a :class:`MediaInfo`, or None.
+
+    None when the fallback cannot serve the link (no result, timeout, an
+    unexpected error, or only items without media). Raises the fallback's
+    :class:`ContentUnavailable` (deleted or private post) and the problem of
+    its items (too long, too large, live) when none is usable.
+    """
+    from . import fallback
+
+    limit = max(1.0, float(setting("FALLBACK_TIMEOUT", 20.0)))
+    directory = os.path.join(workdir, FALLBACK_DIR)
+    started = time.monotonic()
+    try:
+        await asyncio.to_thread(os.makedirs, directory, mode=0o700, exist_ok=True)
+        async with asyncio.timeout(limit + FALLBACK_GRACE_SECONDS):
+            data = await fallback.extract(url, platform, directory, timeout=limit)
+    except DownloadError as err:  # the fallback decided: deleted or private
+        err.backend = err.backend or fallback.PLATFORM_BACKENDS[platform][0]
+        raise
+    except TimeoutError:
+        logger.warning("Fallback for %s did not answer in %.0fs", redact(url), limit)
+        return None
+    except Exception:  # the fallback must never break the extraction
+        logger.warning("Fallback for %s failed", redact(url), exc_info=True)
+        return None
+    if not isinstance(data, dict):
+        return None
+    info_path = os.path.join(directory, INFO_JSON_NAME)
+    await asyncio.to_thread(_write_json, info_path, data)
+    extraction = await asyncio.to_thread(_build_media_info, url, data, info_path)
+    media = extraction.media
+    backend = data.get("_smr_backend")
+    if isinstance(backend, str) and backend.strip():
+        media.backend = backend.strip()[:64]
+    else:
+        media.backend = "fallback"
+    if not media.items:
+        problem = _first_problem(extraction.problems)
+        if type(problem) is NoMedia:
+            logger.info("Fallback for %s found no media", redact(url))
+            return None
+        problem.backend = media.backend
+        raise problem
+    if media.skipped:
+        logger.info("Skipped items of %s: %s", redact(url), media.skipped)
+    _log_extracted(media, time.monotonic() - started)
+    return media
+
+
+async def _ytdlp_media(
+    url: str,
+    workdir: str,
+    *,
+    timeout: float,  # noqa: ASYNC109, RUF100
+    images: bool,
+) -> MediaInfo:
+    """One ``yt-dlp -J`` run of ``url`` (see :func:`fetch_info`)."""
     info_path = os.path.join(workdir, INFO_JSON_NAME)
     async with private_cookies(workdir) as cookies_path:
         argv = build_fetch_argv(url, cookies_path=cookies_path, images=images)
@@ -1517,7 +1859,7 @@ async def fetch_info(
         )
     extraction = await asyncio.to_thread(_load_extraction, url, info_path)
     failure = (
-        classify_ytdlp_error(result.stderr, returncode=result.returncode)
+        classify_ytdlp_error(result.stderr, returncode=result.returncode, url=url)
         if result.returncode != 0
         else None
     )
@@ -1539,14 +1881,7 @@ async def fetch_info(
         )
     if media.skipped:
         logger.info("Skipped items of %s: %s", redact(url), media.skipped)
-    logger.info(
-        "Extracted %s [%s]: %d item(s) (%s) in %.1fs",
-        redact(url),
-        media.extractor_key,
-        len(media.items),
-        ", ".join(f"{it.kind}:{it.format_id}" for it in media.items),
-        result.elapsed,
-    )
+    _log_extracted(media, result.elapsed)
     return media
 
 
@@ -1680,7 +2015,10 @@ async def _download_item(
             )
             await asyncio.to_thread(_discard, final_path)
         raise classify_ytdlp_error(
-            result.stderr, stdout=result.stdout, returncode=result.returncode
+            result.stderr,
+            stdout=result.stdout,
+            returncode=result.returncode,
+            url=info.url,
         )
     if final_path is None:
         if _MAX_FILESIZE_RE.search(result.stdout):

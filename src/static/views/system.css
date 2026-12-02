@@ -106,6 +106,14 @@
   overflow-wrap: anywhere;
 }
 
+.smr-system-warnings .smr-system-warning-text {
+  flex: 1 1 auto;
+}
+
+.smr-system-warnings .smr-badge {
+  flex: none;
+}
+
 .smr-system-limits {
   margin: 0 0 .75rem;
   padding-left: 1.25rem;

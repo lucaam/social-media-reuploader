@@ -68,6 +68,7 @@ __all__ = [
     "send_photo",
     "send_video",
     "set_message_reaction",
+    "set_my_commands",
     "set_webhook",
 ]
 
@@ -189,6 +190,7 @@ _IDEMPOTENT_METHODS = frozenset(
         "setMessageReaction",
         "getChat",
         "getFile",
+        "setMyCommands",
     }
 )
 _RETRY_HTTP_STATUSES = frozenset({500, 502, 503, 504})
@@ -1019,6 +1021,32 @@ async def set_message_reaction(
         elif any(marker in lowered for marker in _REACTION_EMOJI_ERRORS):
             _suppress_reactions(chat_id, normalized, description)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Bot settings
+# ---------------------------------------------------------------------------
+async def set_my_commands(
+    token: str,
+    commands: Sequence[Mapping[str, str]],
+    *,
+    scope: Mapping[str, Any] | None = None,
+    language_code: str | None = None,
+) -> dict[str, Any]:
+    """setMyCommands: the command menu shown by Telegram clients.
+
+    ``commands`` are ``{"command": "help", "description": "..."}`` items;
+    ``scope`` a BotCommandScope such as ``{"type": "all_group_chats"}``.
+    """
+    params = {
+        "commands": [
+            {"command": item["command"], "description": item["description"]}
+            for item in commands
+        ],
+        "scope": dict(scope) if scope is not None else None,
+        "language_code": language_code,
+    }
+    return await call(token, "setMyCommands", params)
 
 
 # ---------------------------------------------------------------------------

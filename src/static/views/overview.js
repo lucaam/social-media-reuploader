@@ -5,13 +5,20 @@
  * reloaded by live events at most every 5 s and every 60 s while visible,
  * so the window keeps rolling), plus the store keys 'worker' (pushed by
  * the WebSocket: the worker card changes at once), 'live' and
- * 'runtimeConfig' (configuration warnings, live clients).
+ * 'runtimeConfig' (configuration warnings, privacy mode, live clients).
+ * The browser's time zone goes with the request (tz=): the daily buckets
+ * of the 7 and 30 day windows are its days.
+ *
+ * Failures: "Fallite" and "Errori più frequenti" count those of the running
+ * version; the ones decided by older versions are counted apart ("N da
+ * versioni precedenti"). Refusals are not errors: only the rate-limited ones
+ * get one "Da controllare" item (duplicates are normal in groups).
  */
 import { get } from '../core/api.js'
 import { workerPill } from '../core/badges.js'
 import { emptyState, errorState, h, icon, internalLink, loadStylesheet, timeEl } from '../core/dom.js'
-import { fmtBytes, fmtDelta, fmtNumber, fmtPercent, fmtSeconds } from '../core/format.js'
-import { LIVE_STATE, errorMeta } from '../core/labels.js'
+import { fmtBytes, fmtDate, fmtDelta, fmtNumber, fmtPercent, fmtSeconds } from '../core/format.js'
+import { LIVE_STATE, backendMeta, errorMeta } from '../core/labels.js'
 import { href, setQuery } from '../core/router.js'
 import * as store from '../core/state.js'
 import { getPref, setPref } from '../core/theme.js'
@@ -28,6 +35,16 @@ const RELOAD_ON = ['request_created', 'request_status', 'request_updated', 'queu
 const ROLLING_MS = 60000
 const ATTENTION_ERRORS = 5
 const DELTA_HIDDEN = ' rispetto al periodo precedente'
+const PARTIAL_TEXT = 'confronto parziale'
+
+/** The browser's IANA time zone ("Europe/Rome"), or null. */
+export function browserTimeZone () {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null
+  } catch {
+    return null
+  }
+}
 
 function windowOf (key) {
   return WINDOWS.find((item) => item.key === key) || null
@@ -50,6 +67,15 @@ const KPIS = [
   { key: 'bytes', label: 'Dati', rise: null },
   { key: 'duration', label: 'Durata mediana', rise: null }
 ]
+
+/** "confronto parziale": the database does not cover the whole previous window. */
+function partialNode (firstAt) {
+  return h('span', {
+    class: ['smr-delta', 'flat', 'smr-delta-partial'],
+    title: 'I dati iniziano il ' + fmtDate(firstAt) + ': il periodo precedente è coperto solo in parte, il confronto non è significativo.',
+    data: { direction: 'partial' }
+  }, icon('hourglass-split'), h('span', { class: 'smr-delta-text', text: PARTIAL_TEXT }))
+}
 
 function deltaNode (current, previous, rise, previousText) {
   const delta = fmtDelta(current, previous)
@@ -191,23 +217,47 @@ export default function createView (ctx) {
     if (!data) return items
     const start = data.window && data.window.start
     const totals = data.totals || {}
+    const outdated = Number(totals.outdated_failed) || 0
     if (Number(totals.failed) > 0) {
       items.push({
         key: 'failed',
         tone: 'danger',
         icon: 'x-octagon',
         text: Number(totals.failed) === 1 ? '1 richiesta fallita nel periodo' : fmtNumber(totals.failed) + ' richieste fallite nel periodo',
-        href: href('requests', { status: 'failed', from: start })
+        // the count is of this version only: so is the list when older ones failed too
+        href: href('requests', { status: 'failed', outdated: outdated ? 'false' : null, from: start })
       })
     }
-    for (const item of (data.error_codes || []).slice(0, ATTENTION_ERRORS)) {
+    // failure codes of this version only (the refusals are not errors)
+    for (const item of (data.error_codes || []).filter((entry) => Number(entry.count) > 0).slice(0, ATTENTION_ERRORS)) {
       const meta = errorMeta(item.error_code)
       items.push({
         key: 'error:' + item.error_code,
-        tone: item.error_code === 'duplicate' ? 'secondary' : item.error_code === 'rate_limited' || item.error_code === 'pending_cap' ? 'warning' : 'danger',
+        tone: 'danger',
         icon: 'exclamation-triangle',
         text: meta.label + ': ' + fmtNumber(item.count),
-        href: href('requests', { error_code: item.error_code, from: start })
+        href: href('requests', { error_code: item.error_code, status: item.error_code === 'none' ? 'failed' : null, outdated: outdated ? 'false' : null, from: start })
+      })
+    }
+    if (outdated > 0) {
+      items.push({
+        key: 'outdated',
+        tone: 'secondary',
+        icon: 'clock-history',
+        text: (outdated === 1 ? '1 richiesta fallita con una versione precedente' : fmtNumber(outdated) + ' richieste fallite con versioni precedenti') + ': riprova',
+        href: href('requests', { status: 'failed', outdated: 'true', from: start })
+      })
+    }
+    const limitedRefusals = (data.refusal_reasons || [])
+      .filter((item) => item.reason === 'rate_limited' || item.reason === 'pending_cap')
+      .reduce((total, item) => total + (Number(item.count) || 0), 0)
+    if (limitedRefusals > 0) {
+      items.push({
+        key: 'refused',
+        tone: 'warning',
+        icon: 'slash-circle',
+        text: limitedRefusals === 1 ? '1 richiesta rifiutata dai limiti nel periodo' : fmtNumber(limitedRefusals) + ' richieste rifiutate dai limiti nel periodo',
+        href: href('requests', { status: 'rate_limited', from: start })
       })
     }
     const limited = data.current ? Number(data.current.limited_chats) : 0
@@ -232,7 +282,14 @@ export default function createView (ctx) {
       })
     }
     const cfg = store.get('runtimeConfig')
-    const warnings = cfg && Array.isArray(cfg.warnings) ? cfg.warnings.length : 0
+    const details = cfg && Array.isArray(cfg.warning_items) ? cfg.warning_items : null
+    const privacy = details ? details.find((item) => item.kind === 'privacy') : null
+    if (privacy) {
+      items.push({ key: 'privacy', tone: 'warning', icon: 'eye-slash', text: privacy.text, href: href('system') })
+    }
+    const warnings = details
+      ? details.filter((item) => item.kind !== 'privacy').length
+      : cfg && Array.isArray(cfg.warnings) ? cfg.warnings.length : 0
     if (warnings > 0) {
       items.push({
         key: 'config',
@@ -289,24 +346,53 @@ export default function createView (ctx) {
     node.sub.hidden = !sub
   }
 
+  /** "limite 4 · troppe in attesa 1 · duplicati 3" (refusal_reasons). */
+  function refusalText (data) {
+    const totals = data.totals || {}
+    const reasons = Array.isArray(data.refusal_reasons) ? data.refusal_reasons : null
+    if (!reasons) return 'limite ' + fmtNumber(totals.rate_limited) + ' · duplicati ' + fmtNumber(totals.duplicate)
+    const count = (reason) => reasons.filter((item) => item.reason === reason).reduce((n, item) => n + (Number(item.count) || 0), 0)
+    const pending = count('pending_cap')
+    const parts = ['limite ' + fmtNumber((Number(totals.rate_limited) || 0) - pending)]
+    if (pending) parts.push('troppe in attesa ' + fmtNumber(pending))
+    parts.push('duplicati ' + fmtNumber(totals.duplicate))
+    return parts.join(' · ')
+  }
+
   function renderKpis (data) {
     const totals = data.totals || {}
     const previous = data.previous || {}
     const bytes = data.bytes || {}
     const durations = data.durations || {}
     const def = (key) => KPIS.find((kpi) => kpi.key === key)
-    const delta = (key) => deltaNode(totals[key], previous[key], def(key).rise, period.previous)
+    // the database does not cover the previous window: no percentages
+    const comparison = data.comparison || 'full'
+    const delta = (key, current, before) => {
+      if (comparison === 'none') return null
+      if (comparison === 'partial') return partialNode(data.first_request_at)
+      return deltaNode(current ?? totals[key], before ?? previous[key], def(key).rise, period.previous)
+    }
     setKpi('total', fmtNumber(totals.total), delta('total'), null)
     setKpi('done', fmtNumber(totals.done), delta('done'),
       data.success_rate === null || data.success_rate === undefined ? 'nessuna conclusa' : 'successo ' + fmtPercent(data.success_rate))
-    setKpi('failed', fmtNumber(totals.failed), delta('failed'), null)
-    setKpi('refused', fmtNumber(totals.refused), delta('refused'),
-      'limite ' + fmtNumber(totals.rate_limited) + ' · duplicati ' + fmtNumber(totals.duplicate))
+    // the delta compares every failure (a version change is not a trend)
+    const allFailed = (Number(totals.failed) || 0) + (Number(totals.outdated_failed) || 0)
+    const allPrevious = (Number(previous.failed) || 0) + (Number(previous.outdated_failed) || 0)
+    const outdated = Number(totals.outdated_failed) || 0
+    setKpi('failed', fmtNumber(totals.failed), delta('failed', allFailed, allPrevious),
+      outdated
+        ? internalLink(href('requests', { status: 'failed', outdated: 'true', from: data.window && data.window.start }),
+          (outdated === 1 ? '1 da una versione precedente' : fmtNumber(outdated) + ' da versioni precedenti'), { class: 'smr-kpi-link' })
+        : null)
+    setKpi('refused', fmtNumber(totals.refused), delta('refused'), refusalText(data))
     setKpi('bytes', [fmtBytes(bytes.downloaded), h('span', { class: 'smr-kpi-unit', text: ' scaricati' })], null,
       'inviati ' + fmtBytes(bytes.uploaded))
     setKpi('duration', fmtSeconds(durations.p50), null,
       durations.count ? 'p95 ' + fmtSeconds(durations.p95) + ' · max ' + fmtSeconds(durations.max) : 'nessuna richiesta completata')
-    kpiPeriod.replaceChildren(period.long + ', ' + period.previous + ' · aggiornato ',
+    const compared = comparison === 'none'
+      ? ' · nessun dato nel periodo precedente'
+      : comparison === 'partial' ? ', ' + period.previous + ' (' + PARTIAL_TEXT + ')' : ', ' + period.previous
+    kpiPeriod.replaceChildren(period.long + compared + ' · aggiornato ',
       timeEl(data.generated_at))
   }
 
@@ -314,9 +400,43 @@ export default function createView (ctx) {
   const charts = overviewCharts(() => lastData)
   const chartsSection = h('section', { class: 'smr-section', aria: { label: 'Grafici del periodo' } }, charts.el)
 
+  // ---------------------------------------------------------- backends
+  // which method served the processed requests: a broken one shows up here
+  const backendsBody = h('div', { class: 'smr-backends-body' })
+  const backendsCard = h('section', { class: ['card', 'smr-card', 'smr-section', 'smr-backends'], hidden: true, aria: { labelledby: 'overview-backends-title' }, data: { card: 'backends' } },
+    h('div', { class: 'card-body' },
+      h('h2', { id: 'overview-backends-title', class: 'smr-card-title', text: 'Per backend' }),
+      h('p', { class: 'smr-card-description text-body-secondary', text: 'Richieste elaborate nel periodo per metodo di download, con le fallite.' }),
+      backendsBody))
+
+  function renderBackends (data) {
+    const list = Array.isArray(data.backends) ? data.backends : []
+    // shown once a backend is recorded (older rows have none)
+    backendsCard.hidden = !list.some((item) => item.backend)
+    if (backendsCard.hidden) return
+    const start = data.window && data.window.start
+    backendsBody.replaceChildren(h('div', { class: 'table-responsive smr-table-wrap' },
+      h('table', { class: 'table table-sm align-middle smr-table smr-backends-table' },
+        h('caption', { class: 'visually-hidden', text: 'Richieste elaborate per backend' }),
+        h('thead', null, h('tr', null,
+          h('th', { attrs: { scope: 'col' }, text: 'Servite da' }),
+          h('th', { attrs: { scope: 'col' }, class: 'text-end', text: 'Richieste' }),
+          h('th', { attrs: { scope: 'col' }, class: 'text-end', text: 'Fallite' }),
+          h('th', { attrs: { scope: 'col' }, class: 'text-end', text: 'Quota fallite' }))),
+        h('tbody', null, ...list.map((item) => {
+          const total = Number(item.total) || 0
+          const failed = Number(item.failed) || 0
+          return h('tr', { data: { backend: item.backend || 'none' } },
+            h('th', { attrs: { scope: 'row' } }, internalLink(href('requests', { backend: item.backend || 'none', from: start }), backendMeta(item.backend).label)),
+            h('td', { class: 'text-end', text: fmtNumber(total) }),
+            h('td', { class: 'text-end', text: fmtNumber(failed) }),
+            h('td', { class: 'text-end', text: total ? fmtPercent(failed / total) : '—' }))
+        })))))
+  }
+
   // ------------------------------------------------------------- layout
   const errorBox = h('div', { class: 'smr-overview-error', hidden: true })
-  const body = h('div', { class: 'smr-overview-body' }, attention, kpis, chartsSection)
+  const body = h('div', { class: 'smr-overview-body' }, attention, kpis, chartsSection, backendsCard)
   ctx.root.append(errorBox, strip, body)
 
   function render (data) {
@@ -327,12 +447,13 @@ export default function createView (ctx) {
     renderKpis(data)
     renderAttention()
     charts.update()
+    renderBackends(data)
     ctx.setNavBadge('chats', Number(current.limited_chats) || null, 'warning')
   }
 
   const dashboard = ctx.resource((signal) => {
     const wanted = period
-    return get('api/dashboard', { hours: wanted.hours, top: 10 }, { signal }).then((data) => ({ period: wanted, data }))
+    return get('api/dashboard', { hours: wanted.hours, top: 10, tz: browserTimeZone() }, { signal }).then((data) => ({ period: wanted, data }))
   }, {
     name: 'dashboard',
     primary: true,

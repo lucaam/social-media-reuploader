@@ -1,0 +1,103 @@
+{{- /*
+Optional NetworkPolicies of the bot pod with the VPN (vpn.networkPolicy,
+docs/vpn.md): defence in depth around the sidecar, enforced by the CNI.
+*/ -}}
+{{- $vpnMode := include "social-media-reuploader.vpnMode" . -}}
+{{- if $vpnMode -}}
+{{- $policy := .Values.vpn.networkPolicy | default dict -}}
+{{- $ingress := $policy.ingress | default dict -}}
+{{- $egress := $policy.egress | default dict -}}
+{{- $full := .Values.vpn.full | default dict -}}
+{{- if $ingress.enabled }}
+---
+# Inbound: only the bot port (/health, /metrics of the ServiceMonitor, the
+# webhook). wireproxy's health server, gluetun's DNS server and anything else
+# listening on the pod address are refused. The kubelet probes come from the
+# node and are not affected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "social-media-reuploader.vpnObjectName" (list . "vpn-ingress") | quote }}
+  labels:
+    {{- include "social-media-reuploader.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bot
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "social-media-reuploader.selectorLabels" (list . "bot") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.containerPort | int }}
+        {{- if eq $vpnMode "full" }}
+        {{- range ($full.inputPorts | default list) }}
+        # vpn.full.inputPorts
+        - protocol: TCP
+          port: {{ include "social-media-reuploader.vpnPort" (list "vpn.full.inputPorts" .) }}
+        {{- end }}
+        {{- end }}
+      {{- with $ingress.from }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- if and (eq $vpnMode "full") $egress.enabled }}
+---
+# Outbound in full mode: only the VPN transport, the networks of
+# vpn.full.outboundSubnets and (vpn.full.dns: cluster) the cluster DNS. The
+# same holds inside the pod through gluetun's kill switch: this policy keeps
+# it if the firewall of the pod ever fails.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "social-media-reuploader.vpnObjectName" (list . "vpn-egress") | quote }}
+  labels:
+    {{- include "social-media-reuploader.labels" . | nindent 4 }}
+    app.kubernetes.io/component: bot
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "social-media-reuploader.selectorLabels" (list . "bot") | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    # The encrypted tunnel to the VPN servers (vpnPorts, to vpnServers).
+    - ports:
+        {{- range $egress.vpnPorts }}
+        - protocol: {{ toString (.protocol | default "UDP") | upper | quote }}
+          port: {{ include "social-media-reuploader.vpnPort" (list "vpn.networkPolicy.egress.vpnPorts" .port) }}
+        {{- end }}
+      {{- with $egress.vpnServers }}
+      to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- with $full.outboundSubnets }}
+    # vpn.full.outboundSubnets, reached outside the tunnel.
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+    {{- if eq (toString ($full.dns | default "gluetun")) "cluster" }}
+    # The cluster DNS (vpn.full.dns: cluster).
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      {{- with $egress.dnsTo }}
+      to:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with $egress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

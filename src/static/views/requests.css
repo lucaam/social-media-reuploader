@@ -323,3 +323,24 @@
     margin-left: 0;
   }
 }
+
+/* An outdated failure or refusal: the version that decided it */
+.smr-vr .smr-status-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem;
+}
+
+.smr-vr .smr-version-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+  padding: .05rem .4rem;
+  border: 1px dashed var(--smr-border);
+  border-radius: var(--bs-border-radius-pill);
+  color: var(--smr-text-muted);
+  font-family: var(--bs-font-monospace);
+  font-size: .6875rem;
+  white-space: nowrap;
+}

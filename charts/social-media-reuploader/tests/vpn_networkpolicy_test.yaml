@@ -1,0 +1,254 @@
+suite: VPN NetworkPolicies of the bot pod
+templates:
+  - templates/vpn-networkpolicy.yaml
+release:
+  name: smr
+  namespace: bots
+set:
+  secret.name: smr-bot
+tests:
+  - it: renders nothing without the VPN, even when the policies are enabled
+    set:
+      vpn.networkPolicy.ingress.enabled: true
+      vpn.networkPolicy.egress.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing by default with the VPN
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # --- ingress ---------------------------------------------------------------------
+  - it: lets only the bot port in (proxy mode, any source)
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      vpn.networkPolicy.ingress.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: metadata.name
+          value: smr-social-media-reuploader-vpn-ingress
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/instance: smr
+            app.kubernetes.io/component: bot
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+      # the wireproxy health server (9080, /metrics) is not in the list
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: 8080
+
+  - it: restricts the sources to the given peers
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      containerPort: 9090
+      vpn.networkPolicy.ingress.enabled: true
+      vpn.networkPolicy.ingress.from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - ports:
+                - protocol: TCP
+                  port: 9090
+              from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: monitoring
+
+  - it: adds vpn.full.inputPorts in full mode (gluetun's DNS port stays closed)
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.inputPorts: [9100]
+      vpn.networkPolicy.ingress.enabled: true
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 8080
+            - protocol: TCP
+              port: 9100
+
+  - it: refuses peers that are not a list
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      vpn.networkPolicy.ingress.enabled: true
+      vpn.networkPolicy.ingress.from: everyone
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.networkPolicy.ingress.from must be a list of NetworkPolicy peers"
+
+  - it: keeps the names within 63 characters
+    release:
+      name: a-very-long-release-name-for-the-social-media-bot-x
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.networkPolicy.ingress.enabled: true
+      vpn.networkPolicy.egress.enabled: true
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^[a-z0-9-]{1,51}-vpn-(ingress|egress)$
+
+  # --- egress (full mode) ----------------------------------------------------------
+  - it: lets only WireGuard out by default
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.networkPolicy.egress.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: smr-social-media-reuploader-vpn-egress
+      - equal:
+          path: spec.policyTypes
+          value: [Egress]
+      - equal:
+          path: spec.egress
+          value:
+            - ports:
+                - protocol: UDP
+                  port: 51820
+
+  - it: adds the VPN servers, outboundSubnets, the cluster DNS and extra rules
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.dns: cluster
+      vpn.full.outboundSubnets: [10.96.0.0/12, 10.244.0.0/16]
+      vpn.networkPolicy.egress.enabled: true
+      vpn.networkPolicy.egress.vpnPorts:
+        - protocol: udp
+          port: 1194
+        - protocol: TCP
+          port: "443"
+      vpn.networkPolicy.egress.vpnServers: [203.0.113.7/32]
+      vpn.networkPolicy.egress.extraRules:
+        - to:
+            - podSelector:
+                matchLabels:
+                  app: bot-api
+          ports:
+            - protocol: TCP
+              port: 8081
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - ports:
+                - protocol: UDP
+                  port: 1194
+                - protocol: TCP
+                  port: 443
+              to:
+                - ipBlock:
+                    cidr: 203.0.113.7/32
+            - to:
+                - ipBlock:
+                    cidr: 10.96.0.0/12
+                - ipBlock:
+                    cidr: 10.244.0.0/16
+            - ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+              to:
+                - namespaceSelector: {}
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app: bot-api
+              ports:
+                - protocol: TCP
+                  port: 8081
+
+  - it: is for the full mode only
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      vpn.networkPolicy.egress.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.networkPolicy.egress is for vpn.mode=full only"
+
+  - it: needs the ports of the VPN servers
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.networkPolicy.egress.enabled: true
+      vpn.networkPolicy.egress.vpnPorts: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.networkPolicy.egress.vpnPorts must list the ports of the VPN servers"
+
+  - it: refuses an unknown protocol
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.networkPolicy.egress.enabled: true
+      vpn.networkPolicy.egress.vpnPorts:
+        - protocol: ICMP
+          port: 1
+    asserts:
+      - failedTemplate:
+          errorPattern: 'protocol must be UDP, TCP or SCTP \(got "ICMP"\)'
+
+  - it: refuses a VPN port that is not a port
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.networkPolicy.egress.enabled: true
+      vpn.networkPolicy.egress.vpnPorts:
+        - protocol: UDP
+          port: wireguard
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.networkPolicy.egress.vpnPorts: "wireguard" is not a port'
+
+  - it: refuses a VPN server that is not a CIDR
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.networkPolicy.egress.enabled: true
+      vpn.networkPolicy.egress.vpnServers: [203.0.113.7]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.networkPolicy.egress.vpnServers: "203.0.113.7" is not a CIDR'

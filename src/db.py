@@ -42,6 +42,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -53,7 +54,7 @@ from . import config
 logger = logging.getLogger(__name__)
 
 # Version written to ``PRAGMA user_version`` once every migration has run.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 # Seconds a connection waits for a lock held by another connection before
 # raising ``sqlite3.OperationalError: database is locked``. Read on every
 # connect, so tests may lower it.
@@ -89,7 +90,7 @@ class Status(StrEnum):
     UNLIMITED = "unlimited"  # legacy, displayed as-is
 
 
-# Requests that consume rate-limit quota.
+# Requests that consume rate-limit quota (but see QUOTA_EXEMPT_ERROR_CODES).
 ACCEPTED_STATUSES: tuple[str, ...] = (
     Status.QUEUED,
     Status.PROCESSING,
@@ -97,6 +98,36 @@ ACCEPTED_STATUSES: tuple[str, ...] = (
     Status.DONE,
     Status.FAILED,
 )
+# Failures the user cannot avoid (a restart, the bot's own conversion or
+# upload errors, an unknown error): a ``failed`` request with one of these
+# codes gives its rate-limit slot back. Failures caused by the link itself
+# (unsupported, too_long, too_large, live, no_media, unavailable, blocked,
+# geo_blocked, ...) and failures without a code still count. Prune protection
+# keeps every accepted row regardless.
+QUOTA_EXEMPT_ERROR_CODES: tuple[str, ...] = (
+    "auth_required",
+    "interrupted",
+    "interrupted_while_sending",
+    "send_failed",
+    "conversion_failed",
+    "conversion_timeout",
+    "timeout",
+    "failed",
+)
+# Exempt failures a user can provoke at will (a private post, an age-gated
+# video, a slow link): each one still costs extractions (and cookie-less
+# fallback requests, whose budget all chats share), so only the first
+# QUOTA_CAPPED_EXEMPTIONS of them in any QUOTA_CAPPED_EXEMPTION_WINDOW seconds
+# give their slot back; the others count like any accepted request.
+QUOTA_CAPPED_EXEMPT_ERROR_CODES: tuple[str, ...] = ("auth_required", "timeout")
+QUOTA_CAPPED_EXEMPTIONS = 3
+QUOTA_CAPPED_EXEMPTION_WINDOW = 3600
+# Pseudo-status accepted by the list filters (list_requests, count_requests):
+# ``queued`` rows whose ``not_before`` is still in the future.
+DEFERRED_FILTER = "deferred"
+# A request "left the queue without being processed" (cancelled by an admin,
+# aborted at startup): the worker settles the feedback of its message.
+UNPROCESSED_END_STATUSES: tuple[str, ...] = (Status.CANCELLED, Status.ABORTED)
 # Requests that count for the per-chat pending cap (and are never deleted).
 ACTIVE_STATUSES: tuple[str, ...] = (Status.QUEUED, Status.PROCESSING, Status.SENDING)
 # A new link equal to one of these is a duplicate: an active one whatever its
@@ -156,10 +187,31 @@ _SETTABLE_FIELDS = frozenset(
         "sent_message_id",
     }
 )
+# Longest ``requests.backend`` value stored by set_backend() (backend names are
+# short identifiers such as "yt-dlp" or "tiktok_player").
+MAX_BACKEND_LENGTH = 64
 _NOTICE_COLUMNS = {
     "rate": "last_rate_notice_at",
     "duplicate": "last_duplicate_notice_at",
 }
+
+
+# ---------------------------------------------------------------------------
+# Code version
+# ---------------------------------------------------------------------------
+def code_version() -> str:
+    """``src.__version__`` of this process (the version stored on requests).
+
+    Read on every call, not at import, so tests can patch ``src.__version__``.
+    """
+    from . import __version__
+
+    return __version__
+
+
+# Statuses whose transition event carries the code version (and the backend,
+# when the row has one): processing starts, or the request ends.
+_VERSIONED_STATUSES = frozenset((Status.PROCESSING, *TERMINAL_STATUSES))
 
 
 # ---------------------------------------------------------------------------
@@ -836,12 +888,50 @@ def _migration_5_created_index(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_6_request_site(conn: sqlite3.Connection) -> None:
+    """``requests.site``: the canonical site the console groups by.
+
+    ``provider`` is the yt-dlp extractor key, and one site has several
+    (TikTok / TikTokVM, Youtube / YoutubeClip, ...). Existing rows keep
+    ``site`` NULL here: :func:`backfill_sites` fills them later, outside the
+    migration lock (classifying a URL needs yt-dlp, which db must not import).
+    """
+    _add_missing_columns(conn, "requests", {"site": "TEXT"})
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_site_created"
+        " ON requests(site, created_at)"
+    )
+
+
+def _migration_7_request_versions(conn: sqlite3.Connection) -> None:
+    """Which code version received and processed a request, and its backend.
+
+    ``created_version`` is the ``src.__version__`` of the process that created
+    the row, ``processed_version`` the one of the worker that claimed it last
+    (every attempt overwrites it) and ``backend`` the extractor that served the
+    last attempt (``"yt-dlp"`` or a fallback backend, see src/fallback).
+    Existing rows keep NULL in all three: the past is not backfilled.
+    """
+    _add_missing_columns(
+        conn,
+        "requests",
+        {"created_version": "TEXT", "processed_version": "TEXT", "backend": "TEXT"},
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_processed_version"
+        " ON requests(processed_version)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_backend ON requests(backend)")
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_1_legacy_baseline),
     (2, _migration_2_queue_and_limits),
     (3, _migration_3_rate_slots),
     (4, _migration_4_gui_sessions),
     (5, _migration_5_created_index),
+    (6, _migration_6_request_site),
+    (7, _migration_7_request_versions),
 )
 
 
@@ -920,6 +1010,14 @@ def _insert_request_event(
     return int(cur.lastrowid)
 
 
+def _row_value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
+    """``row[key]``, or None when the row has no such column."""
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
+
+
 def _fetch_request(conn: sqlite3.Connection, request_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
 
@@ -933,6 +1031,7 @@ def _insert_request(
     status: str,
     normalized_url: str | None = None,
     provider: str | None = None,
+    site: str | None = None,
     chat_type: str | None = None,
     user_id: int | None = None,
     description: str | None = None,
@@ -940,15 +1039,17 @@ def _insert_request(
     not_before: str | datetime | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    created_version: str | None = None,
 ) -> int:
     status = _validate_status(status)
     not_before = _optional_iso(not_before)
+    version = created_version if created_version is not None else code_version()
     cur = conn.execute(
         """INSERT INTO requests (chat_id, url, status, created_at, updated_at,
-               normalized_url, provider, chat_type, user_id, description,
+               normalized_url, provider, site, chat_type, user_id, description,
                original_message_id, not_before, slot_at, error_code, error_message,
-               attempts)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+               created_version, attempts)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
         (
             chat_id,
             url,
@@ -957,6 +1058,7 @@ def _insert_request(
             now,
             normalized_url,
             provider,
+            site,
             chat_type,
             user_id,
             description,
@@ -965,6 +1067,7 @@ def _insert_request(
             not_before or now,  # slot_at: deferred at submit = counted then
             error_code,
             _truncate(error_message),
+            version,
         ),
     )
     request_id = int(cur.lastrowid)
@@ -978,6 +1081,7 @@ def _insert_request(
             "url": url,
             "status": status,
             "not_before": not_before,
+            "version": version,
         },
         now,
     )
@@ -1002,6 +1106,9 @@ def _apply_transition(
 
     ``assignments`` keys are column names chosen by this module, never by
     callers. ``history`` names the request_events row to append (None = none).
+    The event of a transition to ``processing`` or to a final status carries
+    ``version`` (:func:`code_version`) and, when the row has one after the
+    update, ``backend``.
     """
     if before is None or before["status"] not in allowed_from:
         return False
@@ -1028,6 +1135,12 @@ def _apply_transition(
         "status": str(to_status),
         "previous": before["status"],
     }
+    if to_status in _VERSIONED_STATUSES:
+        values = assignments or {}
+        payload["version"] = values.get("processed_version") or code_version()
+        backend = values.get("backend", _row_value(before, "backend"))
+        if backend:
+            payload["backend"] = backend
     if extra:
         payload.update(extra)
     _append_event(conn, EventType.REQUEST_STATUS, payload, now)
@@ -1068,8 +1181,18 @@ def _duration(before: Mapping[str, Any] | None, now: str) -> float | None:
 
 
 def _claim_row(
-    conn: sqlite3.Connection, before: sqlite3.Row | None, now: str
+    conn: sqlite3.Connection,
+    before: sqlite3.Row | None,
+    now: str,
+    version: str | None = None,
 ) -> dict[str, Any] | None:
+    """Claim one queued row for a new attempt.
+
+    The attempt belongs to this code version: ``processed_version`` is
+    overwritten (a retry by a newer worker replaces the older version) and
+    ``backend`` is cleared until the attempt records its own
+    (:func:`set_backend`), so the row never mixes two attempts.
+    """
     if before is None:
         return None
     attempt = int(before["attempts"] or 0) + 1
@@ -1083,6 +1206,8 @@ def _claim_row(
             "processing_started_at": now,
             "processing_finished_at": None,
             "processing_duration_seconds": None,
+            "processed_version": version if version is not None else code_version(),
+            "backend": None,
         },
         increment_attempts=True,
         history=Status.PROCESSING,
@@ -1159,6 +1284,7 @@ def create_request(
     status: str = Status.QUEUED,
     normalized_url: str | None = None,
     provider: str | None = None,
+    site: str | None = None,
     chat_type: str | None = None,
     user_id: int | None = None,
     description: str | None = None,
@@ -1166,12 +1292,15 @@ def create_request(
     not_before: str | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    created_version: str | None = None,
 ) -> int:
     """Insert a request (plus its ``request_created`` event) and return its id.
 
     ``status`` must be a :class:`Status` value; refusals are stored directly as
     ``rate_limited`` / ``duplicate`` with ``error_code``/``error_message``.
-    ``not_before`` (ISO) defers a ``queued`` request.
+    ``not_before`` (ISO) defers a ``queued`` request. ``provider`` is the
+    yt-dlp extractor key, ``site`` the canonical site (``providers.site_of``).
+    ``created_version`` defaults to :func:`code_version` (every status).
     """
     now = _utc_now()
     with write() as conn:
@@ -1183,6 +1312,7 @@ def create_request(
             status=status,
             normalized_url=normalized_url,
             provider=provider,
+            site=site,
             chat_type=chat_type,
             user_id=user_id,
             description=description,
@@ -1190,6 +1320,7 @@ def create_request(
             not_before=not_before,
             error_code=error_code,
             error_message=error_message,
+            created_version=created_version,
         )
 
 
@@ -1212,6 +1343,32 @@ def find_request_for_message(
             (chat_id, original_message_id, normalized_url, normalized_url),
         ).fetchone()
     return _dict(row)
+
+
+def message_siblings(
+    chat_id: int, original_message_id: int | None, *, exclude: int | None = None
+) -> list[dict[str, Any]]:
+    """``[{"id", "status", "not_before"}]`` of the requests of one Telegram
+    message, by id.
+
+    A message with several links has one request per link but a single
+    reaction of the bot: callers look at the others (``exclude`` = the
+    request they are settling) before changing it. Empty without a message
+    id. Uses the (chat_id, original_message_id) index.
+    """
+    if original_message_id is None:
+        return []
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT id, status, not_before FROM requests
+               WHERE chat_id = ? AND original_message_id = ? ORDER BY id""",
+            (chat_id, original_message_id),
+        ).fetchall()
+    return [
+        {"id": int(row["id"]), "status": row["status"], "not_before": row["not_before"]}
+        for row in rows
+        if exclude is None or row["id"] != exclude
+    ]
 
 
 def find_recent_duplicate(
@@ -1257,26 +1414,62 @@ def find_recent_duplicate(
     return _dict(row)
 
 
-def claim_next_request(now_iso: str | None = None) -> dict[str, Any] | None:
+def _id_filter(
+    only: Collection[int] | None, exclude: Collection[int] | None
+) -> tuple[str, list[int]] | None:
+    """`` AND id IN (...)`` / `` AND id NOT IN (...)`` for a claim; None when
+    ``only`` is given but empty (nothing can be claimed)."""
+    sql = ""
+    params: list[int] = []
+    if only is not None:
+        wanted = sorted({int(request_id) for request_id in only})
+        if not wanted:
+            return None
+        sql += f" AND id IN ({_marks(len(wanted))})"
+        params.extend(wanted)
+    if exclude:
+        skipped = sorted({int(request_id) for request_id in exclude})
+        sql += f" AND id NOT IN ({_marks(len(skipped))})"
+        params.extend(skipped)
+    return sql, params
+
+
+def claim_next_request(
+    now_iso: str | None = None,
+    *,
+    version: str | None = None,
+    only: Collection[int] | None = None,
+    exclude: Collection[int] | None = None,
+) -> dict[str, Any] | None:
     """Atomically claim the next due ``queued`` request (``processing``).
 
     Picks the oldest row with ``not_before`` unset or due (ordered by
     ``COALESCE(not_before, created_at), id``), sets ``processing_started_at``,
-    increments ``attempts`` and returns the updated row, or None.
+    increments ``attempts``, sets ``processed_version`` to ``version``
+    (default :func:`code_version`) on every attempt, clears ``backend`` and
+    returns the updated row, or None. ``only`` limits the choice to those
+    request ids (an empty collection claims nothing) and ``exclude`` skips
+    those ids: the worker runs the requests suspected of crashing the last
+    process on their own (see :func:`recover_interrupted`).
     """
     now = _canonical_iso(now_iso) if now_iso is not None else _utc_now()
+    ids = _id_filter(only, exclude)
+    if ids is None:
+        return None
+    id_sql, id_params = ids
     with write() as conn:
+        # id_sql only holds placeholders: the ids are parameters.
         before = conn.execute(
-            """SELECT * FROM requests
-               WHERE status = ? AND (not_before IS NULL OR not_before <= ?)
-               ORDER BY COALESCE(not_before, created_at), id LIMIT 1""",
-            (Status.QUEUED, now),
+            f"""SELECT * FROM requests
+                WHERE status = ? AND (not_before IS NULL OR not_before <= ?){id_sql}
+                ORDER BY COALESCE(not_before, created_at), id LIMIT 1""",
+            (Status.QUEUED, now, *id_params),
         ).fetchone()
-        return _claim_row(conn, before, now)
+        return _claim_row(conn, before, now, version)
 
 
 def claim_request(
-    request_id: int, *, now_iso: str | None = None
+    request_id: int, *, now_iso: str | None = None, version: str | None = None
 ) -> dict[str, Any] | None:
     """Like :func:`claim_next_request` for one id (queued and due only)."""
     now = _canonical_iso(now_iso) if now_iso is not None else _utc_now()
@@ -1286,7 +1479,7 @@ def claim_request(
                WHERE id = ? AND status = ? AND (not_before IS NULL OR not_before <= ?)""",
             (request_id, Status.QUEUED, now),
         ).fetchone()
-        return _claim_row(conn, before, now)
+        return _claim_row(conn, before, now, version)
 
 
 def mark_sending(request_id: int) -> bool:
@@ -1468,17 +1661,71 @@ def set_request_fields(request_id: int, **fields: Any) -> None:
         _update_fields(conn, request_id, values, now)
 
 
-def recover_interrupted(*, rehydrate: bool, max_attempts: int) -> dict[str, int]:
+def set_backend(request_id: int, backend: str | None) -> bool:
+    """Record the extractor that served the current attempt of a request.
+
+    ``backend`` is ``"yt-dlp"`` or a fallback backend name
+    (``src.fallback.BACKENDS``); None or a blank string clears it. Values are
+    stripped and clipped to :data:`MAX_BACKEND_LENGTH`. Appends one
+    ``request_updated`` event; False when the request does not exist.
+    """
+    if backend is not None and not isinstance(backend, str):
+        raise TypeError("backend must be a string or None")
+    value = (backend or "").strip()[:MAX_BACKEND_LENGTH] or None
+    now = _utc_now()
+    with write() as conn:
+        return _update_fields(conn, request_id, {"backend": value}, now)
+
+
+class Recovery(dict[str, int]):
+    """What :func:`recover_interrupted` did.
+
+    A dict of counts (``requeued``, ``failed``, ``failed_sending``,
+    ``aborted``) for the logs, plus the ids it changed, in the order it
+    settled them (``processing`` rows, then ``sending``, then ``queued``, each
+    by id): ``requeued_ids`` (``processing`` rows put back in the queue: one
+    of them may have crashed the last process), ``failed_ids`` (all the rows it
+    failed) and ``aborted_ids``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(requeued=0, failed=0, failed_sending=0, aborted=0)
+        self.requeued_ids: list[int] = []
+        self.failed_ids: list[int] = []
+        self.aborted_ids: list[int] = []
+
+    def _record(self, outcome: str, request_id: int) -> None:
+        self[outcome] += 1
+        ids = {
+            "requeued": self.requeued_ids,
+            "failed": self.failed_ids,
+            "failed_sending": self.failed_ids,
+            "aborted": self.aborted_ids,
+        }[outcome]
+        ids.append(request_id)
+
+
+def recover_interrupted(
+    *,
+    rehydrate: bool,
+    max_attempts: int,
+    retry_delay: Callable[[int], float] | None = None,
+) -> Recovery:
     """Worker startup: settle requests left behind by a previous process.
 
     ``processing`` -> ``queued`` (``failed``/``interrupted`` once attempts >=
     max_attempts; ``aborted`` when not rehydrating); ``sending`` -> ``failed``
     (``interrupted_while_sending``: the upload may have happened, never resend
     automatically); when not rehydrating, ``queued`` -> ``aborted``.
+    A requeued row waits ``retry_delay(attempts)`` seconds (the worker passes
+    ``pipeline.retry_delay``; None = due at once), like a retry: when it is
+    what crashed the process, the rest of the queue goes first instead of
+    the crash repeating at once. Returns a :class:`Recovery` (counts + ids).
     Assumes no other worker process is alive.
     """
-    now = _utc_now()
-    counts = {"requeued": 0, "failed": 0, "failed_sending": 0, "aborted": 0}
+    current = time.time()
+    now = iso_from_ts(current)
+    result = Recovery()
     with write() as conn:
         processing = conn.execute(
             "SELECT * FROM requests WHERE status = ? ORDER BY id", (Status.PROCESSING,)
@@ -1494,11 +1741,14 @@ def recover_interrupted(*, rehydrate: bool, max_attempts: int) -> dict[str, int]
                 }
             elif rehydrate:
                 outcome, target = "requeued", Status.QUEUED
-                assignments = {"not_before": None}
+                not_before = None
+                if retry_delay is not None:
+                    not_before = iso_from_ts(current + max(0.0, retry_delay(attempts)))
+                assignments = {"not_before": not_before}
             else:
                 outcome, target = "aborted", Status.ABORTED
                 assignments = {"error_code": "interrupted"}
-            counts[outcome] += _apply_transition(
+            if _apply_transition(
                 conn,
                 row,
                 allowed_from=(Status.PROCESSING,),
@@ -1507,12 +1757,13 @@ def recover_interrupted(*, rehydrate: bool, max_attempts: int) -> dict[str, int]
                 assignments=assignments,
                 history="interrupted",
                 details=f"processing interrupted (attempt {attempts}) -> {target}",
-            )
+            ):
+                result._record(outcome, int(row["id"]))
         sending = conn.execute(
             "SELECT * FROM requests WHERE status = ? ORDER BY id", (Status.SENDING,)
         ).fetchall()
         for row in sending:
-            counts["failed_sending"] += _apply_transition(
+            if _apply_transition(
                 conn,
                 row,
                 allowed_from=(Status.SENDING,),
@@ -1525,13 +1776,14 @@ def recover_interrupted(*, rehydrate: bool, max_attempts: int) -> dict[str, int]
                 },
                 history="interrupted",
                 details="sending interrupted -> failed",
-            )
+            ):
+                result._record("failed_sending", int(row["id"]))
         if not rehydrate:
             queued = conn.execute(
                 "SELECT * FROM requests WHERE status = ? ORDER BY id", (Status.QUEUED,)
             ).fetchall()
             for row in queued:
-                counts["aborted"] += _apply_transition(
+                if _apply_transition(
                     conn,
                     row,
                     allowed_from=(Status.QUEUED,),
@@ -1539,8 +1791,9 @@ def recover_interrupted(*, rehydrate: bool, max_attempts: int) -> dict[str, int]
                     now=now,
                     history=Status.ABORTED,
                     details="aborted at startup (rehydrate disabled)",
-                )
-    return counts
+                ):
+                    result._record("aborted", int(row["id"]))
+    return result
 
 
 def cancel_queued(*, chat_id: int | None = None, actor: str | None = None) -> list[int]:
@@ -1705,24 +1958,45 @@ REQUEST_SORT_COLUMNS: dict[str, str] = {
     "not_before": "not_before",
 }
 _SORT_ORDERS = {"asc": "ASC", "desc": "DESC"}
-_FILTER_COLUMNS = ("provider", "media_type", "error_code", "chat_type")
+_FILTER_COLUMNS = (
+    "provider",
+    "site",
+    "media_type",
+    "error_code",
+    "chat_type",
+    "processed_version",
+    "backend",
+)
+# Filter columns where "" also means unknown (backfill_sites stores "" for a
+# row it could not classify, so that it is not retried forever; a version or
+# backend is either known or missing).
+_BLANK_IS_UNKNOWN = frozenset({"site", "processed_version", "backend"})
+# Filter columns compared case-insensitively: extractor keys are stored as
+# yt-dlp spells them ("TikTok") and the GUI sends them lowercase.
+_NOCASE_FILTERS = frozenset({"provider"})
 
 
 def _in_or_null(
     column: str, values: str | Sequence[str | None] | None
 ) -> tuple[str | None, list[Any]]:
-    """``column IN (...)``; ``None`` / ``"none"`` items mean ``IS NULL``."""
+    """``column IN (...)``; ``None`` / ``"none"`` items mean ``IS NULL``
+    (also ``""`` and ``column = ''`` for the columns of _BLANK_IS_UNKNOWN)."""
     if values is None:
         return None, []
     items = [values] if isinstance(values, str) else list(values)
     if not items:
         return "0", []
-    named = [str(item) for item in items if item is not None and item != "none"]
+    blank = column in _BLANK_IS_UNKNOWN
+    unknown: tuple[Any, ...] = (None, "none", "") if blank else (None, "none")
+    named = [str(item) for item in items if item not in unknown]
     parts: list[str] = []
     if named:
-        parts.append(f"{column} IN ({_marks(len(named))})")
+        collate = " COLLATE NOCASE" if column in _NOCASE_FILTERS else ""
+        parts.append(f"{column}{collate} IN ({_marks(len(named))})")
     if len(named) != len(items):
         parts.append(f"{column} IS NULL")
+        if blank:
+            parts.append(f"{column} = ''")
     return "(" + " OR ".join(parts) + ")", named
 
 
@@ -1732,28 +2006,41 @@ def _request_filters(
     q: str | None,
     *,
     provider: str | Sequence[str | None] | None = None,
+    site: str | Sequence[str | None] | None = None,
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
+    processed_version: str | Sequence[str | None] | None = None,
+    backend: str | Sequence[str | None] | None = None,
     user_id: int | None = None,
     created_from: str | datetime | None = None,
     created_to: str | datetime | None = None,
 ) -> tuple[str, list[Any]]:
     """WHERE clause of :func:`list_requests` / :func:`count_requests`.
 
-    ``provider``, ``media_type``, ``error_code`` and ``chat_type`` are one
-    value or a list (an item ``None`` or ``"none"`` matches NULL);
+    ``status`` is one status or a list of them; the pseudo-status
+    :data:`DEFERRED_FILTER` (``"deferred"``) matches the ``queued`` rows whose
+    ``not_before`` is in the future, OR-ed with the other items (``queued``
+    keeps matching every queued row, deferred or not).
+    ``provider``, ``site``, ``media_type``, ``error_code``, ``chat_type``,
+    ``processed_version`` and ``backend`` are one value or a list (an item
+    ``None`` or ``"none"`` matches NULL; for ``site``, ``processed_version``
+    and ``backend`` also ``""``, and it matches the blank ``""`` rows too);
     ``created_from`` is inclusive and ``created_to`` exclusive.
     """
     clauses: list[str] = []
     params: list[Any] = []
     if status is not None:
         statuses = [status] if isinstance(status, str) else list(status)
-        if statuses:
-            clauses.append(f"status IN ({_marks(len(statuses))})")
-            params.extend(str(item) for item in statuses)
-        else:
-            clauses.append("0")
+        named = [str(item) for item in statuses if str(item) != DEFERRED_FILTER]
+        parts: list[str] = []
+        if named:
+            parts.append(f"status IN ({_marks(len(named))})")
+            params.extend(named)
+        if len(named) != len(statuses):
+            parts.append("(status = ? AND not_before > ?)")
+            params.extend((Status.QUEUED, _utc_now()))
+        clauses.append("(" + " OR ".join(parts) + ")" if parts else "0")
     if chat_id is not None:
         clauses.append("chat_id = ?")
         params.append(chat_id)
@@ -1768,7 +2055,15 @@ def _request_filters(
     lists = dict(
         zip(
             _FILTER_COLUMNS,
-            (provider, media_type, error_code, chat_type),
+            (
+                provider,
+                site,
+                media_type,
+                error_code,
+                chat_type,
+                processed_version,
+                backend,
+            ),
             strict=True,
         )
     )
@@ -1810,9 +2105,12 @@ def list_requests(
     chat_id: int | None = None,
     q: str | None = None,
     provider: str | Sequence[str | None] | None = None,
+    site: str | Sequence[str | None] | None = None,
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
+    processed_version: str | Sequence[str | None] | None = None,
+    backend: str | Sequence[str | None] | None = None,
     user_id: int | None = None,
     created_from: str | datetime | None = None,
     created_to: str | datetime | None = None,
@@ -1833,9 +2131,12 @@ def list_requests(
         chat_id,
         q,
         provider=provider,
+        site=site,
         media_type=media_type,
         error_code=error_code,
         chat_type=chat_type,
+        processed_version=processed_version,
+        backend=backend,
         user_id=user_id,
         created_from=created_from,
         created_to=created_to,
@@ -1856,9 +2157,12 @@ def count_requests(
     chat_id: int | None = None,
     q: str | None = None,
     provider: str | Sequence[str | None] | None = None,
+    site: str | Sequence[str | None] | None = None,
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
+    processed_version: str | Sequence[str | None] | None = None,
+    backend: str | Sequence[str | None] | None = None,
     user_id: int | None = None,
     created_from: str | datetime | None = None,
     created_to: str | datetime | None = None,
@@ -1869,9 +2173,12 @@ def count_requests(
         chat_id,
         q,
         provider=provider,
+        site=site,
         media_type=media_type,
         error_code=error_code,
         chat_type=chat_type,
+        processed_version=processed_version,
+        backend=backend,
         user_id=user_id,
         created_from=created_from,
         created_to=created_to,
@@ -1880,6 +2187,50 @@ def count_requests(
         return int(
             conn.execute(f"SELECT COUNT(*) FROM requests{where}", params).fetchone()[0]
         )
+
+
+def backfill_sites(
+    classify: Callable[[str | None, str | None], str | None],
+    *,
+    batch: int = 500,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Fill ``requests.site`` where it is NULL; return the rows updated.
+
+    ``classify(provider, url)`` gives the site of a row (the caller passes
+    ``providers.site_of``: this module does not import the link code); its
+    ``None`` is stored as ``""``, so an unclassifiable row is never read
+    again. The rows are read ``batch`` at a time in id order and each batch
+    is written in its own short transaction (``... WHERE id = ? AND site IS
+    NULL``): the bot and the GUI may run it at the same time and requests
+    created meanwhile already have their site. ``should_stop`` is checked
+    between batches. An exception of ``classify`` stops the backfill (it is
+    retried at the next start).
+    """
+    size = max(1, int(batch))
+    updated = 0
+    last_id: int | None = None
+    while not (should_stop is not None and should_stop()):
+        with connect() as conn:
+            rows = conn.execute(
+                """SELECT id, provider, url FROM requests
+                   WHERE site IS NULL AND id > ? ORDER BY id LIMIT ?""",
+                (-(2**63) if last_id is None else last_id, size),
+            ).fetchall()
+        if not rows:
+            break
+        values = [
+            (classify(row["provider"], row["url"]) or "", row["id"]) for row in rows
+        ]
+        last_id = int(rows[-1]["id"])
+        with write() as conn:
+            for site, request_id in values:
+                cursor = conn.execute(
+                    "UPDATE requests SET site = ? WHERE id = ? AND site IS NULL",
+                    (str(site), request_id),
+                )
+                updated += max(0, cursor.rowcount)
+    return updated
 
 
 def count_active_for_chat(chat_id: int) -> int:
@@ -1896,36 +2247,76 @@ def count_active_for_chat(chat_id: int) -> int:
 def accepted_times(chat_id: int, since_iso: str) -> list[float]:
     """Epoch slots (sorted) of the chat's accepted requests since ``since_iso``.
 
-    Accepted = :data:`ACCEPTED_STATUSES`. Rows created before
-    ``chat_limits.reset_at`` are ignored. The slot (``requests.slot_at``) is
-    fixed at submission: ``COALESCE(not_before, created_at)``, so requests
-    deferred at submit count at their ``not_before``. Claims and retries
-    (:func:`defer_request`) never move it; :func:`requeue_requests` gives the
-    row a new one (the requeue time).
+    Accepted = :data:`ACCEPTED_STATUSES`, except the ``failed`` rows whose
+    ``error_code`` is in :data:`QUOTA_EXEMPT_ERROR_CODES` (failures the user
+    cannot avoid give their slot back). For the codes in
+    :data:`QUOTA_CAPPED_EXEMPT_ERROR_CODES` (which a user can provoke at will)
+    the exemption is capped: at most :data:`QUOTA_CAPPED_EXEMPTIONS` of them
+    in any :data:`QUOTA_CAPPED_EXEMPTION_WINDOW` seconds are left out, the
+    others count. Rows created before ``chat_limits.reset_at`` are ignored.
+    The slot (``requests.slot_at``) is fixed at submission:
+    ``COALESCE(not_before, created_at)``, so requests deferred at submit count
+    at their ``not_before``. Claims and retries (:func:`defer_request`) never
+    move it; :func:`requeue_requests` gives the row a new one (the requeue
+    time).
     """
     since = _canonical_iso(since_iso)
+    since_ts = ts_from_iso(since)
+    # The capped exemptions of the hour before the window decide whether the
+    # first capped failures inside it are exempt, so that hour is read too.
+    lookback = _canonical_iso(iso_from_ts(since_ts - QUOTA_CAPPED_EXEMPTION_WINDOW))
+    free = tuple(
+        code
+        for code in QUOTA_EXEMPT_ERROR_CODES
+        if code not in QUOTA_CAPPED_EXEMPT_ERROR_CODES
+    )
     with connect() as conn:
         # One index range per status on (chat_id, status, slot_at): only the
-        # window is read. The unary + makes reset_at a plain filter, so the
-        # planner never prefers a created_at range over the whole history.
+        # window is read. The unary + makes reset_at and the exemption plain
+        # filters, so the planner never prefers a created_at range over the
+        # whole history. IFNULL: a failure without a code still counts.
         rows = conn.execute(
-            f"""SELECT slot_at FROM requests
+            f"""SELECT slot_at,
+                       +status = ? AND IFNULL(error_code, '')
+                           IN ({_marks(len(QUOTA_CAPPED_EXEMPT_ERROR_CODES))})
+                FROM requests
                 WHERE chat_id = ?
                   AND status IN ({_marks(len(ACCEPTED_STATUSES))})
                   AND slot_at >= ?
                   AND +created_at >= COALESCE(
                       (SELECT reset_at FROM chat_limits WHERE chat_id = ?), '')
+                  AND NOT (+status = ? AND IFNULL(error_code, '')
+                           IN ({_marks(len(free))}))
                 ORDER BY slot_at""",
-            (chat_id, *ACCEPTED_STATUSES, since, chat_id),
+            (
+                Status.FAILED,
+                *QUOTA_CAPPED_EXEMPT_ERROR_CODES,
+                chat_id,
+                *ACCEPTED_STATUSES,
+                lookback,
+                chat_id,
+                Status.FAILED,
+                *free,
+            ),
         ).fetchall()
     times: list[float] = []
-    for row in rows:
+    exempted: deque[float] = deque()  # slots of the capped exemptions granted
+    for slot_at, capped in rows:
         try:
-            times.append(ts_from_iso(row[0]))
+            slot = ts_from_iso(slot_at)
         except (TypeError, ValueError):
             logger.warning(
-                "Ignoring an invalid timestamp %r of chat %s", row[0], chat_id
+                "Ignoring an invalid timestamp %r of chat %s", slot_at, chat_id
             )
+            continue
+        if capped:
+            while exempted and exempted[0] <= slot - QUOTA_CAPPED_EXEMPTION_WINDOW:
+                exempted.popleft()
+            if len(exempted) < QUOTA_CAPPED_EXEMPTIONS:
+                exempted.append(slot)
+                continue
+        if slot >= since_ts:
+            times.append(slot)
     return times
 
 
@@ -2131,6 +2522,59 @@ def latest_event_id() -> int:
         )
 
 
+def unprocessed_endings_after(
+    last_id: int, limit: int = 500
+) -> tuple[int, list[dict[str, Any]]]:
+    """Requests that left the queue without being processed, from the event log.
+
+    Reads the ``request_status`` events with id > ``last_id`` that moved a
+    ``queued`` request to ``cancelled`` (an admin, maybe from the GUI
+    process) or ``aborted`` (startup with rehydrate disabled). Returns
+    ``(cursor, rows)``: the id to pass next time and the CURRENT rows of
+    those requests, in event order. At most ``limit`` candidate events are
+    read per call (the cursor then stops at the last one read). A request
+    may have changed again since (e.g. requeued): callers check ``status``.
+    The cursor goes back to the newest id when the log restarted below
+    ``last_id``.
+    """
+    page = min(max(int(limit), 1), MAX_EVENTS_PAGE)
+    # The writer is _append_event (compact JSON): a cheap pre-filter, the
+    # decoded payload decides.
+    patterns = [f'%"status":"{status}"%' for status in UNPROCESSED_END_STATUSES]
+    likes = " OR ".join("raw LIKE ?" for _ in patterns)
+    with connect() as conn, _read_snapshot(conn):
+        top = int(
+            conn.execute("SELECT COALESCE(MAX(id), 0) FROM updates").fetchone()[0]
+        )
+        if top <= int(last_id):
+            return top, []
+        events = conn.execute(
+            f"""SELECT id, raw, created_at FROM updates
+                WHERE id > ? AND id <= ? AND ({likes}) ORDER BY id LIMIT ?""",
+            (int(last_id), top, *patterns, page),
+        ).fetchall()
+        cursor = top if len(events) < page else int(events[-1]["id"])
+        wanted: list[int] = []
+        for row in events:
+            event = _decode_event(row)
+            request_id = event.get("request_id")
+            if (
+                event["type"] == EventType.REQUEST_STATUS
+                and event.get("status") in UNPROCESSED_END_STATUSES
+                and event.get("previous") == Status.QUEUED
+                and isinstance(request_id, int)
+                and request_id not in wanted
+            ):
+                wanted.append(request_id)
+        rows: dict[int, dict[str, Any]] = {}
+        for chunk in _chunks(wanted, _SQL_CHUNK):
+            for row in conn.execute(
+                f"SELECT * FROM requests WHERE id IN ({_marks(len(chunk))})", chunk
+            ):
+                rows[int(row["id"])] = dict(row)
+    return cursor, [rows[request_id] for request_id in wanted if request_id in rows]
+
+
 # ---------------------------------------------------------------------------
 # Chat limits
 # ---------------------------------------------------------------------------
@@ -2190,7 +2634,8 @@ def reset_chat_limit(chat_id: int, *, actor: str | None = None) -> None:
 
 def reset_all_chat_limits(*, actor: str | None = None) -> int:
     """:func:`reset_chat_limit` for every chat with accepted requests or a
-    limit row, in one transaction; returns the number of chats reset."""
+    limit row, in one transaction; returns the number of chats reset. The
+    event also records how many of them were blocked (``unblocked``)."""
     now = _utc_now()
     with write() as conn:
         conn.execute(
@@ -2201,6 +2646,9 @@ def reset_all_chat_limits(*, actor: str | None = None) -> int:
                 ON CONFLICT(chat_id) DO NOTHING""",
             (now, *ACCEPTED_STATUSES),
         )
+        unblocked = conn.execute(
+            "SELECT COUNT(*) FROM chat_limits WHERE blocked_until > ?", (now,)
+        ).fetchone()[0]
         count = conn.execute(
             "UPDATE chat_limits SET reset_at = ?, blocked_until = NULL, updated_at = ?",
             (now, now),
@@ -2208,7 +2656,12 @@ def reset_all_chat_limits(*, actor: str | None = None) -> int:
         _append_event(
             conn,
             EventType.CHAT_UNLIMITED_ALL,
-            {"count": count, "actor": actor, "reset_at": now},
+            {
+                "count": count,
+                "unblocked": int(unblocked),
+                "actor": actor,
+                "reset_at": now,
+            },
             now,
         )
     return int(count)

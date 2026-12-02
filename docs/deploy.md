@@ -94,6 +94,10 @@ docker compose logs -f bot
   aggiunte anche alla sezione `environment`.
 - Cookie per i siti che richiedono il login: monta il file in sola lettura e
   imposta `YTDLP_COOKIES_PATH` (esempio commentato nel file).
+- Per far uscire i download da una VPN WireGuard ci sono
+  `docker-compose.vpn-proxy.yml` (solo i download) e
+  `docker-compose.vpn-full.yml` (tutto il traffico del bot): vedi
+  [VPN in uscita](vpn.md#docker-compose).
 
 ## Kubernetes con Helm
 
@@ -129,8 +133,12 @@ Cosa viene creato:
   `0` ferma il bot), strategia `Recreate` (il vecchio pod si ferma prima che
   parta il nuovo), probe di avvio e liveness su `/health` e di readiness su
   `/ready`, `WORKER_SHUTDOWN_TIMEOUT` pari al grace
-  period meno 15 secondi, emptyDir con `sizeLimit` su `/tmp` per download e
-  conversioni.
+  period meno 45 secondi (minimo 0: small 60 → 15, medium 180 → 135, large
+  300 → 255), emptyDir con `sizeLimit` su `/tmp` per download e conversioni.
+  I 45 secondi servono al resto dell'arresto dopo quel timeout: smettere di
+  ricevere gli aggiornamenti, attendere gli handler in corso (10 s), lasciare
+  alle richieste annullate 15 secondi per tornare in coda, inviare gli avvisi
+  e fermare i task in background, come la regola dello stop timeout di Docker.
 - **PVC del database** (`<release>-social-media-reuploader-data`,
   `ReadWriteOnce`, 1Gi): abilitato di default e conservato da `helm uninstall`
   (`helm.sh/resource-policy: keep`).
@@ -273,6 +281,16 @@ richieste con `WEBHOOK_SECRET` (dal Secret del bot, oppure derivato dal token).
 
 ### Cookie per i siti con login
 
+Molti siti rifiutano i download anonimi da gran parte degli IP dei server,
+anche per contenuti pubblici: **Reddit**, **TikTok** e spesso **Facebook**
+richiedono i cookie come Instagram. Senza cookie il bot risponde che il sito
+richiede l'accesso con un account e che il bot non ne ha uno configurato (con
+i cookie configurati: che il contenuto è privato o richiede l'accesso). Per
+TikTok e Instagram il bot prova prima il fallback senza cookie (vedi
+[Configurazione](configuration.md#fallback-senza-cookie-come-funziona)), che
+però non apre i post privati o con limiti di età e per TikTok si ferma a video
+H.264, di solito tra 540p e 720p.
+
 ```bash
 kubectl -n smr create secret generic smr-cookies --from-file=cookies.txt
 helm upgrade --install smr oci://ghcr.io/lucaam/charts/social-media-reuploader \
@@ -325,6 +343,17 @@ aperta in un browser. Esempio con TikTok:
 
 Il file dà accesso all'account: tienilo con permessi `600` e fuori dai commit
 (`cookies.txt` è in `.gitignore`).
+
+### Uscita da una VPN
+
+Con `vpn.enabled: true` il pod del bot ha un sidecar WireGuard e i download
+escono dall'indirizzo del server VPN (ad esempio ProtonVPN Free) invece che da
+quello del cluster. `vpn.mode: proxy` (default) fa passare dalla VPN solo
+yt-dlp, il fallback senza cookie e la risoluzione dei link, senza privilegi;
+`vpn.mode: full` usa gluetun e fa passare tutto il traffico del bot con kill
+switch, ma richiede Pod Security `privileged`. La configurazione WireGuard sta
+in un Secret che crei tu. Passi, verifiche e problemi frequenti in
+[VPN in uscita](vpn.md).
 
 ### Persistenza e scheduling
 

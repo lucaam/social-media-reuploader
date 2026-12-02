@@ -14,9 +14,13 @@ Both modes serve /health, /ready and /metrics on ``config.HOST:config.PORT``
 (see :mod:`src.http_server`) and use the same handlers (:mod:`src.handlers`).
 
 Startup: logging -> configuration problems and summary -> token format and
-webhook settings checks -> ``db.init_db()`` -> HTTP server -> getMe (token
-check) -> ``providers.warm_up()`` (in a thread) -> ``WorkerPool.start()`` ->
-receive updates.
+webhook settings checks -> ``db.init_db()`` (then ``db.backfill_sites()`` in a
+background thread: the site of requests recorded by older versions) -> HTTP
+server -> getMe (token check; the result goes to the handlers and to the
+worker heartbeat; setMyCommands in the background) -> ``providers.warm_up()``
+(in a thread) -> ``WorkerPool.start()`` -> receive updates. A database that
+cannot be opened (read-only or missing data directory) ends the startup with
+one ERROR line and exit code 1.
 
 Shutdown on SIGTERM/SIGINT (a second signal forces it): stop receiving
 updates -> wait for running update handlers -> ``WorkerPool.stop()`` -> close
@@ -37,6 +41,8 @@ import logging
 import os
 import re
 import signal
+import sqlite3
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
@@ -94,6 +100,8 @@ POLLING_TIMEOUT = 10  # getUpdates long-poll seconds
 HANDLER_CONCURRENCY = 32  # update handlers running at the same time (polling)
 HANDLER_DRAIN_SECONDS = 10.0  # wait for running handlers at shutdown
 POLLING_STOP_SECONDS = 15.0
+BACKFILL_STOP_SECONDS = 10.0  # wait for the site backfill thread at shutdown
+COMMANDS_STOP_SECONDS = 2.0  # wait for setMyCommands at shutdown
 TRACKER_KEY = "update_tracker"
 MISSING_TOKEN_MESSAGE = (
     "BOT_TOKEN is not set: create a bot with @BotFather and start the bot with "
@@ -380,6 +388,25 @@ BotFactory = Callable[[str], Bot]
 PoolFactory = Callable[[str], Any]
 
 
+def backfill_sites(stop: threading.Event | None = None) -> int:
+    """Fill the site of the requests that have none (blocking; run in a thread).
+
+    Requests recorded before schema version 6 have ``site`` NULL; this
+    classifies them with :func:`providers.site_of`. Failures are logged, never
+    raised: the backfill is retried at the next start.
+    """
+    try:
+        count = db.backfill_sites(
+            providers.site_of, should_stop=stop.is_set if stop else None
+        )
+    except Exception:
+        logger.warning("Cannot backfill the site of the requests", exc_info=True)
+        return 0
+    if count:
+        logger.info("Backfilled the site of %d requests", count)
+    return count
+
+
 class BotApp:
     """One bot process: HTTP server, worker pool and update receiver."""
 
@@ -412,6 +439,9 @@ class BotApp:
         self._webhook: WebhookSettings | None = None
         self._polling_task: asyncio.Task[None] | None = None
         self._shutdown_started = False
+        self._backfill_stop = threading.Event()
+        self._backfill_task: asyncio.Task[None] | None = None
+        self._commands_task: asyncio.Task[None] | None = None
 
     # -- public -------------------------------------------------------------
     @property
@@ -460,7 +490,10 @@ class BotApp:
             raise StartupError(
                 "BOT_TOKEN is not a valid bot token", EXIT_CONFIG
             ) from exc
-        await db.aio(db.init_db)
+        await self._init_db()
+        self._backfill_task = asyncio.create_task(
+            asyncio.to_thread(backfill_sites, self._backfill_stop)
+        )
         if self.mode == "polling":
             self.state.polling = http_server.PollingMonitor()
             bot.session.middleware(self.state.polling)
@@ -487,6 +520,12 @@ class BotApp:
         if me is None or self._stop.is_set():
             return
         dispatcher["bot_info"] = me
+        # The worker heartbeat tells the console whether the bot can see the
+        # links of groups (getMe's can_read_all_group_messages).
+        self._pool.bot_info = me
+        self._commands_task = asyncio.create_task(
+            self._register_commands(), name="set-my-commands"
+        )
         await asyncio.to_thread(providers.warm_up)
         if self._stop.is_set():
             return
@@ -499,6 +538,50 @@ class BotApp:
             await self._start_webhook()
         else:
             await self._start_polling()
+
+    async def _init_db(self) -> None:
+        """Create or migrate the database; one clear line when it cannot be opened.
+
+        A read-only or missing data directory (a volume without fsGroup, the
+        wrong owner, NFS) is a configuration problem, not a crash: the
+        process exits with 1 after a single ERROR line, without a traceback.
+        """
+        try:
+            await db.aio(db.init_db)
+        except (sqlite3.OperationalError, OSError) as exc:
+            cause = exc.__cause__ if isinstance(exc.__cause__, sqlite3.Error) else exc
+            message = f"Cannot open the database {db._db_path()} (REQUESTS_DB): {cause}"
+            if "locked" not in str(cause).lower():
+                message += (
+                    ". The directory must be writable by uid 1000 (check the "
+                    "volume / fsGroup; on NFS set SQLITE_JOURNAL_MODE=delete)"
+                )
+            raise StartupError(message) from exc
+
+    async def _register_commands(self) -> None:
+        """The command menus (setMyCommands); best effort, never fatal."""
+        menus = (
+            ("all_private_chats", handlers.BOT_COMMANDS),
+            ("all_group_chats", handlers.GROUP_BOT_COMMANDS),
+        )
+        for scope, commands in menus:
+            try:
+                result = await telegram_api.set_my_commands(
+                    self.token,
+                    [{"command": name, "description": text} for name, text in commands],
+                    scope={"type": scope},
+                )
+            except Exception:  # never fatal
+                logger.warning("Could not register the bot commands", exc_info=True)
+                return
+            if not result.get("ok"):
+                logger.warning(
+                    "Could not register the bot commands for %s: %s",
+                    scope,
+                    telegram_api.redact(result.get("description"), self.token),
+                )
+                return
+        logger.info("Bot commands registered (/start, /help, /scarica)")
 
     async def _start_http(self, app: web.Application) -> None:
         try:
@@ -645,6 +728,8 @@ class BotApp:
         await self._stop_receiving()
         await self._drain_handlers()
         await self._stop_pool()
+        await self._stop_backfill()
+        await self._stop_commands()
         await self._close_clients()
         if self._runner is not None:
             await self._runner.cleanup()
@@ -681,6 +766,26 @@ class BotApp:
                 tracker.active,
                 HANDLER_DRAIN_SECONDS,
             )
+
+    async def _stop_backfill(self) -> None:
+        task = self._backfill_task
+        if task is None:
+            return
+        self._backfill_stop.set()  # checked between batches
+        await asyncio.wait({task}, timeout=BACKFILL_STOP_SECONDS)
+        if not task.done():
+            logger.warning(
+                "The site backfill did not stop in %.0fs", BACKFILL_STOP_SECONDS
+            )
+
+    async def _stop_commands(self) -> None:
+        task = self._commands_task
+        if task is None or task.done():
+            return
+        await asyncio.wait({task}, timeout=COMMANDS_STOP_SECONDS)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
 
     async def _stop_pool(self) -> None:
         if self._pool is None or not self._pool_start_attempted:

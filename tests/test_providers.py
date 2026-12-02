@@ -34,6 +34,7 @@ def _default_settings(monkeypatch):
     monkeypatch.setattr(config, "BLOCKED_PROVIDERS", (), raising=False)
     monkeypatch.setattr(config, "ALLOW_COLLECTION_LINKS", False, raising=False)
     monkeypatch.setattr(config, "YTDLP_PROXY", None, raising=False)
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", True, raising=False)
     providers._reset_for_tests()
     yield
     providers._reset_for_tests()
@@ -716,6 +717,7 @@ def test_match_provider_cleans_the_url_for_yt_dlp():
         name="YouTube",
         url=f"https://www.youtube.com/watch?v={YT_ID}",
         normalized_url=f"https://youtube.com/watch?v={YT_ID}",
+        site="youtube",
     )
     match = providers.match_provider(f"{YT}?si=xyz&t=10")
     assert match.url == f"{YT}?t=10"
@@ -743,8 +745,6 @@ REFUSED = [
     ("https://www.corriere.it/cronache/notizia-abc123.shtml", Rejection.UNSUPPORTED),
     ("https://www.facebook.com/groups/12345/", Rejection.UNSUPPORTED),
     ("https://x.com/someuser", Rejection.UNSUPPORTED),
-    # TikTok photo-only posts: TikTok's extractor does not claim them.
-    ("https://www.tiktok.com/@user/photo/7234567890123456789", Rejection.UNSUPPORTED),
     # Known DRM sites are answered by an error-only extractor.
     ("https://open.spotify.com/episode/0AbCdEfGhIjKlMnOpQrStU", Rejection.UNSUPPORTED),
     # Open redirectors with nothing to unwrap are never matched themselves.
@@ -1561,6 +1561,17 @@ def test_resolve_uses_http_proxy_only(fake_session, monkeypatch, proxy, expected
     assert session.calls[0][1]["proxy"] == expected
 
 
+def test_resolve_uses_the_environment_proxy_of_yt_dlp(fake_session, monkeypatch):
+    monkeypatch.setattr(config, "YTDLP_PROXY", None, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:3128")
+    session = fake_session({})
+    asyncio.run(providers.resolve_short_link("https://fb.watch/abc/"))
+    assert session.calls[0][1]["proxy"] == "http://proxy:3128"
+    monkeypatch.setenv("HTTPS_PROXY", "socks5://proxy:1080")
+    (problem,) = providers.config_problems()
+    assert "HTTPS_PROXY" in problem and "without the proxy" in problem
+
+
 def test_config_problems_report_a_proxy_the_resolver_cannot_use(monkeypatch):
     assert providers.config_problems() == []
     monkeypatch.setattr(config, "YTDLP_PROXY", "http://proxy:3128", raising=False)
@@ -1782,3 +1793,462 @@ def test_instagram_share_tracking_is_dropped():
     assert match.url == f"{REEL}?img_index=2"  # img_index picks the carousel item
     post = "https://www.instagram.com/p/DgQWHpclwoG/"
     assert providers.match_provider(f"{post}?cnvx=bWQzNTIwZng1cjFh").url == post
+
+
+# ---------------------------------------------------------------------------
+# TikTok and Instagram host forms that their extractors do not claim
+# ---------------------------------------------------------------------------
+TIKTOK_ID = "7662834246607785230"
+TIKTOK_VIDEO = f"https://www.tiktok.com/@bostonalexandra/video/{TIKTOK_ID}"
+TIKTOK_KEY = f"https://tiktok.com/video/{TIKTOK_ID}"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"https://tiktok.com/@bostonalexandra/video/{TIKTOK_ID}",
+        f"tiktok.com/@bostonalexandra/video/{TIKTOK_ID}",
+        f"https://m.tiktok.com/@bostonalexandra/video/{TIKTOK_ID}",
+        f"https://mobile.tiktok.com/@bostonalexandra/video/{TIKTOK_ID}",
+        f"https://tiktok.com/@bostonalexandra/video/{TIKTOK_ID}?_r=1&_t=x",
+        TIKTOK_VIDEO,
+    ],
+)
+def test_tiktok_links_without_www_are_tiktok_links(url):
+    check = providers.check_link(url)
+    assert check.match is not None, check
+    assert (check.match.key, check.match.site) == ("TikTok", "tiktok")
+    assert check.match.url == TIKTOK_VIDEO
+    assert check.match.normalized_url == TIKTOK_KEY
+    assert providers.normalize_url(url) == TIKTOK_KEY
+
+
+@pytest.mark.parametrize("prefix", ["", "www.", "m.", "mobile."])
+@pytest.mark.parametrize(
+    ("domain", "path", "key"),
+    [
+        ("tiktok.com", f"/@u/video/{TIKTOK_ID}", "TikTok"),
+        ("tiktok.com", "/t/ZTabcdefg/", "TikTokVM"),
+        ("instagram.com", "/reel/C9abcDEF123/", "Instagram"),
+        ("instagram.com", "/p/C9abcDEF123/", "Instagram"),
+    ],
+)
+def test_every_host_prefix_of_tiktok_and_instagram(prefix, domain, path, key):
+    check = providers.check_link(f"https://{prefix}{domain}{path}")
+    assert check.match is not None, check
+    assert check.match.key == key
+
+
+def test_tiktok_share_hosts_keep_their_extractor_offline():
+    for url in ("https://vm.tiktok.com/ZMabcdef/", "https://vt.tiktok.com/ZSabcdef/"):
+        check = providers.check_link(url)
+        assert (check.match.key, check.match.url) == ("TikTokVM", url)
+        assert check.resolvable  # still resolved by check_link_async()
+
+
+def test_www_forms_normalize_as_before():
+    assert providers.normalize_url(TIKTOK_VIDEO) == TIKTOK_KEY
+    reel = "https://www.instagram.com/reel/C9abcDEF123/"
+    assert providers.normalize_url(reel) == "https://instagram.com/p/C9abcDEF123"
+    assert providers.normalize_url("https://m.instagram.com/reel/C9abcDEF123/") == (
+        "https://instagram.com/p/C9abcDEF123"
+    )
+
+
+# ---------------------------------------------------------------------------
+# TikTok share links are resolved at intake
+# ---------------------------------------------------------------------------
+VT = "https://vt.tiktok.com/ZSbrDNf8r/"
+VM_DEAD = "https://vm.tiktok.com/ZMMLe39er/"
+
+
+def test_tiktok_share_link_deduplicates_with_the_full_link(fake_session):
+    session = fake_session({VT: FakeResponse(301, f"{TIKTOK_VIDEO}?_r=1&_t=ZS-9A6")})
+    check = asyncio.run(providers.check_link_async(VT))
+    direct = asyncio.run(providers.check_link_async(TIKTOK_VIDEO))
+    assert check.match is not None
+    assert (check.match.key, check.match.site) == ("TikTok", "tiktok")
+    assert check.match.url == TIKTOK_VIDEO
+    assert check.match.normalized_url == direct.match.normalized_url == TIKTOK_KEY
+    # Browsers and plain clients are both redirected: the configured agent.
+    assert [url for url, _ in session.calls] == [VT]
+    assert "Mozilla" in _agents(session)[0]
+
+
+# SEC-4, F3: the sharer's token and account never reach requests.url.
+SHARER = (
+    "_d=secCgYIASAHKAESPgo8YBOnQNnk&sec_user_id=MS4wSECRET"
+    "&user_id=6812345678901234567&sec_uid=MS4wOTHER&share_author_id=1"
+    "&sender_device=pc&share_app_id=1233&source=h5_m&_svg=1&_r=1&_t=ZS-9A6"
+)
+
+
+def test_tiktok_sharer_identifiers_are_stripped(fake_session):
+    direct = providers.check_link(f"{TIKTOK_VIDEO}?{SHARER}")
+    assert direct.url == TIKTOK_VIDEO
+    assert direct.match.url == TIKTOK_VIDEO
+    photo = f"https://www.tiktok.com/@/photo/{TIKTOK_ID}"
+    fake_session({VT: FakeResponse(301, f"{photo}?{SHARER}")})
+    check = asyncio.run(providers.check_link_async(VT))
+    assert check.match.url == photo
+    assert "SECRET" not in check.url and "_d=" not in check.url
+
+
+@pytest.mark.parametrize(
+    "share",
+    [
+        "https://vm.tiktok.com/ZMabcdef/",
+        "https://www.tiktok.com/t/ZTabcdefg/",
+        "tiktok.com/t/ZTabcdefg/",
+    ],
+)
+def test_every_tiktok_share_form_is_resolved(fake_session, share):
+    cleaned = providers.check_link(share).url
+    fake_session({cleaned: FakeResponse(302, TIKTOK_VIDEO)})
+    check = asyncio.run(providers.check_link_async(share))
+    assert check.match.normalized_url == TIKTOK_KEY
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        aiohttp.ClientConnectionError("boom"),
+        TimeoutError(),
+        FakeResponse(404),
+        FakeResponse(200),
+    ],
+)
+def test_tiktok_share_link_that_cannot_be_followed_keeps_its_match(
+    fake_session, outcome
+):
+    fake_session({VT: outcome})
+    check = asyncio.run(providers.check_link_async(VT))
+    assert check.reason is None
+    assert (check.match.key, check.match.url) == ("TikTokVM", VT)
+
+
+@pytest.mark.parametrize(
+    ("home", "url"),
+    [
+        ("https://www.tiktok.com/?_r=1", "https://www.tiktok.com/"),
+        ("https://www.tiktok.com", "https://www.tiktok.com"),
+        ("/", "https://vm.tiktok.com/"),
+    ],
+)
+def test_tiktok_share_link_to_the_home_page_is_removed(fake_session, home, url):
+    session = fake_session({VM_DEAD: FakeResponse(302, home)})
+    check = asyncio.run(providers.check_link_async(VM_DEAD))
+    assert (check.match, check.reason) == (None, Rejection.REMOVED)
+    assert check.url == url
+    # The home page (which redirects to a login wall) is never visited.
+    assert [url for url, _ in session.calls] == [VM_DEAD]
+
+
+def test_tiktok_share_link_to_an_unknown_tiktok_page_is_removed(fake_session):
+    page = "https://www.tiktok.com/foryou?lang=it"
+    session = fake_session({VT: FakeResponse(302, page)})
+    check = asyncio.run(providers.check_link_async(VT))
+    assert (check.match, check.reason) == (None, Rejection.REMOVED)
+    assert len(session.calls) == 1
+
+
+def test_tiktok_share_link_to_a_photo_post(fake_session, monkeypatch):
+    photo = f"https://www.tiktok.com/@u/photo/{TIKTOK_ID}"
+    fake_session({VT: FakeResponse(302, photo)})
+    check = asyncio.run(providers.check_link_async(VT))
+    assert (check.match.key, check.match.normalized_url) == ("TikTok", TIKTOK_KEY)
+
+    providers._reset_for_tests()
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", False)
+    check = asyncio.run(providers.check_link_async(VT))
+    # Not "removed": the post exists, the bot cannot send it.
+    assert (check.match, check.reason) == (None, Rejection.UNSUPPORTED)
+    assert providers.page_kind(check.url) == "tiktok_photo"
+
+
+@pytest.mark.parametrize(
+    ("share", "home"),
+    [
+        ("https://fb.watch/abcDEF123/", "https://www.facebook.com/?ref=sharing"),
+        ("https://www.facebook.com/share/r/1AbCdEfGh/", "https://m.facebook.com/"),
+        (
+            "https://www.instagram.com/share/reel/BAabcdef12/",
+            "https://www.instagram.com/",
+        ),
+        ("https://bit.ly/3AbCdEf", "https://bit.ly/"),
+    ],
+)
+def test_other_share_links_to_their_home_page_are_removed(fake_session, share, home):
+    session = fake_session({share: FakeResponse(302, home)})
+    check = asyncio.run(providers.check_link_async(share))
+    assert (check.match, check.reason) == (None, Rejection.REMOVED)
+    assert len(session.calls) == 1
+
+
+def test_a_shortener_to_another_sites_home_page_is_not_removed(fake_session):
+    fake_session({"https://bit.ly/3AbCdEf": FakeResponse(301, "https://example.com/")})
+    check = asyncio.run(providers.check_link_async("https://bit.ly/3AbCdEf"))
+    assert (check.reason, check.url) == (Rejection.UNSUPPORTED, "https://example.com/")
+
+
+def test_shortener_to_a_tiktok_share_link(fake_session):
+    session = fake_session(
+        {
+            "https://bit.ly/3AbCdEf": FakeResponse(301, VT),
+            VT: FakeResponse(301, TIKTOK_VIDEO),
+        }
+    )
+    check = asyncio.run(providers.check_link_async("https://bit.ly/3AbCdEf"))
+    assert check.match.normalized_url == TIKTOK_KEY
+    assert len(session.calls) == 2
+
+
+def test_shortener_to_a_tiktok_share_link_that_cannot_be_followed(fake_session):
+    fake_session({"https://bit.ly/3AbCdEf": FakeResponse(301, VT)})
+    check = asyncio.run(providers.check_link_async("https://bit.ly/3AbCdEf"))
+    assert (check.match.key, check.match.url) == ("TikTokVM", VT)
+
+
+def test_tiktok_share_links_are_not_resolved_without_resolve(fake_session):
+    session = fake_session({})
+    check = asyncio.run(providers.check_link_async(VT, resolve=False))
+    assert check.match.key == "TikTokVM"
+    assert session.calls == []
+
+
+# ---------------------------------------------------------------------------
+# TikTok photo posts (served by the cookie-less fallback)
+# ---------------------------------------------------------------------------
+PHOTO = f"https://www.tiktok.com/@user/photo/{TIKTOK_ID}"
+
+
+@pytest.mark.parametrize(
+    "url", [PHOTO, f"https://tiktok.com/@user/photo/{TIKTOK_ID}?_r=1", f"{PHOTO}/"]
+)
+def test_tiktok_photo_posts_are_tiktok_links_with_the_fallback(url):
+    check = providers.check_link(url)
+    assert check.match is not None, check
+    assert (check.match.key, check.match.name, check.match.site) == (
+        "TikTok",
+        "TikTok",
+        "tiktok",
+    )
+    assert check.match.url.startswith("https://www.tiktok.com/@user/photo/")
+    # The same key as the video form: one post is never posted twice.
+    assert check.match.normalized_url == TIKTOK_KEY
+    assert providers.normalize_url(url) == providers.normalize_url(
+        f"https://www.tiktok.com/@user/video/{TIKTOK_ID}"
+    )
+    assert providers.site_of(None, url) == "tiktok"
+
+
+def test_tiktok_photo_posts_without_the_fallback(monkeypatch):
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", False)
+    check = providers.check_link(PHOTO)
+    assert (check.match, check.reason, check.extractor_key) == (
+        None,
+        Rejection.UNSUPPORTED,
+        None,
+    )
+    assert providers.page_kind(PHOTO) == "tiktok_photo"
+    assert providers.site_of(None, PHOTO) == "tiktok"
+
+
+def test_tiktok_photo_posts_follow_the_provider_policy(monkeypatch):
+    monkeypatch.setattr(config, "BLOCKED_PROVIDERS", ("tiktok",))
+    assert providers.check_link(PHOTO).reason is Rejection.BLOCKED
+    monkeypatch.setattr(config, "BLOCKED_PROVIDERS", ())
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ("youtube",))
+    assert providers.check_link(PHOTO).reason is Rejection.BLOCKED
+
+
+# ---------------------------------------------------------------------------
+# Typos in ALLOWED_PROVIDERS / BLOCKED_PROVIDERS
+# ---------------------------------------------------------------------------
+def test_an_allowed_provider_typo_is_reported_and_not_listed(monkeypatch):
+    monkeypatch.setattr(
+        config, "ALLOWED_PROVIDERS", "youtube,tiktok,instagram,facebok,X"
+    )
+    assert providers.config_problems() == [
+        "ALLOWED_PROVIDERS entry 'facebok' matches no yt-dlp extractor or site"
+    ]
+    text = providers.supported_sites_text()
+    assert text == "YouTube, TikTok, Instagram e X (Twitter)"
+    assert "facebok" not in text
+    assert providers.supported_site_names() == [
+        "YouTube",
+        "TikTok",
+        "Instagram",
+        "X (Twitter)",
+    ]
+
+
+def test_a_blocked_provider_typo_is_reported(monkeypatch):
+    monkeypatch.setattr(config, "BLOCKED_PROVIDERS", ("tiktokk", "youtube"))
+    (problem,) = providers.config_problems()
+    assert (
+        problem
+        == "BLOCKED_PROVIDERS entry 'tiktokk' matches no yt-dlp extractor or site"
+    )
+    assert "TikTok" in providers.supported_sites_text()
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "youtube",
+        "Youtube",
+        "youtube:tab",
+        "TikTokVM",
+        "x",
+        "9gag",
+        "odysee",
+        "youtube.com",
+        "*.youtube.com",
+        "www.youtube.com",
+        "youtu.be",
+        "vm.tiktok.com",
+        "music.youtube.com",
+        "example.org",
+    ],
+)
+def test_provider_rules_that_match_something_are_not_reported(monkeypatch, rule):
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", (rule,))
+    monkeypatch.setattr(config, "BLOCKED_PROVIDERS", (rule,))
+    assert providers.config_problems() == []
+
+
+@pytest.mark.parametrize("rule", ["facebok", "*", "youtube_", "localhost", "1.2.3.4"])
+def test_provider_rules_that_match_nothing_are_reported(monkeypatch, rule):
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", (rule,))
+    assert len(providers.config_problems()) == 1
+
+
+def test_only_typos_in_allowed_providers_list_no_site(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ("facebok",))
+    assert providers.supported_sites_text() == "nessun sito"
+    assert providers.supported_site_names() == []
+
+
+def test_default_supported_site_names_are_the_popular_sites():
+    names = providers.supported_site_names()
+    assert names[:3] == ["YouTube", "TikTok", "Instagram"]
+    assert providers.supported_sites_text().startswith(", ".join(names))
+
+
+# ---------------------------------------------------------------------------
+# Refused links of a supported site
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("url", "site"),
+    [
+        ("https://x.com/elonmusk", "twitter"),
+        ("https://www.reddit.com/r/videos/", "reddit"),
+        ("https://preview.redd.it/abc.jpg", "reddit"),
+        ("https://www.facebook.com/photo/?fbid=123", "facebook"),
+        ("https://www.instagram.com/natgeo/tagged/", "instagram"),
+        ("https://www.youtube.com/@MrBeast", "youtube"),
+        ("https://example.com/video/1", None),
+        ("https://www.threads.net/@someuser/post/C9abcDEF123", None),
+        ("not a url", None),
+        (None, None),
+    ],
+)
+def test_supported_site(url, site):
+    assert providers.supported_site(url) == site
+
+
+def test_supported_site_follows_the_provider_policy(monkeypatch):
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ("youtube",))
+    assert providers.supported_site("https://x.com/elonmusk") is None
+    assert providers.supported_site("https://www.youtube.com/feed/x") == "youtube"
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ())
+    monkeypatch.setattr(config, "BLOCKED_PROVIDERS", ("x.com",))
+    assert providers.supported_site("https://x.com/elonmusk") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "kind"),
+    [
+        (PHOTO, "tiktok_photo"),
+        (f"https://m.tiktok.com/@user/photo/{TIKTOK_ID}", "tiktok_photo"),
+        (
+            "https://www.instagram.com/stories/natgeo/3412345678901234567/",
+            "instagram_story",
+        ),
+        ("https://instagram.com/stories/natgeo/", "instagram_story"),
+        ("https://www.facebook.com/stories/123456/", "facebook_story"),
+        (TIKTOK_VIDEO, None),
+        ("https://www.instagram.com/p/C9abcDEF123/", None),
+        ("https://example.com/stories/1", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_page_kind(url, kind):
+    assert providers.page_kind(url) == kind
+
+
+# ---------------------------------------------------------------------------
+# Description (caption) of a message
+# ---------------------------------------------------------------------------
+def _entity(text, part, etype):
+    start = text.index(part)
+    return {
+        "type": etype,
+        "offset": len(text[:start].encode("utf-16-le")) // 2,
+        "length": len(part.encode("utf-16-le")) // 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "parts", "expected"),
+    [
+        ("@t_bot https://x.com/a/status/1", [("@t_bot", "mention")], None),
+        (
+            "/scarica@t_bot https://x.com/a/status/1",
+            [("/scarica@t_bot", "bot_command")],
+            None,
+        ),
+        ("@t_bot guarda https://x.com/a/status/1", [("@t_bot", "mention")], "guarda"),
+        ("@T_BOT guarda https://x.com/a/status/1", [("@T_BOT", "mention")], "guarda"),
+        ("@t_bot guarda https://x.com/a/status/1", [], "guarda"),  # no entity
+        ("https://a.com/x e poi https://b.com/y e", [], None),
+        ("https://a.com/x and then https://b.com/y", [], None),
+        ("https://a.com/x oppure https://b.com/y, anche", [], None),
+        ("ok https://a.com/x", [], None),
+        (f"{FIRE} https://a.com/x", [], None),
+        ("guarda: https://a.com/x", [], "guarda"),
+        (
+            "guarda (https://a.com/x) che bello",
+            [("https://a.com/x", "url")],
+            "guarda che bello",
+        ),
+        ("Che ridere! https://a.com/x", [], "Che ridere!"),
+        ("@altro_utente guarda https://a.com/x", [("@altro_utente", "mention")], None),
+        (
+            "guarda questo video\nhttps://a.com/x\n- bellissimo",
+            [],
+            "guarda questo video\nbellissimo",
+        ),
+        ("e poi questo video https://a.com/x", [], "e poi questo video"),
+        ("due link https://a.com/x e https://b.com/y", [], "due link"),
+        ("bello, https://a.com/x e poi https://b.com/y", [], "bello"),
+        ("Tom e Jerry https://a.com/x", [], "Tom e Jerry"),
+    ],
+)
+def test_message_description(text, parts, expected):
+    entities = [_entity(text, part, etype) for part, etype in parts]
+    if expected is None and "@altro_utente" in text:
+        # Other users' mentions are part of the text.
+        expected = "@altro_utente guarda"
+    assert providers.message_description(text, entities, bot_username="t_bot") == (
+        expected
+    )
+
+
+def test_message_description_without_a_bot_username_keeps_mentions():
+    text = "@t_bot guarda https://x.com/a/status/1"
+    assert providers.message_description(text) == "@t_bot guarda"
+    assert providers.message_description(None) is None
+    assert providers.message_description("") is None
