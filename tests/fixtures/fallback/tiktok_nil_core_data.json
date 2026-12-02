@@ -1,0 +1,19 @@
+{
+ "extra": {
+  "fatal_item_ids": [],
+  "logid": "20261202000000FIXTURE",
+  "now": 1796200000000
+ },
+ "log_pb": {
+  "impr_id": "20261202000000FIXTURE"
+ },
+ "results": [
+  {
+   "code": "nil_core_data",
+   "id": 7000000000000000001,
+   "id_str": "7000000000000000001"
+  }
+ ],
+ "status_code": 0,
+ "status_msg": ""
+}
