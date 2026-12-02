@@ -111,6 +111,20 @@ def provider_name(key: str | None) -> str | None:
         return key
 
 
+@lru_cache(maxsize=512)
+def site_name(site: str | None) -> str | None:
+    """Display name of a site ("tiktok" -> "TikTok"); None when unknown."""
+    if not site:
+        return None
+    try:
+        from . import providers
+
+        return providers.site_display_name(site) or site
+    except Exception:  # display only: never break a page for a name
+        logger.warning("Cannot resolve the display name of %r", site, exc_info=True)
+        return site
+
+
 def request_view(
     row: Mapping[str, Any], *, now_iso: str | None = None, detail: bool = False
 ) -> dict[str, Any]:
@@ -128,6 +142,8 @@ def request_view(
         "normalized_url": row.get("normalized_url"),
         "provider": row.get("provider"),
         "provider_name": provider_name(row.get("provider")),
+        "site": row.get("site"),
+        "site_name": site_name(row.get("site")),
         "status": status,
         "deferred": bool(
             status == db.Status.QUEUED
@@ -1094,6 +1110,7 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "user_id",
     "url",
     "provider",
+    "site",
     "media_type",
     "attempts",
     "error_code",
@@ -1281,6 +1298,14 @@ def dashboard(
 
     Totals cover the requests created in ``[now - hours, now]``; ``previous``
     the window before it; ``current`` is a snapshot of the queue.
+
+    ``sites`` groups the requests by canonical site (``requests.site``, see
+    ``providers.site_of``; ``site`` None = not recognised); ``providers``
+    (by yt-dlp extractor key) is kept for compatibility. ``media_types``
+    counts the *delivered* requests only (status done: the others have no
+    media), so its ``total`` equals ``done`` and ``failed`` is 0; the done
+    requests without a media type (recorded before it was stored) are the
+    ``"historical"`` bucket.
     """
     end = (now or datetime.now(UTC)).astimezone(UTC)
     start = end - timedelta(hours=hours)
@@ -1308,14 +1333,22 @@ def dashboard(
                 LIMIT ?""",
             (S.DONE, S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
         ).fetchall()
-        media = conn.execute(
-            f"""SELECT media_type, COUNT(*) AS total,
+        sites = conn.execute(
+            f"""SELECT NULLIF(site, '') AS site_key, COUNT(*) AS total,
                        COALESCE(SUM(status = ?), 0) AS done,
-                       COALESCE(SUM(status = ?), 0) AS failed
+                       COALESCE(SUM(status = ?), 0) AS failed,
+                       COALESCE(SUM(status IN ({refused})), 0) AS refused
                 FROM requests WHERE {window}
+                GROUP BY site_key
+                ORDER BY total DESC, site_key IS NULL, site_key LIMIT ?""",
+            (S.DONE, S.FAILED, *REFUSED_STATUSES, start_iso, end_iso, top),
+        ).fetchall()
+        media = conn.execute(
+            f"""SELECT media_type, COUNT(*) AS total
+                FROM requests WHERE {window} AND status = ?
                 GROUP BY media_type
                 ORDER BY total DESC, media_type IS NULL, media_type LIMIT ?""",
-            (S.DONE, S.FAILED, start_iso, end_iso, top),
+            (start_iso, end_iso, S.DONE, top),
         ).fetchall()
         errors = conn.execute(
             f"""SELECT error_code, COUNT(*) AS n, MAX(created_at) AS last_at
@@ -1373,12 +1406,23 @@ def dashboard(
             }
             for row in providers
         ],
-        "media_types": [
+        "sites": [
             {
-                "media_type": row["media_type"],
+                "site": row["site_key"],
+                "name": site_name(row["site_key"]),
                 "total": int(row["total"]),
                 "done": int(row["done"]),
                 "failed": int(row["failed"]),
+                "refused": int(row["refused"]),
+            }
+            for row in sites
+        ],
+        "media_types": [
+            {
+                "media_type": row["media_type"] or HISTORICAL_MEDIA,
+                "total": int(row["total"]),
+                "done": int(row["total"]),
+                "failed": 0,
             }
             for row in media
         ],
@@ -1407,13 +1451,15 @@ def dashboard(
 
 
 FACETS_LIMIT = 50
+# media_type of the delivered requests recorded without one (older versions).
+HISTORICAL_MEDIA = "historical"
 
 
 def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
     """All-time counts of the filterable values of ``requests``."""
 
     def counts(conn: Any, column: str, *, with_null: bool) -> list[Any]:
-        # column is one of ours, never the caller's
+        # column is one of ours (or the site expression), never the caller's
         where = "" if with_null else f" WHERE {column} IS NOT NULL"
         return conn.execute(
             f"""SELECT {column} AS value, COUNT(*) AS n FROM requests{where}
@@ -1424,6 +1470,7 @@ def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
     with db.connect() as conn, db._read_snapshot(conn):
         statuses = counts(conn, "status", with_null=False)
         providers = counts(conn, "provider", with_null=True)
+        sites = counts(conn, "NULLIF(site, '')", with_null=True)
         media = counts(conn, "media_type", with_null=True)
         errors = counts(conn, "error_code", with_null=False)
         chat_types = counts(conn, "chat_type", with_null=False)
@@ -1441,6 +1488,14 @@ def facets(*, limit: int = FACETS_LIMIT) -> dict[str, Any]:
                 "count": int(row["n"]),
             }
             for row in providers
+        ],
+        "sites": [
+            {
+                "site": row["value"],
+                "name": site_name(row["value"]),
+                "count": int(row["n"]),
+            }
+            for row in sites
         ],
         "media_types": simple(media),
         "error_codes": simple(errors),
@@ -1758,7 +1813,11 @@ def chats_page(
 def chat_detail(
     chat_id: int, *, recent_limit: int = 10, now: datetime | None = None
 ) -> dict[str, Any] | None:
-    """One chat: its counters, breakdowns and latest requests (None: unknown)."""
+    """One chat: its counters, breakdowns and latest requests (None: unknown).
+
+    ``sites`` and ``providers`` count every request of the chat,
+    ``media_types`` the delivered ones only (as in :func:`dashboard`).
+    """
     current = (now or datetime.now(UTC)).astimezone(UTC)
     now_iso = _iso_from_dt(current)
     since = _iso_from_dt(current - timedelta(hours=24))
@@ -1769,18 +1828,19 @@ def chat_detail(
         if row is None:
             return None
 
-        def breakdown(column: str) -> list[Any]:
-            # column is one of ours, never the caller's
+        def breakdown(column: str, where: str = "", *params: Any) -> list[Any]:
+            # column and where are ours, never the caller's
             return conn.execute(
                 f"""SELECT {column} AS value, COUNT(*) AS n FROM requests
-                    WHERE chat_id = ? GROUP BY {column}
+                    WHERE chat_id = ?{where} GROUP BY {column}
                     ORDER BY n DESC, value IS NULL, value LIMIT 20""",
-                (chat_id,),
+                (chat_id, *params),
             ).fetchall()
 
         providers = breakdown("provider")
+        sites = breakdown("NULLIF(site, '')")
         errors = [item for item in breakdown("error_code") if item["value"] is not None]
-        media = breakdown("media_type")
+        media = breakdown("media_type", " AND status = ?", db.Status.DONE)
         recent = conn.execute(
             "SELECT * FROM requests WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
             (chat_id, recent_limit),
@@ -1795,11 +1855,21 @@ def chat_detail(
             }
             for item in providers
         ],
+        "sites": [
+            {
+                "site": item["value"],
+                "name": site_name(item["value"]),
+                "count": int(item["n"]),
+            }
+            for item in sites
+        ],
         "error_codes": [
             {"error_code": item["value"], "count": int(item["n"])} for item in errors
         ],
+        # Delivered requests only (see dashboard()).
         "media_types": [
-            {"media_type": item["value"], "count": int(item["n"])} for item in media
+            {"media_type": item["value"] or HISTORICAL_MEDIA, "count": int(item["n"])}
+            for item in media
         ],
         "recent": [request_view(dict(item), now_iso=now_iso) for item in recent],
     }

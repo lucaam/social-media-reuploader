@@ -1682,6 +1682,47 @@ def test_submit_looks_up_the_provider_when_not_given(env, monkeypatch):
     assert db.count_requests() == 1
 
 
+def test_every_recorded_request_stores_its_site(env):
+    """Accepted, deferred, capped and duplicate rows all get the site."""
+    vm = ProviderMatch(
+        key="TikTokVM",
+        name="TikTok",
+        url="https://vm.tiktok.com/ZMabc123/",
+        normalized_url="https://vm.tiktok.com/ZMabc123",
+        site="tiktok",
+    )
+    urls = [URL, URL2, URL3, URL4]
+
+    async def scenario():
+        pool = worker.WorkerPool(TOKEN)
+        results = [
+            await pool.submit(42, url, provider=match(url), original_message_id=i)
+            for i, url in enumerate(urls)
+        ]
+        results.append(
+            await pool.submit(43, vm.url, provider=vm, original_message_id=9)
+        )
+        results.append(
+            await pool.submit(42, URL, provider=match(), original_message_id=10)
+        )
+        await pool.stop()
+        return results
+
+    results = run(scenario())
+    assert [result.status for result in results] == [
+        SubmitStatus.QUEUED,
+        SubmitStatus.DEFERRED,
+        SubmitStatus.DEFERRED,
+        SubmitStatus.PENDING_CAP,
+        SubmitStatus.QUEUED,
+        SubmitStatus.DUPLICATE,
+    ]
+    rows = [db.get_request(result.request_id) for result in results]
+    # match() has no site: the worker derives it from the extractor key
+    assert [row["site"] for row in rows] == [*["instagram"] * 4, "tiktok", "instagram"]
+    assert rows[4]["provider"] == "TikTokVM"
+
+
 def test_same_message_and_link_is_ignored_but_an_added_link_is_not(env):
     async def scenario():
         pool = worker.WorkerPool(TOKEN)

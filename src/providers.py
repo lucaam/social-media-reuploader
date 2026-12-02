@@ -88,6 +88,8 @@ __all__ = [
     "normalize_url",
     "provider_display_name",
     "resolve_short_link",
+    "site_display_name",
+    "site_of",
     "stats",
     "supported_sites_text",
     "text_without_urls",
@@ -106,6 +108,8 @@ class ProviderMatch:
     name: str  # human name, e.g. "YouTube", "X (Twitter)", "Reddit"
     url: str  # cleaned URL to give to yt-dlp
     normalized_url: str  # canonical dedupe key (see normalize_url)
+    # Canonical site (see site_of), e.g. "tiktok" for TikTok and TikTokVM.
+    site: str | None = None
 
 
 class Rejection(StrEnum):
@@ -1232,6 +1236,7 @@ def check_link(url: str) -> LinkCheck:
         name=_display_name(entry, host),
         url=canonical,
         normalized_url=normalize_url(canonical),
+        site=entry.family,
     )
     return LinkCheck(url=canonical, match=match, extractor_key=entry.key)
 
@@ -1763,7 +1768,110 @@ def supported_sites_text() -> str:
     return _join_italian(names)
 
 
+# ---------------------------------------------------------------------------
+# Canonical site of a request
+# ---------------------------------------------------------------------------
+# Second-level labels under which a country code TLD sells domains
+# ("bbc.co.uk", "globo.com.br", "abc.net.au"): no public suffix list is
+# bundled, this covers the common shapes.
+_SECOND_LEVEL_LABELS = _words("co com net org gov edu ac ne or go gob nic mil")
+
+
+@functools.cache
+def _known_families() -> frozenset[str]:
+    return frozenset(
+        entry.family for entry in _registry().extractors if not entry.unsupported
+    )
+
+
+@functools.cache
+def _keys_casefolded() -> dict[str, _Extractor]:
+    by_key: dict[str, _Extractor] = {}
+    for entry in _registry().extractors:
+        by_key.setdefault(entry.key.casefold(), entry)
+    return by_key
+
+
+def _key_family(key: str) -> str | None:
+    """Site family of an extractor key (any case), or of a family name."""
+    entry = _registry().by_key.get(key) or _keys_casefolded().get(key.casefold())
+    if entry is not None:
+        return None if entry.unsupported else entry.family
+    return _named_family(key.lower(), _known_families())
+
+
+def _registrable_domain(host: str) -> str | None:
+    """``"www.foo.example.co.uk"`` -> ``"example.co.uk"``; ``None`` for IPs and
+    single labels."""
+    if not _valid_host(host) or ":" in host:
+        return None
+    labels = host.split(".")
+    if len(labels) < 2 or labels[-1].isdigit():
+        return None
+    size = 2
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL_LABELS:
+        size = 3
+    return ".".join(labels[-size:])
+
+
+@functools.lru_cache(maxsize=4096)
+def _site_for(key: str | None, host: str | None) -> str | None:
+    if key and (family := _key_family(key)):
+        return family
+    host = (host or "").lower().rstrip(".")
+    for domain, family in _DOMAIN_FAMILIES.items():
+        if _host_in(host, (domain,)):
+            return family
+    domain = _registrable_domain(host)
+    if domain is None:
+        return None
+    return _named_family(domain.split(".", 1)[0], _known_families()) or domain
+
+
+def site_of(extractor_key: str | None = None, url: str | None = None) -> str | None:
+    """The canonical site of a request, the key the console groups by.
+
+    The yt-dlp *family* (the extractor's module) of ``extractor_key`` when
+    the key is known ("TikTok" and "TikTokVM" -> "tiktok", "Youtube",
+    "YoutubeClip" and "YoutubeTab" -> "youtube"); otherwise the family of
+    the extractor that claims ``url`` (offline :func:`check_link`, wrappers
+    and mirrors unwrapped); otherwise a guess from the host: a short domain
+    of a site ("fb.watch" -> "facebook"), a registrable domain whose first
+    label names a site ("instagram.com/share/..." -> "instagram", "x.com" ->
+    "twitter"), else the registrable domain itself ("example.com"). ``None``
+    only when there is no usable key and ``url`` has no public host name.
+
+    Pure (no network), cached; the first call loads yt-dlp's extractor list.
+    """
+    key = extractor_key.strip() if isinstance(extractor_key, str) else ""
+    if key and (family := _site_for(key, None)):
+        return family
+    if not isinstance(url, str) or not url.strip():
+        return None
+    check = check_link(url)
+    if not check.url:
+        return None
+    return _site_for(check.extractor_key, _host_of(check.url))
+
+
+def site_display_name(site: str | None) -> str:
+    """Human name of a :func:`site_of` value ("tiktok" -> "TikTok").
+
+    Site families get their display name, domains are shown as they are;
+    ``""`` for ``None`` / ``""``.
+    """
+    if not site:
+        return ""
+    name = _FAMILY_NAMES.get(site)
+    if name:
+        return name
+    if "." not in site and site in _known_families():
+        return _family_name(site, _registry())
+    return site
+
+
 def _reset_for_tests() -> None:
     """Forget cached lookups and resolved links (the registry is kept)."""
     _lookup.cache_clear()
+    _site_for.cache_clear()
     _resolve_cache.clear()

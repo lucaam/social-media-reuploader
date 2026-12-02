@@ -478,7 +478,7 @@ EXPECTED_REQUEST_COLUMNS = {
     "processing_finished_at", "processing_duration_seconds", "description",
     "chat_type", "user_id", "normalized_url", "provider", "not_before",
     "attempts", "error_code", "error_message", "sent_message_id",
-    "media_type", "updated_at", "slot_at",
+    "media_type", "updated_at", "slot_at", "site",
 }
 # fmt: on
 
@@ -2097,9 +2097,9 @@ def test_rows_are_plain_dicts(db_file):
 # Admin console redesign: migration 5, cancel by ids, filters and sort
 # ---------------------------------------------------------------------------
 def test_migration_5_adds_the_created_at_index(db_file):
-    assert db.SCHEMA_VERSION == 5
+    assert db.SCHEMA_VERSION >= 5
     with db.connect() as conn:
-        assert db._user_version(conn) == 5
+        assert db._user_version(conn) == db.SCHEMA_VERSION
         assert db._index_exists(conn, "idx_requests_created")
     conn = raw_conn(db_file)  # back to a version 4 database
     try:
@@ -2109,7 +2109,7 @@ def test_migration_5_adds_the_created_at_index(db_file):
         conn.close()
     db.init_db()
     with db.connect() as conn:
-        assert db._user_version(conn) == 5
+        assert db._user_version(conn) == db.SCHEMA_VERSION
         assert db._index_exists(conn, "idx_requests_created")
         plan = conn.execute(
             "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM requests WHERE created_at >= ?",

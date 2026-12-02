@@ -32,6 +32,7 @@ import logging
 import re
 import sqlite3
 import string
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
@@ -816,6 +817,7 @@ class RequeueBody(_Body):
     q: str | None = Field(default=None, max_length=200)
     chat_id: DbInt | None = None
     provider: str | None = Field(default=None, max_length=800)
+    site: str | None = Field(default=None, max_length=800)
     media_type: str | None = Field(default=None, max_length=200)
     error_code: str | None = Field(default=None, max_length=800)
     chat_type: str | None = Field(default=None, max_length=200)
@@ -895,6 +897,12 @@ def _providers(raw: str | None) -> list[str] | None:
     return _list_param(raw, _PROVIDER_RE, "Filtro sito non valido")
 
 
+def _sites(raw: str | None) -> list[str] | None:
+    """``site`` filter: canonical sites ("tiktok", "example.com"); "none"
+    is the requests whose site was not recognised."""
+    return _list_param(raw, _PROVIDER_RE, "Filtro sito non valido")
+
+
 def _media_types(raw: str | None) -> list[str] | None:
     return _list_param(raw, _PROVIDER_RE, "Filtro tipo non valido", allowed=MEDIA_TYPES)
 
@@ -953,6 +961,7 @@ def request_filters(
     q: Annotated[str | None, Query(max_length=200)] = None,
     chat_id: DbIntQuery = None,
     provider: Annotated[str | None, Query(max_length=800)] = None,
+    site: Annotated[str | None, Query(max_length=800)] = None,
     media_type: Annotated[str | None, Query(max_length=200)] = None,
     error_code: Annotated[str | None, Query(max_length=800)] = None,
     chat_type: Annotated[str | None, Query(max_length=200)] = None,
@@ -968,6 +977,7 @@ def request_filters(
         "q": _query_text(q),
         "chat_id": chat_id,
         "provider": _providers(provider),
+        "site": _sites(site),
         "media_type": _media_types(media_type),
         "error_code": _error_codes(error_code),
         "chat_type": _chat_types(chat_type),
@@ -1180,6 +1190,7 @@ def requeue_requests(body: RequeueBody, principal: AdminPrincipal) -> dict[str, 
             chat_id=body.chat_id,
             q=_query_text(body.q),
             provider=_providers(body.provider),
+            site=_sites(body.site),
             media_type=_media_types(body.media_type),
             error_code=_error_codes(body.error_code),
             chat_type=_chat_types(body.chat_type),
@@ -1773,6 +1784,30 @@ def _configure_logging() -> None:
         )
 
 
+BACKFILL_STOP_SECONDS = 10.0
+
+
+def backfill_sites(stop: threading.Event | None = None) -> int:
+    """Fill the site of the requests that have none (blocking; run in a thread).
+
+    Requests recorded before schema version 6 have ``site`` NULL; this
+    classifies them with ``providers.site_of``. Failures are logged, never
+    raised: the backfill is retried at the next start.
+    """
+    try:
+        from . import providers  # yt-dlp's extractor list: loaded only here
+
+        count = db.backfill_sites(
+            providers.site_of, should_stop=stop.is_set if stop else None
+        )
+    except Exception:
+        logger.warning("Cannot backfill the site of the requests", exc_info=True)
+        return 0
+    if count:
+        logger.info("Backfilled the site of %d requests", count)
+    return count
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     state: GuiState = app.state.gui
@@ -1787,6 +1822,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     await db.aio(db.init_db)
     await state.tailer.start()
+    # The site of requests recorded by older versions, in the background:
+    # the console is usable meanwhile (their site shows as unknown).
+    backfill_stop = threading.Event()
+    backfill = asyncio.create_task(asyncio.to_thread(backfill_sites, backfill_stop))
     logger.info(
         "Admin GUI v%s started (token login: %s, OAuth: %s)",
         __version__,
@@ -1796,6 +1835,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        backfill_stop.set()  # checked between batches
+        await asyncio.wait({backfill}, timeout=BACKFILL_STOP_SECONDS)
         await state.tailer.stop()
         state.hub.close_all()
 

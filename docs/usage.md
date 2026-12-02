@@ -133,6 +133,17 @@ menu laterale (un pannello a scomparsa sul telefono) e queste sezioni:
 | **Accessi** | La tua sessione, le sessioni attive (anche quelle concluse) da terminare, gli utenti e i loro ruoli. |
 | **Sistema** | Versioni, avvisi di configurazione, impostazioni di accesso, limiti effettivi, impostazioni del bot, preferenze della console e pulizia dello storico. |
 
+Grafici, filtro "Sito", dettaglio delle chat ed esportazione raggruppano le
+richieste per **sito**: tutti i link di un sito contano insieme, qualunque
+estrattore di yt-dlp li abbia riconosciuti (per esempio TikTok e i link
+`vm.tiktok.com`, YouTube, gli Shorts, `youtu.be` e le clip). Un sito che yt-dlp
+non conosce compare con il suo dominio (`example.com`), un link non valido come
+"Sito non riconosciuto". Le richieste registrate dalle versioni precedenti alla
+v0.9.0 ricevono il sito all'avvio del bot e della console (in background, una
+volta sola). Il grafico "Tipi di contenuto" conta solo le richieste consegnate;
+quelle consegnate da versioni che non registravano il tipo sono "Non
+registrato". Il dettaglio di una richiesta mostra anche l'estrattore usato.
+
 Il dettaglio di una richiesta (con il motivo di un errore, l'azione consigliata e
 la cronologia) e quello di una chat si aprono in un pannello laterale e hanno un
 indirizzo proprio (per esempio `#/requests?request=123`).

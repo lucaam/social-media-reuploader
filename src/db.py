@@ -53,7 +53,7 @@ from . import config
 logger = logging.getLogger(__name__)
 
 # Version written to ``PRAGMA user_version`` once every migration has run.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # Seconds a connection waits for a lock held by another connection before
 # raising ``sqlite3.OperationalError: database is locked``. Read on every
 # connect, so tests may lower it.
@@ -836,12 +836,28 @@ def _migration_5_created_index(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_6_request_site(conn: sqlite3.Connection) -> None:
+    """``requests.site``: the canonical site the console groups by.
+
+    ``provider`` is the yt-dlp extractor key, and one site has several
+    (TikTok / TikTokVM, Youtube / YoutubeClip, ...). Existing rows keep
+    ``site`` NULL here: :func:`backfill_sites` fills them later, outside the
+    migration lock (classifying a URL needs yt-dlp, which db must not import).
+    """
+    _add_missing_columns(conn, "requests", {"site": "TEXT"})
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_site_created"
+        " ON requests(site, created_at)"
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_1_legacy_baseline),
     (2, _migration_2_queue_and_limits),
     (3, _migration_3_rate_slots),
     (4, _migration_4_gui_sessions),
     (5, _migration_5_created_index),
+    (6, _migration_6_request_site),
 )
 
 
@@ -933,6 +949,7 @@ def _insert_request(
     status: str,
     normalized_url: str | None = None,
     provider: str | None = None,
+    site: str | None = None,
     chat_type: str | None = None,
     user_id: int | None = None,
     description: str | None = None,
@@ -945,10 +962,10 @@ def _insert_request(
     not_before = _optional_iso(not_before)
     cur = conn.execute(
         """INSERT INTO requests (chat_id, url, status, created_at, updated_at,
-               normalized_url, provider, chat_type, user_id, description,
+               normalized_url, provider, site, chat_type, user_id, description,
                original_message_id, not_before, slot_at, error_code, error_message,
                attempts)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
         (
             chat_id,
             url,
@@ -957,6 +974,7 @@ def _insert_request(
             now,
             normalized_url,
             provider,
+            site,
             chat_type,
             user_id,
             description,
@@ -1159,6 +1177,7 @@ def create_request(
     status: str = Status.QUEUED,
     normalized_url: str | None = None,
     provider: str | None = None,
+    site: str | None = None,
     chat_type: str | None = None,
     user_id: int | None = None,
     description: str | None = None,
@@ -1171,7 +1190,8 @@ def create_request(
 
     ``status`` must be a :class:`Status` value; refusals are stored directly as
     ``rate_limited`` / ``duplicate`` with ``error_code``/``error_message``.
-    ``not_before`` (ISO) defers a ``queued`` request.
+    ``not_before`` (ISO) defers a ``queued`` request. ``provider`` is the
+    yt-dlp extractor key, ``site`` the canonical site (``providers.site_of``).
     """
     now = _utc_now()
     with write() as conn:
@@ -1183,6 +1203,7 @@ def create_request(
             status=status,
             normalized_url=normalized_url,
             provider=provider,
+            site=site,
             chat_type=chat_type,
             user_id=user_id,
             description=description,
@@ -1705,24 +1726,36 @@ REQUEST_SORT_COLUMNS: dict[str, str] = {
     "not_before": "not_before",
 }
 _SORT_ORDERS = {"asc": "ASC", "desc": "DESC"}
-_FILTER_COLUMNS = ("provider", "media_type", "error_code", "chat_type")
+_FILTER_COLUMNS = ("provider", "site", "media_type", "error_code", "chat_type")
+# Filter columns where "" also means unknown (backfill_sites stores "" for a
+# row it could not classify, so that it is not retried forever).
+_BLANK_IS_UNKNOWN = frozenset({"site"})
+# Filter columns compared case-insensitively: extractor keys are stored as
+# yt-dlp spells them ("TikTok") and the GUI sends them lowercase.
+_NOCASE_FILTERS = frozenset({"provider"})
 
 
 def _in_or_null(
     column: str, values: str | Sequence[str | None] | None
 ) -> tuple[str | None, list[Any]]:
-    """``column IN (...)``; ``None`` / ``"none"`` items mean ``IS NULL``."""
+    """``column IN (...)``; ``None`` / ``"none"`` items mean ``IS NULL``
+    (also ``""`` and ``column = ''`` for the columns of _BLANK_IS_UNKNOWN)."""
     if values is None:
         return None, []
     items = [values] if isinstance(values, str) else list(values)
     if not items:
         return "0", []
-    named = [str(item) for item in items if item is not None and item != "none"]
+    blank = column in _BLANK_IS_UNKNOWN
+    unknown: tuple[Any, ...] = (None, "none", "") if blank else (None, "none")
+    named = [str(item) for item in items if item not in unknown]
     parts: list[str] = []
     if named:
-        parts.append(f"{column} IN ({_marks(len(named))})")
+        collate = " COLLATE NOCASE" if column in _NOCASE_FILTERS else ""
+        parts.append(f"{column}{collate} IN ({_marks(len(named))})")
     if len(named) != len(items):
         parts.append(f"{column} IS NULL")
+        if blank:
+            parts.append(f"{column} = ''")
     return "(" + " OR ".join(parts) + ")", named
 
 
@@ -1732,6 +1765,7 @@ def _request_filters(
     q: str | None,
     *,
     provider: str | Sequence[str | None] | None = None,
+    site: str | Sequence[str | None] | None = None,
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
@@ -1741,8 +1775,9 @@ def _request_filters(
 ) -> tuple[str, list[Any]]:
     """WHERE clause of :func:`list_requests` / :func:`count_requests`.
 
-    ``provider``, ``media_type``, ``error_code`` and ``chat_type`` are one
-    value or a list (an item ``None`` or ``"none"`` matches NULL);
+    ``provider``, ``site``, ``media_type``, ``error_code`` and ``chat_type``
+    are one value or a list (an item ``None`` or ``"none"`` matches NULL; for
+    ``site`` also ``""``, and it matches the unclassified ``""`` rows too);
     ``created_from`` is inclusive and ``created_to`` exclusive.
     """
     clauses: list[str] = []
@@ -1768,7 +1803,7 @@ def _request_filters(
     lists = dict(
         zip(
             _FILTER_COLUMNS,
-            (provider, media_type, error_code, chat_type),
+            (provider, site, media_type, error_code, chat_type),
             strict=True,
         )
     )
@@ -1810,6 +1845,7 @@ def list_requests(
     chat_id: int | None = None,
     q: str | None = None,
     provider: str | Sequence[str | None] | None = None,
+    site: str | Sequence[str | None] | None = None,
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
@@ -1833,6 +1869,7 @@ def list_requests(
         chat_id,
         q,
         provider=provider,
+        site=site,
         media_type=media_type,
         error_code=error_code,
         chat_type=chat_type,
@@ -1856,6 +1893,7 @@ def count_requests(
     chat_id: int | None = None,
     q: str | None = None,
     provider: str | Sequence[str | None] | None = None,
+    site: str | Sequence[str | None] | None = None,
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
@@ -1869,6 +1907,7 @@ def count_requests(
         chat_id,
         q,
         provider=provider,
+        site=site,
         media_type=media_type,
         error_code=error_code,
         chat_type=chat_type,
@@ -1880,6 +1919,50 @@ def count_requests(
         return int(
             conn.execute(f"SELECT COUNT(*) FROM requests{where}", params).fetchone()[0]
         )
+
+
+def backfill_sites(
+    classify: Callable[[str | None, str | None], str | None],
+    *,
+    batch: int = 500,
+    should_stop: Callable[[], bool] | None = None,
+) -> int:
+    """Fill ``requests.site`` where it is NULL; return the rows updated.
+
+    ``classify(provider, url)`` gives the site of a row (the caller passes
+    ``providers.site_of``: this module does not import the link code); its
+    ``None`` is stored as ``""``, so an unclassifiable row is never read
+    again. The rows are read ``batch`` at a time in id order and each batch
+    is written in its own short transaction (``... WHERE id = ? AND site IS
+    NULL``): the bot and the GUI may run it at the same time and requests
+    created meanwhile already have their site. ``should_stop`` is checked
+    between batches. An exception of ``classify`` stops the backfill (it is
+    retried at the next start).
+    """
+    size = max(1, int(batch))
+    updated = 0
+    last_id: int | None = None
+    while not (should_stop is not None and should_stop()):
+        with connect() as conn:
+            rows = conn.execute(
+                """SELECT id, provider, url FROM requests
+                   WHERE site IS NULL AND id > ? ORDER BY id LIMIT ?""",
+                (-(2**63) if last_id is None else last_id, size),
+            ).fetchall()
+        if not rows:
+            break
+        values = [
+            (classify(row["provider"], row["url"]) or "", row["id"]) for row in rows
+        ]
+        last_id = int(rows[-1]["id"])
+        with write() as conn:
+            for site, request_id in values:
+                cursor = conn.execute(
+                    "UPDATE requests SET site = ? WHERE id = ? AND site IS NULL",
+                    (str(site), request_id),
+                )
+                updated += max(0, cursor.rowcount)
+    return updated
 
 
 def count_active_for_chat(chat_id: int) -> int:

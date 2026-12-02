@@ -161,9 +161,11 @@ export default function createOverlay (ctx) {
       section('Numeri', stats(chat)),
       section('Distribuzione',
         h('div', { class: 'smr-cd-breakdowns' },
-          breakdown('Siti', data.providers || [], (row) => row.name || row.provider || 'Sito non riconosciuto', (row) => ({ chat_id: id, provider: row.provider || 'none' })),
+          breakdown('Siti', data.sites || [], (row) => row.name || row.site || 'Sito non riconosciuto', (row) => ({ chat_id: id, site: row.site || 'none' })),
           breakdown('Errori', data.error_codes || [], (row) => errorMeta(row.error_code).label, (row) => ({ chat_id: id, error_code: row.error_code })),
-          breakdown('Tipi di contenuto', data.media_types || [], (row) => mediaMeta(row.media_type).label, (row) => ({ chat_id: id, media_type: row.media_type || 'none' })))),
+          // delivered requests only; 'historical' = done without a stored type
+          breakdown('Consegnate per tipo', data.media_types || [], (row) => mediaMeta(row.media_type).label,
+            (row) => ({ chat_id: id, status: 'done', media_type: !row.media_type || row.media_type === 'historical' ? 'none' : row.media_type })))),
       section('Ultime richieste', recentList(data.recent || []), all))
 
     const buttons = []

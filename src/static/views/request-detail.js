@@ -395,6 +395,14 @@ export default function createOverlay (ctx) {
     return h('div', null, body, toggle)
   }
 
+  // The yt-dlp extractor: "TikTok (TikTokVM)", or its key alone.
+  function extractorText (d) {
+    const name = d.provider_name || null
+    const key = d.provider || null
+    if (name && key && name !== key) return name + ' (' + key + ')'
+    return name || key
+  }
+
   function renderSummary (d) {
     const link = h('div', { class: 'smr-rd-link' },
       externalLink(d.url, { maxLength: 2048, class: 'smr-mono text-break' }),
@@ -409,7 +417,8 @@ export default function createOverlay (ctx) {
     const rows = [
       ['Link', link],
       d.normalized_url && d.normalized_url !== d.url ? ['Link normalizzato', externalLink(d.normalized_url, { maxLength: 2048, class: 'smr-mono text-break' })] : null,
-      ['Sito', d.provider_name || d.provider || null],
+      ['Sito', d.site_name || d.site || 'Sito non riconosciuto'],
+      ['Estrattore', extractorText(d)],
       ['Tipo di contenuto', mediaLabel(d.media_type)],
       ['Chat', chat],
       ['Utente Telegram', user],

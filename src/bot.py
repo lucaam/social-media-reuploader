@@ -14,9 +14,10 @@ Both modes serve /health, /ready and /metrics on ``config.HOST:config.PORT``
 (see :mod:`src.http_server`) and use the same handlers (:mod:`src.handlers`).
 
 Startup: logging -> configuration problems and summary -> token format and
-webhook settings checks -> ``db.init_db()`` -> HTTP server -> getMe (token
-check) -> ``providers.warm_up()`` (in a thread) -> ``WorkerPool.start()`` ->
-receive updates.
+webhook settings checks -> ``db.init_db()`` (then ``db.backfill_sites()`` in a
+background thread: the site of requests recorded by older versions) -> HTTP
+server -> getMe (token check) -> ``providers.warm_up()`` (in a thread) ->
+``WorkerPool.start()`` -> receive updates.
 
 Shutdown on SIGTERM/SIGINT (a second signal forces it): stop receiving
 updates -> wait for running update handlers -> ``WorkerPool.stop()`` -> close
@@ -37,6 +38,7 @@ import logging
 import os
 import re
 import signal
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
@@ -94,6 +96,7 @@ POLLING_TIMEOUT = 10  # getUpdates long-poll seconds
 HANDLER_CONCURRENCY = 32  # update handlers running at the same time (polling)
 HANDLER_DRAIN_SECONDS = 10.0  # wait for running handlers at shutdown
 POLLING_STOP_SECONDS = 15.0
+BACKFILL_STOP_SECONDS = 10.0  # wait for the site backfill thread at shutdown
 TRACKER_KEY = "update_tracker"
 MISSING_TOKEN_MESSAGE = (
     "BOT_TOKEN is not set: create a bot with @BotFather and start the bot with "
@@ -380,6 +383,25 @@ BotFactory = Callable[[str], Bot]
 PoolFactory = Callable[[str], Any]
 
 
+def backfill_sites(stop: threading.Event | None = None) -> int:
+    """Fill the site of the requests that have none (blocking; run in a thread).
+
+    Requests recorded before schema version 6 have ``site`` NULL; this
+    classifies them with :func:`providers.site_of`. Failures are logged, never
+    raised: the backfill is retried at the next start.
+    """
+    try:
+        count = db.backfill_sites(
+            providers.site_of, should_stop=stop.is_set if stop else None
+        )
+    except Exception:
+        logger.warning("Cannot backfill the site of the requests", exc_info=True)
+        return 0
+    if count:
+        logger.info("Backfilled the site of %d requests", count)
+    return count
+
+
 class BotApp:
     """One bot process: HTTP server, worker pool and update receiver."""
 
@@ -412,6 +434,8 @@ class BotApp:
         self._webhook: WebhookSettings | None = None
         self._polling_task: asyncio.Task[None] | None = None
         self._shutdown_started = False
+        self._backfill_stop = threading.Event()
+        self._backfill_task: asyncio.Task[None] | None = None
 
     # -- public -------------------------------------------------------------
     @property
@@ -461,6 +485,9 @@ class BotApp:
                 "BOT_TOKEN is not a valid bot token", EXIT_CONFIG
             ) from exc
         await db.aio(db.init_db)
+        self._backfill_task = asyncio.create_task(
+            asyncio.to_thread(backfill_sites, self._backfill_stop)
+        )
         if self.mode == "polling":
             self.state.polling = http_server.PollingMonitor()
             bot.session.middleware(self.state.polling)
@@ -645,6 +672,7 @@ class BotApp:
         await self._stop_receiving()
         await self._drain_handlers()
         await self._stop_pool()
+        await self._stop_backfill()
         await self._close_clients()
         if self._runner is not None:
             await self._runner.cleanup()
@@ -680,6 +708,17 @@ class BotApp:
                 "%d update handler(s) still running after %.0fs",
                 tracker.active,
                 HANDLER_DRAIN_SECONDS,
+            )
+
+    async def _stop_backfill(self) -> None:
+        task = self._backfill_task
+        if task is None:
+            return
+        self._backfill_stop.set()  # checked between batches
+        await asyncio.wait({task}, timeout=BACKFILL_STOP_SECONDS)
+        if not task.done():
+            logger.warning(
+                "The site backfill did not stop in %.0fs", BACKFILL_STOP_SECONDS
             )
 
     async def _stop_pool(self) -> None:

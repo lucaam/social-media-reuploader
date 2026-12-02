@@ -357,7 +357,7 @@ export default function createView (ctx) {
     if (!ok) return
     const params = filterParams(state)
     const body = { status }
-    for (const name of ['q', 'provider', 'media_type', 'error_code', 'created_from', 'created_to']) {
+    for (const name of ['q', 'site', 'media_type', 'error_code', 'created_from', 'created_to']) {
       if (params[name]) body[name] = params[name]
     }
     if (params.chat_id) body.chat_id = Number(params.chat_id)

@@ -716,6 +716,7 @@ def test_match_provider_cleans_the_url_for_yt_dlp():
         name="YouTube",
         url=f"https://www.youtube.com/watch?v={YT_ID}",
         normalized_url=f"https://youtube.com/watch?v={YT_ID}",
+        site="youtube",
     )
     match = providers.match_provider(f"{YT}?si=xyz&t=10")
     assert match.url == f"{YT}?t=10"

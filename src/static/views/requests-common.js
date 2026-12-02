@@ -32,7 +32,7 @@ export function overlayButton (kind, id, label, opts) {
 /** The link of a request (personal data in tables), its site and its text. */
 export function linkCell (row, opts) {
   const o = opts || {}
-  const site = row.provider_name || row.provider
+  const site = row.site_name || row.site
   const parts = [
     externalLink(row.url, { maxLength: o.maxLength || 36, pii: true }),
     h('div', { class: 'smr-cell-sub', text: site || 'Sito non riconosciuto' })

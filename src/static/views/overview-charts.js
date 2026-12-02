@@ -8,8 +8,11 @@
  * Rifiutate, Fallite) keeps the green/red pair (the closest one for
  * colour-blind readers in the light theme) apart,
  * and the segments are separated by a 2px gap in the surface colour. The
- * provider and error charts open the filtered requests on click; the same
+ * site and error charts open the filtered requests on click; the same
  * destinations are links under the chart, for keyboard and touch users.
+ * "Siti" groups by canonical site (api/dashboard `sites`: TikTok and its
+ * vm.tiktok.com links are one site), "Tipi di contenuto" counts the
+ * delivered requests only.
  */
 import { h, icon, internalLink } from '../core/dom.js'
 import { fmtDate, fmtNumber, fmtPercent } from '../core/format.js'
@@ -20,6 +23,7 @@ import { href, navigate } from '../core/router.js'
 const BAR = 24 // px: the bars never fill their slot
 const GAP = 2 // px: surface gap between touching marks
 const TICK_LABEL_MAX = 26
+const UNKNOWN_SITE = 'Sito non riconosciuto'
 
 const hourFmt = new Intl.DateTimeFormat('it-IT', { hour: '2-digit', minute: '2-digit' })
 const dayFmt = new Intl.DateTimeFormat('it-IT', { day: '2-digit', month: '2-digit' })
@@ -113,8 +117,8 @@ function pointTitle (iso, bucketSeconds) {
   return bucketSeconds >= 86400 ? dayLongFmt.format(d) : hourLongFmt.format(d)
 }
 
-function providerLabel (item) {
-  return item.name || item.provider || 'Sconosciuto'
+function siteLabel (item) {
+  return item.name || item.site || UNKNOWN_SITE
 }
 
 function chartCard (o) {
@@ -151,7 +155,7 @@ export function overviewCharts (getData) {
     trend: chartCard({ key: 'trend', title: 'Andamento', description: 'Richieste ricevute nel periodo, per esito.' }),
     outcomes: chartCard({ key: 'outcomes', title: 'Esiti' }),
     providers: chartCard({ key: 'providers', title: 'Siti', links: 'Richieste per sito' }),
-    media: chartCard({ key: 'media', title: 'Tipi di contenuto' }),
+    media: chartCard({ key: 'media', title: 'Tipi di contenuto', description: 'Consegnate per tipo di contenuto.' }),
     errors: chartCard({ key: 'errors', title: 'Errori più frequenti', links: 'Richieste per errore' }),
     durations: chartCard({ key: 'durations', title: "Durata dell'elaborazione", description: 'Richieste completate, per durata.' })
   }
@@ -166,7 +170,7 @@ export function overviewCharts (getData) {
 
   const points = () => (data() && data().timeseries && data().timeseries.points) || []
   const totals = () => (data() && data().totals) || {}
-  const providers = () => (data() && data().providers) || []
+  const sites = () => (data() && data().sites) || []
   const media = () => (data() && data().media_types) || []
   const errors = () => (data() && data().error_codes) || []
   const histogram = () => (data() && data().duration_histogram) || { labels: [], counts: [] }
@@ -284,11 +288,11 @@ export function overviewCharts (getData) {
     }))
 
     charts.push(createChart(cards.providers.host, {
-      label: () => 'Siti: ' + plural(providers().length, 'sito', 'siti') + (providers().length ? ', il primo è ' + providerLabel(providers()[0]) : ''),
+      label: () => 'Siti: ' + plural(sites().length, 'sito', 'siti') + (sites().length ? ', il primo è ' + siteLabel(sites()[0]) : ''),
       height: 280,
-      isEmpty: () => !providers().length,
+      isEmpty: () => !sites().length,
       build: (theme) => {
-        const list = providers()
+        const list = sites()
         const series = [
           ['Completate', 'done', theme.series.done],
           ['Rifiutate', 'refused', theme.series.refused],
@@ -297,7 +301,7 @@ export function overviewCharts (getData) {
         return {
           type: 'bar',
           data: {
-            labels: list.map(providerLabel),
+            labels: list.map(siteLabel),
             datasets: series.map(([label, key, color]) => barDataset(label, list.map((item) => item[key] || 0), color, theme, { stack: 'siti' }))
           },
           options: {
@@ -313,19 +317,19 @@ export function overviewCharts (getData) {
             },
             ...clickable((index) => {
               const item = list[index]
-              if (item) openRequests({ provider: item.provider || 'none' })
+              if (item) openRequests({ site: item.site || 'none' })
             })
           }
         }
       },
       table: () => ({
         columns: ['Sito', 'Richieste', 'Completate', 'Rifiutate', 'Fallite'],
-        rows: providers().map((item) => [providerLabel(item), item.total, item.done, item.refused, item.failed])
+        rows: sites().map((item) => [siteLabel(item), item.total, item.done, item.refused, item.failed])
       })
     }))
 
     charts.push(createChart(cards.media.host, {
-      label: () => 'Tipi di contenuto: ' + media().map((item) => mediaMeta(item.media_type).label + ' ' + fmtNumber(item.total)).join(', '),
+      label: () => 'Consegnate per tipo di contenuto: ' + (media().length ? media().map((item) => mediaMeta(item.media_type).label + ' ' + fmtNumber(item.total)).join(', ') : 'nessuna'),
       height: 280,
       isEmpty: () => !media().length,
       build: (theme) => {
@@ -334,7 +338,7 @@ export function overviewCharts (getData) {
           type: 'bar',
           data: {
             labels: list.map((item) => mediaMeta(item.media_type).label),
-            datasets: [barDataset('Richieste', list.map((item) => item.total), theme.categorical[0], theme)]
+            datasets: [barDataset('Consegnate', list.map((item) => item.total), theme.categorical[0], theme)]
           },
           options: {
             indexAxis: 'y',
@@ -344,8 +348,8 @@ export function overviewCharts (getData) {
         }
       },
       table: () => ({
-        columns: ['Tipo', 'Richieste', 'Completate', 'Fallite'],
-        rows: media().map((item) => [mediaMeta(item.media_type).label, item.total, item.done, item.failed])
+        columns: ['Tipo', 'Consegnate'],
+        rows: media().map((item) => [mediaMeta(item.media_type).label, item.total])
       })
     }))
 
@@ -411,10 +415,10 @@ export function overviewCharts (getData) {
     if (!created) create()
     else for (const chart of charts) chart.update()
     const start = period().start
-    renderLinks(cards.providers.links, 'Apri le richieste:', providers().map((item) => ({
-      href: href('requests', { provider: item.provider || 'none', from: start }),
-      label: providerLabel(item),
-      title: providerLabel(item) + ': ' + plural(item.total, 'richiesta', 'richieste')
+    renderLinks(cards.providers.links, 'Apri le richieste:', sites().map((item) => ({
+      href: href('requests', { site: item.site || 'none', from: start }),
+      label: siteLabel(item),
+      title: siteLabel(item) + ': ' + plural(item.total, 'richiesta', 'richieste')
     })))
     renderLinks(cards.errors.links, 'Apri le richieste:', errors().map((item) => ({
       href: href('requests', { error_code: item.error_code, from: start }),

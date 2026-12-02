@@ -151,7 +151,8 @@ export const FIELD = Object.freeze({
   original_size: 'dimensione originale',
   final_size: 'dimensione finale',
   compressed: 'compressione',
-  provider: 'sito',
+  provider: 'estrattore',
+  site: 'sito',
   media_type: 'tipo di media',
   error_code: 'codice errore',
   error_message: 'messaggio di errore',
@@ -176,13 +177,17 @@ export const FIELD_NAMES = Object.freeze({
   type: 'tipo'
 })
 
-/** Media types; the key "null" is the label of a missing type. */
+/**
+ * Media types; the key "null" is the label of a missing type, "historical"
+ * the delivered requests recorded before the type was stored.
+ */
 export const MEDIA = Object.freeze({
   video: 'Video',
   audio: 'Audio',
   photo: 'Foto',
   image: 'Immagine',
   album: 'Album',
+  historical: 'Non registrato',
   null: 'Sconosciuto'
 })
 export const MEDIA_ICON = Object.freeze({
@@ -191,6 +196,7 @@ export const MEDIA_ICON = Object.freeze({
   photo: 'image',
   image: 'image',
   album: 'images',
+  historical: 'clock-history',
   null: 'question-square'
 })
 

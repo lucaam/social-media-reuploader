@@ -11,6 +11,7 @@ import logging
 import os
 import signal
 import socket
+import sqlite3
 import time
 
 import aiohttp
@@ -583,6 +584,40 @@ def test_sigterm_triggers_a_graceful_shutdown(events):
     assert asyncio.run(scenario()) == bot_module.EXIT_OK
     assert events[-len(SHUTDOWN_TAIL) :] == SHUTDOWN_TAIL
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL  # handler removed
+
+
+def test_startup_backfills_the_site_of_older_requests(events, caplog):
+    """Requests recorded before the site column get it in the background."""
+    db.init_db()
+    legacy = db.create_request(77, "https://vm.tiktok.com/ZMabc123/")
+    keyed = db.create_request(77, "https://example.com/x", provider="YoutubeClip")
+    current = db.create_request(77, YT, provider="Youtube", site="youtube")
+    app, _, _ = make_app(events)
+
+    async def scenario():
+        task = asyncio.create_task(app.run())
+        await wait_for(lambda: "getUpdates" in events)
+        await wait_for(lambda: db.get_request(legacy)["site"] is not None)
+        app.request_stop()
+        return await task
+
+    with caplog.at_level(logging.INFO, logger="src.bot"):
+        assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    assert db.get_request(legacy)["site"] == "tiktok"
+    assert db.get_request(keyed)["site"] == "youtube"
+    assert db.get_request(current)["site"] == "youtube"
+    assert "Backfilled the site of 2 requests" in caplog.text
+    assert app._backfill_task is not None and app._backfill_task.done()
+
+
+def test_the_site_backfill_never_breaks_the_startup(monkeypatch, caplog):
+    def broken(classify, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "backfill_sites", broken)
+    with caplog.at_level(logging.WARNING, logger="src.bot"):
+        assert bot_module.backfill_sites() == 0
+    assert "Cannot backfill the site of the requests" in caplog.text
 
 
 def test_second_signal_forces_the_shutdown(events):

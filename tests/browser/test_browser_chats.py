@@ -340,7 +340,8 @@ def test_recent_refusals_have_their_own_pager(console, api):
             seed.chats["private"],
             f"https://www.youtube.com/watch?v=extra{n}",
             status="rate_limited",
-            provider="youtube",
+            provider="Youtube",
+            site="youtube",
             chat_type="private",
             error_code="rate_limited",
         )
@@ -429,9 +430,14 @@ def test_the_chat_drawer(themed_console, api):
     drawer.locator(".smr-cd-breakdown", has_text="Siti").get_by_role(
         "link", name="YouTube"
     ).click()
-    expect(page).to_have_url(
-        re.compile(rf"#/requests\?chat_id={group}&provider=youtube$")
-    )
+    expect(page).to_have_url(re.compile(rf"#/requests\?chat_id={group}&site=youtube$"))
+    # every request of the site, whatever extractor key it was recorded with
+    console.wait_view("requests")
+    youtube = api.get(
+        "/api/requests", params={"chat_id": group, "site": "youtube", "limit": 100}
+    ).json()["items"]
+    assert {item["provider"] for item in youtube} >= {"Youtube", "YoutubeClip"}
+    assert {item["site_name"] for item in youtube} == {"YouTube"}
 
 
 def test_unblock_and_cancel_the_queue_from_the_chat_drawer(console, api):

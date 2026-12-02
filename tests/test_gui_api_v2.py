@@ -807,8 +807,11 @@ def test_dashboard_windows_percentiles_and_media(client):
         "audio",
         "photo",
         "album",
-        None,
+        "historical",  # done without a media type: recorded by an older version
     }
+    # Delivered requests only (the failed, refused and queued rows have none)
+    assert sum(item["total"] for item in full_media) == totals["done"]
+    assert all(item["done"] == item["total"] for item in full_media)
     assert {"photo", "album"} <= {item["media_type"] for item in full_media}
     assert dash["error_codes"][0]["error_code"] in (
         "too_large",

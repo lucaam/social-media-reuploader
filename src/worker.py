@@ -611,6 +611,7 @@ class WorkerPool:
         fields: dict[str, Any] = {
             "normalized_url": match.normalized_url,
             "provider": match.key,
+            "site": match.site or providers.site_of(match.key, match.url),
             "chat_type": chat_type,
             "user_id": user_id,
             "description": (description or "").strip() or None,
