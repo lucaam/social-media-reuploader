@@ -730,7 +730,8 @@ def test_startup_reports_a_proxy_the_share_link_resolver_cannot_use(
     monkeypatch.setattr(config, "YTDLP_PROXY", "socks5://proxy:1080", raising=False)
     with caplog.at_level(logging.WARNING, logger="src.bot"):
         bot_module.log_startup("polling")
-    assert "Configuration: YTDLP_PROXY is not an http(s) proxy" in caplog.text
+    assert "Configuration: yt-dlp's proxy (YTDLP_PROXY or" in caplog.text
+    assert "is not an http(s) proxy" in caplog.text
 
 
 @pytest.mark.parametrize(

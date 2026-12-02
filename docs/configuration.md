@@ -62,8 +62,9 @@ Limiti:
 
 Termini d'uso e privacy: il fallback legge le stesse pagine pubbliche che un
 browser senza account riceve, senza cookie né credenziali, con lo user agent di
-yt-dlp (`YTDLP_USER_AGENT`) o di un browser e lo stesso proxy (`YTDLP_PROXY`,
-se http/https). Gli URL firmati dei media non vengono mai salvati nel database.
+yt-dlp (`YTDLP_USER_AGENT`) o di un browser e lo stesso proxy di yt-dlp
+(`YTDLP_PROXY` o, senza, `HTTPS_PROXY`/`ALL_PROXY`; se è SOCKS il fallback
+resta spento). Gli URL firmati dei media non vengono mai salvati nel database.
 Le condizioni d'uso di TikTok e Instagram non permettono lo scraping
 automatizzato: valuta se usarlo e, in caso, disattivalo con
 `TIKTOK_FALLBACK=false` / `INSTAGRAM_FALLBACK=false`. Ripubblica solo contenuti

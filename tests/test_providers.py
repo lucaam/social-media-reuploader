@@ -1561,6 +1561,17 @@ def test_resolve_uses_http_proxy_only(fake_session, monkeypatch, proxy, expected
     assert session.calls[0][1]["proxy"] == expected
 
 
+def test_resolve_uses_the_environment_proxy_of_yt_dlp(fake_session, monkeypatch):
+    monkeypatch.setattr(config, "YTDLP_PROXY", None, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:3128")
+    session = fake_session({})
+    asyncio.run(providers.resolve_short_link("https://fb.watch/abc/"))
+    assert session.calls[0][1]["proxy"] == "http://proxy:3128"
+    monkeypatch.setenv("HTTPS_PROXY", "socks5://proxy:1080")
+    (problem,) = providers.config_problems()
+    assert "HTTPS_PROXY" in problem and "without the proxy" in problem
+
+
 def test_config_problems_report_a_proxy_the_resolver_cannot_use(monkeypatch):
     assert providers.config_problems() == []
     monkeypatch.setattr(config, "YTDLP_PROXY", "http://proxy:3128", raising=False)

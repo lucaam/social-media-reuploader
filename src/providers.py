@@ -1665,10 +1665,8 @@ def _resolve_headers(user_agent: str) -> dict[str, str]:
 
 
 def _resolve_proxy() -> str | None:
-    proxy = getattr(config, "YTDLP_PROXY", None)
-    if isinstance(proxy, str) and proxy.lower().startswith(("http://", "https://")):
-        return proxy
-    return None
+    """yt-dlp's proxy when it is http(s) (see :func:`http_client.aiohttp_proxy`)."""
+    return http_client.aiohttp_proxy()[1]
 
 
 def config_problems() -> list[str]:
@@ -1678,9 +1676,10 @@ def config_problems() -> list[str]:
     match no link (a typo such as "facebok"): it allows or blocks nothing.
     """
     problems: list[str] = []
-    if getattr(config, "YTDLP_PROXY", None) and _resolve_proxy() is None:
+    if not http_client.aiohttp_proxy()[0]:
         problems.append(
-            "YTDLP_PROXY is not an http(s) proxy: share links (fb.watch, pin.it, "
+            "yt-dlp's proxy (YTDLP_PROXY or HTTPS_PROXY/ALL_PROXY) is not an "
+            "http(s) proxy: share links (fb.watch, pin.it, "
             "t.co, ...) are resolved with direct connections, without the proxy"
         )
     for name in ("ALLOWED_PROVIDERS", "BLOCKED_PROVIDERS"):

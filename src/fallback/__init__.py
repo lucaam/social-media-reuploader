@@ -189,7 +189,7 @@ def should_try(
 
     ``error`` None means yt-dlp returned an empty result; ``slideshow`` is
     the TikTok audio-only slideshow case. False when the platform is
-    disabled or ``YTDLP_PROXY`` is a proxy the fallback cannot use (socks);
+    disabled or yt-dlp's proxy is one the fallback cannot use (socks);
     False when cookies are configured unless ``FALLBACK_WITH_COOKIES`` is
     true, except TikTok slideshows (``slideshow``, an error marked as a
     slideshow, or yt-dlp's ``UnsupportedUrl`` for a /photo/ link: always
@@ -358,8 +358,9 @@ async def extract(
         if not _proxy_warned:
             _proxy_warned = True
             logger.warning(
-                "YTDLP_PROXY is not an http(s) proxy: the cookie-less fallback "
-                "is off (it would connect without the proxy)"
+                "yt-dlp's proxy (YTDLP_PROXY or HTTPS_PROXY/ALL_PROXY) is not an "
+                "http(s) proxy: the cookie-less fallback is off (it would "
+                "connect without the proxy)"
             )
         _record(url, platform, first_backend, ytdlp, "disabled", "proxy")
         return None

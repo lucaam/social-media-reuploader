@@ -280,7 +280,7 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 | `YTDLP_COOKIES_FROM_BROWSER` | – | Opzione `--cookies-from-browser` di yt-dlp; richiede un profilo del browser nel container, meglio `YTDLP_COOKIES_PATH`. |
 | `YTDLP_HEADERS` | – | Header HTTP aggiuntivi nel formato `Header: Valore`; più header si separano con una barra verticale. |
 | `YTDLP_IMPERSONATE` | – | Target di `--impersonate` (es. `chrome`); curl_cffi è già installato. |
-| `YTDLP_PROXY` | – | Proxy per yt-dlp, es. `socks5://host:1080`. La risoluzione degli share link (es. `pin.it`, `fb.watch`) lo usa solo se è un proxy `http(s)`; con un proxy SOCKS quelle richieste partono dirette (avviso all'avvio). |
+| `YTDLP_PROXY` | – | Proxy per yt-dlp, es. `socks5://host:1080`. Se non è impostato, yt-dlp usa `HTTPS_PROXY`/`ALL_PROXY` dell'ambiente, e così il resto del bot. La risoluzione degli share link (es. `pin.it`, `fb.watch`) usa quel proxy solo se è `http(s)`; con un proxy SOCKS quelle richieste partono dirette (avviso all'avvio). |
 
 #### Fallback senza cookie (TikTok e Instagram)
 
@@ -289,7 +289,7 @@ sito: per TikTok l'API del player, per Instagram la pagina del post e poi la pag
 cookie e non salva gli URL firmati dei media. Gli slideshow di TikTok passano sempre dal fallback (yt-dlp non li
 scarica). Il dettaglio di una richiesta nella console dice chi l'ha servita ("Servita da") e la metrica
 `telegram_downloader_fallback_attempts_total` conta i tentativi per piattaforma, metodo ed esito.
-Il fallback esce dallo stesso proxy di yt-dlp (`YTDLP_PROXY`) se è `http(s)`; con un proxy SOCKS il fallback resta
+Il fallback esce dallo stesso proxy di yt-dlp (`YTDLP_PROXY` o, senza, `HTTPS_PROXY`/`ALL_PROXY`) se è `http(s)`; con un proxy SOCKS il fallback resta
 spento, per non collegarsi senza proxy. Dopo un muro di login di TikTok senza cookie, per 30 minuti i link TikTok
 vanno subito all'API del player senza provare yt-dlp.
 

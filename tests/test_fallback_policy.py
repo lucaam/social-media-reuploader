@@ -144,6 +144,26 @@ def test_a_socks_proxy_turns_the_fallback_off(monkeypatch):
     assert _net.proxy() == (True, "http://proxy.test:3128")
 
 
+def test_the_environment_proxy_of_yt_dlp_is_used_too(monkeypatch):
+    # SEC-2: without YTDLP_PROXY yt-dlp goes through HTTPS_PROXY/ALL_PROXY, so
+    # the fallback must too (an http one) or stay off (a socks one).
+    monkeypatch.setattr(config, "YTDLP_PROXY", None)
+    assert _net.proxy() == (True, None)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    assert _net.proxy() == (True, "http://127.0.0.1:9")
+    monkeypatch.delenv("HTTPS_PROXY")
+    monkeypatch.setenv("all_proxy", "socks5://127.0.0.1:1080")
+    assert _net.proxy() == (False, None)
+    assert fallback.should_try("tiktok", LOGIN, cookies_configured=False) is False
+    fallback.note_ytdlp_failure("tiktok", LOGIN)
+    assert fallback.prefer_fallback("tiktok", cookies_configured=False) is False
+    # HTTPS_PROXY wins over ALL_PROXY, YTDLP_PROXY over both (like yt-dlp)
+    monkeypatch.setenv("https_proxy", "http://proxy.test:3128")
+    assert _net.proxy() == (True, "http://proxy.test:3128")
+    monkeypatch.setattr(config, "YTDLP_PROXY", "socks5://127.0.0.1:1080")
+    assert _net.proxy() == (False, None)
+
+
 # ---------------------------------------------------------------------------
 # Breaker
 # ---------------------------------------------------------------------------

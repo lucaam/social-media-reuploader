@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import urllib.request
 
 import aiohttp
+
+from . import config
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,40 @@ def request_timeout(total: float) -> aiohttp.ClientTimeout:
     return aiohttp.ClientTimeout(
         total=total, sock_connect=total if connect is None else min(total, connect)
     )
+
+
+def ytdlp_proxy() -> str | None:
+    """The proxy yt-dlp connects through, or None for direct connections.
+
+    ``YTDLP_PROXY`` when set (yt-dlp gets ``--proxy``); otherwise the
+    environment's proxy for HTTPS (``HTTPS_PROXY``, then ``ALL_PROXY``, any
+    case), which yt-dlp reads by itself when it has no ``--proxy``.
+    """
+    value = getattr(config, "YTDLP_PROXY", None)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    environment = urllib.request.getproxies()
+    for scheme in ("https", "all"):
+        found = str(environment.get(scheme) or "").strip()
+        if found:
+            return found
+    return None
+
+
+def aiohttp_proxy() -> tuple[bool, str | None]:
+    """``(usable, proxy)`` for the bot's own requests that must leave like yt-dlp.
+
+    ``(True, None)`` without a proxy, ``(True, url)`` for an http(s) one;
+    ``(False, None)`` for one aiohttp cannot use (socks, no scheme): the
+    caller then either does not connect at all or knowingly goes direct. The
+    shared session never reads the environment itself (``trust_env`` off).
+    """
+    value = ytdlp_proxy()
+    if value is None:
+        return True, None
+    if value.lower().startswith(("http://", "https://")):
+        return True, value
+    return False, None
 
 
 def _new_session() -> aiohttp.ClientSession:

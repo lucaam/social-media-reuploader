@@ -5,7 +5,8 @@ Every request of the fallback goes through :class:`Fetcher`:
 * HTTPS only, to the sites' own hosts (:data:`PAGE_HOSTS`), redirects never
   followed (the callers read ``Location`` and check it themselves);
 * the shared aiohttp session (no cookie jar: nothing is ever sent or kept),
-  ``YTDLP_PROXY`` when it is an http(s) proxy, ``YTDLP_USER_AGENT`` or a
+  yt-dlp's proxy (``YTDLP_PROXY`` or ``HTTPS_PROXY``/``ALL_PROXY``) when it
+  is an http(s) proxy, ``YTDLP_USER_AGENT`` or a
   browser User-Agent;
 * at most :data:`REQUEST_TIMEOUT` seconds each, within the deadline of the
   whole extraction, and one unit of the platform's budget
@@ -123,19 +124,15 @@ def media_url_allowed(platform: str, url: object) -> bool:
 
 
 def proxy() -> tuple[bool, str | None]:
-    """``(usable, proxy)``: ``YTDLP_PROXY`` when it is http(s).
+    """``(usable, proxy)``: the proxy yt-dlp uses, when it is http(s).
 
-    Another kind of proxy (socks) cannot be used by aiohttp: the fallback
-    then does not run at all, so that it never leaves from the real IP
-    address while yt-dlp uses the proxy.
+    That is ``YTDLP_PROXY`` or, without it, the environment's ``HTTPS_PROXY``
+    / ``ALL_PROXY`` (yt-dlp honours them too): see
+    :func:`src.http_client.ytdlp_proxy`. Another kind of proxy (socks)
+    cannot be used by aiohttp: the fallback then does not run at all, so that
+    it never leaves from the real IP address while yt-dlp uses the proxy.
     """
-    value = getattr(config, "YTDLP_PROXY", None)
-    if not value:
-        return True, None
-    text = str(value).strip()
-    if text.lower().startswith(("http://", "https://")):
-        return True, text
-    return False, None
+    return http_client.aiohttp_proxy()
 
 
 def user_agent() -> str:
