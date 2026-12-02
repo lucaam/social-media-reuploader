@@ -94,6 +94,10 @@ docker compose logs -f bot
   aggiunte anche alla sezione `environment`.
 - Cookie per i siti che richiedono il login: monta il file in sola lettura e
   imposta `YTDLP_COOKIES_PATH` (esempio commentato nel file).
+- Per far uscire i download da una VPN WireGuard ci sono
+  `docker-compose.vpn-proxy.yml` (solo i download) e
+  `docker-compose.vpn-full.yml` (tutto il traffico del bot): vedi
+  [VPN in uscita](vpn.md#docker-compose).
 
 ## Kubernetes con Helm
 
@@ -339,6 +343,17 @@ aperta in un browser. Esempio con TikTok:
 
 Il file dà accesso all'account: tienilo con permessi `600` e fuori dai commit
 (`cookies.txt` è in `.gitignore`).
+
+### Uscita da una VPN
+
+Con `vpn.enabled: true` il pod del bot ha un sidecar WireGuard e i download
+escono dall'indirizzo del server VPN (ad esempio ProtonVPN Free) invece che da
+quello del cluster. `vpn.mode: proxy` (default) fa passare dalla VPN solo
+yt-dlp, il fallback senza cookie e la risoluzione dei link, senza privilegi;
+`vpn.mode: full` usa gluetun e fa passare tutto il traffico del bot con kill
+switch, ma richiede Pod Security `privileged`. La configurazione WireGuard sta
+in un Secret che crei tu. Passi, verifiche e problemi frequenti in
+[VPN in uscita](vpn.md).
 
 ### Persistenza e scheduling
 

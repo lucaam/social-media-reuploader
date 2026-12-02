@@ -411,10 +411,16 @@ vanno subito all'API del player senza provare yt-dlp.
   `WEBHOOK_SECRET`. In tutti gli altri casi il polling è più semplice.
 - **yt-dlp aggiornato.** I siti cambiano spesso: aggiorna l'immagine quando esce
   una nuova versione di yt-dlp (Renovate apre le PR in automatico).
+- **Uscita da una VPN (opzionale).** Il chart (`vpn.enabled`) e due file di
+  Compose aggiungono un sidecar WireGuard (ad esempio ProtonVPN Free) perché i
+  download non partano dall'indirizzo del cluster: in modalità `proxy` passano
+  dalla VPN solo i download, in modalità `full` tutto il traffico del bot con
+  kill switch. Guida in [docs/vpn.md](docs/vpn.md).
 
 Altre guide: [utilizzo](docs/usage.md), [deploy](docs/deploy.md),
 [OAuth](docs/oauth.md), [sviluppo e test in locale](docs/local-testing.md),
-[immagini e release](docs/ghcr.md), [contribuire](CONTRIBUTING.md).
+[immagini e release](docs/ghcr.md), [VPN in uscita](docs/vpn.md),
+[contribuire](CONTRIBUTING.md).
 
 ## Sviluppo
 
