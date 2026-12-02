@@ -22,3 +22,10 @@ package-lock.json
 # yt-dlp cookies: they give access to the account
 cookies.txt
 *.cookies.txt
+# VPN (docs/vpn.md): WireGuard files and gluetun env files hold private keys.
+# examples/vpn/wireproxy.conf (no secrets) stays tracked.
+/*.conf
+/*.env
+wg[0-9]*.conf
+proton*.conf
+vpn-full.env

@@ -20,8 +20,12 @@ repos:
       - id: end-of-file-fixer
         exclude: ^(tests/fixtures/|src/static/vendor/)
       - id: check-yaml
-        # Helm templates are not plain YAML.
-        exclude: ^charts/social-media-reuploader/templates/
+        # Helm templates are not plain YAML. docker-compose.vpn-full.yml needs
+        # Compose's `ports: !reset []` merge tag, which the safe loader rejects
+        # (`--unsafe` would only check the syntax of every file);
+        # tests/test_compose_vpn.py parses it with the tag and `docker compose
+        # config` validates it.
+        exclude: ^(charts/social-media-reuploader/templates/|docker-compose\.vpn-full\.yml$)
       - id: check-json
       - id: check-toml
       - id: check-merge-conflict
