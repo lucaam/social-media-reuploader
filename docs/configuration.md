@@ -33,8 +33,9 @@ Quando entra in gioco:
   "rate-limit reached or login required") o non trova media;
 - gli **slideshow di foto di TikTok**, che yt-dlp non sa scaricare (vede solo
   la musica): il fallback li usa sempre, anche con i cookie configurati,
-  perché non invia mai cookie. Le foto (fino a 35) vengono pubblicate in album
-  consecutivi da 10, poi la musica come audio separato;
+  perché non invia mai cookie. Le foto (fino a 35, anche con
+  `MAX_ITEMS_PER_LINK` più basso: il limite non vale per gli slideshow) vengono
+  pubblicate in album consecutivi da 10, poi la musica come audio separato;
 - dopo un muro di login di TikTok il bot va direttamente al fallback per 30
   minuti, senza riprovare yt-dlp a ogni link (solo TikTok).
 
@@ -49,8 +50,9 @@ piattaforma, metodo ed esito.
 
 Limiti:
 
-- TikTok: solo video H.264, di solito circa 540p (niente HEVC, che Telegram
-  non riproduce ovunque).
+- TikTok: solo video H.264, di solito tra 540p e 720p (il profilo H.264 più
+  grande entro i limiti di dimensione e `TRANSCODE_MAX_SIDE`; niente HEVC, che
+  Telegram non riproduce ovunque).
 - Instagram: i post riservati agli utenti registrati (privati, con limiti di
   età, di account bloccati) restano inaccessibili senza cookie.
 - Al massimo `FALLBACK_RATE_LIMIT` richieste al minuto per piattaforma e

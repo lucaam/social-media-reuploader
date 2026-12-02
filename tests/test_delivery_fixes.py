@@ -887,6 +887,18 @@ def test_ytdlp_slideshow_music_is_replaced_by_the_photos(monkeypatch, ytdlp, tmp
     assert info.entry_count == 17 and info.skipped == {}
 
 
+def test_a_lower_max_items_per_link_does_not_cut_a_slideshow(
+    monkeypatch, ytdlp, tmp_path
+):
+    # documented (README, usage.md, configuration.md): slideshows are always
+    # posted whole, photos and music, whatever MAX_ITEMS_PER_LINK says
+    monkeypatch.setattr(config, "MAX_ITEMS_PER_LINK", 2)
+    ytdlp.outcome = ytdlp_audio_only
+    Policy(monkeypatch, result=slideshow_dict(16))
+    info = run(downloader.fetch_info(TIKTOK_URL, str(tmp_path)))
+    assert [item.kind for item in info.items] == ["image"] * 16 + ["audio"]
+
+
 def test_slideshow_items_are_capped(monkeypatch, ytdlp, tmp_path):
     ytdlp.outcome = ytdlp_audio_only
     Policy(monkeypatch, result=slideshow_dict(40))

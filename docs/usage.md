@@ -103,6 +103,7 @@ Il bot segna sempre con una reazione che ha visto il link, in qualsiasi chat:
 | 🏆 | Media inviato. |
 | 🍌 | Errore, anche quando il bot si è riavviato troppe volte mentre lavorava al link. |
 | 🤷 | Il bot si è riavviato durante l'invio: il media potrebbe essere arrivato e non viene reinviato. |
+| 👎 | Link rifiutato prima di entrare in coda: sito non supportato, profilo o playlist, link non valido, share link scaduto o rimosso. Solo dove il bot risponde ai rifiuti (chat private, `/scarica` o una menzione nei gruppi, vedi `UNSUPPORTED_LINK_REPLY`) e solo se nessun altro link del messaggio è stato accettato. |
 
 Un link rifiutato non cambia la reazione del messaggio se un altro link dello
 stesso messaggio è in coda, in lavorazione o già inviato.
@@ -172,7 +173,7 @@ gruppo per i rifiuti.
 | Dimensione di un upload | 50 MB (fino a 2 GB con un Bot API server locale) | `TELEGRAM_MAX_FILE_SIZE`, `TELEGRAM_API_BASE` |
 | Dimensione scaricata prima della compressione | 500 MB | `MAX_DOWNLOAD_BYTES` |
 | Durata | 1 ora (le dirette non sono supportate) | `MAX_DURATION_SECONDS` |
-| Media per post multiplo | 10 (un album) | `MAX_ITEMS_PER_LINK` |
+| Media per post multiplo | 10 (un album); slideshow di TikTok: fino a 35 foto più la musica, qualunque sia `MAX_ITEMS_PER_LINK` | `MAX_ITEMS_PER_LINK` |
 | Rate limit per chat | 1 ogni 10 s, 3 al minuto, 5 all'ora, 20 ogni 30 giorni | `RATE_LIMITS` |
 | Attesa massima di un link accodato per rate limit | 2 minuti | `RATE_LIMIT_MAX_DEFER_SECONDS` |
 | Richieste in coda o in lavorazione per chat | 3 | `MAX_PENDING_PER_CHAT` |
@@ -213,8 +214,8 @@ spesso Facebook) rifiutano i download anonimi da molti IP di server, come
 Instagram per i contenuti visibili solo da loggati. Per TikTok e Instagram,
 quando yt-dlp senza cookie non riesce, il bot prova da solo le pagine pubbliche
 del sito (`TIKTOK_FALLBACK`, `INSTAGRAM_FALLBACK`, vedi
-[Configurazione](configuration.md)): i video di TikTok arrivano così in H.264
-a circa 540p. L'errore di Instagram "rate-limit reached or login required"
+[Configurazione](configuration.md)): i video di TikTok arrivano così in H.264,
+di solito tra 540p e 720p. L'errore di Instagram "rate-limit reached or login required"
 senza cookie è spesso un blocco temporaneo dell'IP del bot: la richiesta viene
 riprovata dopo almeno 5 minuti prima di fallire come contenuto che richiede un
 account. Con yt-dlp 2026.11.23 non è supportato, ad esempio, Threads. Le

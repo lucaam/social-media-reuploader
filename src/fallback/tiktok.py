@@ -3,9 +3,9 @@
 ``GET https://www.tiktok.com/player/api/v1/items?item_ids=<id>`` answers
 with the post (the API of the official embed player, which runs on third
 party sites, so it needs no session). Videos come with several profiles:
-the largest H.264 one within the size budget is chosen (about 540p; the HD
-profiles are H.265 only and are never used). Photo slideshows come with the
-full resolution JPEG photos and the music (MP3). A deleted post is reported
+the largest H.264 one within the size budget is chosen (usually 540p to
+720p; the HD profiles are H.265 only and are never used). Photo slideshows
+come with the full resolution JPEG photos and the music (MP3). A deleted post is reported
 with the result code ``nil_core_data``.
 
 Short links (``vm.tiktok.com``, ``vt.tiktok.com``, ``tiktok.com/t/``) are

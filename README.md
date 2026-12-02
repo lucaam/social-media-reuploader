@@ -64,12 +64,14 @@ Ogni link riceve una reazione, in qualsiasi chat: 👀 accettato (in lavorazione
 oppure differito dal rate limit: la riceve subito), 😴 rifiutato per il rate
 limit o perché la chat ha troppi link in coda, 👌 già condiviso di recente (non
 viene ripubblicato), 🏆 inviato, 🍌 errore, 🤷 riavvio durante l'invio (non
-viene reinviato). Un link rifiutato non cambia la reazione se un altro link
-dello stesso messaggio è in coda, in lavorazione o inviato.
+viene reinviato), 👎 link non supportato o non valido (solo dove il bot
+risponde ai rifiuti, vedi la tabella). Un link rifiutato non cambia la
+reazione se un altro link dello stesso messaggio è in coda, in lavorazione o
+inviato.
 
 | | Chat privata | Gruppo / supergruppo / canale |
 |---|---|---|
-| Link non supportato | risposta che nomina l'host del link (`example.com: questo sito non è supportato. Posso scaricare da ...`; per una pagina di un sito supportato che non è un post, una frase su cosa si può scaricare da quel sito) con `UNSUPPORTED_LINK_REPLY=private`, default | nessuna risposta (salvo `UNSUPPORTED_LINK_REPLY=always`, o una richiesta esplicita con `/scarica` o una menzione del bot) |
+| Link non supportato | risposta che nomina l'host del link (`example.com: questo sito non è supportato. Posso scaricare da ...`; per una pagina di un sito supportato che non è un post, una frase su cosa si può scaricare da quel sito) e la reazione 👎 con `UNSUPPORTED_LINK_REPLY=private`, default | nessuna risposta (salvo `UNSUPPORTED_LINK_REPLY=always`, o una richiesta esplicita con `/scarica` o una menzione del bot) |
 | Link differito dal rate limit | 👀 e tra quanto verrà elaborato | solo 👀 |
 | Link rifiutato (rate limit, troppi link in coda, duplicato) | 😴 o 👌 e un messaggio con il motivo e quando riprovare (avvisi limitati da `NOTIFY_*_THROTTLE_SECONDS`: la reazione resta anche quando l'avviso viene saltato) | solo 😴 o 👌, nessun messaggio |
 | Errore (contenuto privato, rimosso, troppo lungo, live, troppi riavvii del bot durante il lavoro, ...) | 🍌 e un messaggio con il motivo | solo la reazione 🍌 |
@@ -111,7 +113,9 @@ gruppi esistenti) oppure rendi il bot amministratore del gruppo.
 - **Download**: al massimo `MAX_DOWNLOAD_BYTES` (500 MB) prima della
   compressione e `MAX_DURATION_SECONDS` (1 ora) di durata; le dirette non sono
   supportate. Un post con più media produce un album di al massimo
-  `MAX_ITEMS_PER_LINK` (10) elementi. Le foto (post e caroselli di Instagram)
+  `MAX_ITEMS_PER_LINK` (10) elementi; fanno eccezione gli slideshow di foto di
+  TikTok, pubblicati per intero (fino a 35 foto in album da 10, più la musica)
+  qualunque sia `MAX_ITEMS_PER_LINK`. Le foto (post e caroselli di Instagram)
   vengono inviate come foto se rispettano i limiti di Telegram (10 MB,
   larghezza + altezza fino a 10000 px); altrimenti, e per i formati diversi
   da JPEG e PNG, vengono convertite in JPEG. Se Telegram rifiuta ancora la
@@ -272,7 +276,7 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 | `DOWNLOAD_TIMEOUT` | `300` | Timeout in secondi del download di ogni media (min 10). |
 | `MAX_DOWNLOAD_BYTES` | `524288000` (500 MB) | Dimensione massima scaricata prima della compressione. |
 | `MAX_DURATION_SECONDS` | `3600` | Rifiuta i media più lunghi (0 = nessun limite). |
-| `MAX_ITEMS_PER_LINK` | `10` | Media massimi pubblicati per un post multiplo o album (1-10). |
+| `MAX_ITEMS_PER_LINK` | `10` | Media massimi pubblicati per un post multiplo o album (1-10). Non vale per gli slideshow di foto di TikTok, sempre pubblicati per intero: fino a 35 foto, in album da 10, più la musica. |
 | `YTDLP_FORMAT` | – | Selezione del formato di yt-dlp (`-f`) al posto di quella predefinita (MP4 H.264/AAC che entra nel limite di upload, altrimenti i flussi migliori da convertire). |
 | `YTDLP_FORMAT_SORT` | – | Ordinamento dei formati di yt-dlp (`-S`). |
 | `YTDLP_USER_AGENT` | – | User-Agent usato da yt-dlp. |
@@ -295,7 +299,7 @@ vanno subito all'API del player senza provare yt-dlp.
 
 | Variabile | Default | Descrizione |
 |---|---|---|
-| `TIKTOK_FALLBACK` | `true` | Usa l'API del player di TikTok quando yt-dlp senza cookie non riesce, e per gli slideshow di foto (pubblicati come album, più la musica come audio separato). Video solo H.264 (circa 540p). |
+| `TIKTOK_FALLBACK` | `true` | Usa l'API del player di TikTok quando yt-dlp senza cookie non riesce, e per gli slideshow di foto (pubblicati come album, più la musica come audio separato). Video solo H.264, di solito tra 540p e 720p (il profilo H.264 più grande entro i limiti; niente HEVC). |
 | `INSTAGRAM_FALLBACK` | `true` | Usa la pagina del post di Instagram, poi la pagina embed, quando yt-dlp senza cookie non riesce. |
 | `FALLBACK_WITH_COOKIES` | `false` | Prova il fallback anche quando i cookie sono configurati e yt-dlp non riesce (il fallback non invia mai i cookie). Gli slideshow di TikTok lo usano sempre. |
 | `FALLBACK_TIMEOUT` | `20` | Tempo massimo in secondi del fallback per un link (min 5; ogni richiesta HTTP al massimo 10 s). |

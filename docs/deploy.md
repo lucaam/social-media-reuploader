@@ -285,7 +285,7 @@ i cookie configurati: che il contenuto è privato o richiede l'accesso). Per
 TikTok e Instagram il bot prova prima il fallback senza cookie (vedi
 [Configurazione](configuration.md#fallback-senza-cookie-come-funziona)), che
 però non apre i post privati o con limiti di età e per TikTok si ferma a video
-H.264 di circa 540p.
+H.264, di solito tra 540p e 720p.
 
 ```bash
 kubectl -n smr create secret generic smr-cookies --from-file=cookies.txt
