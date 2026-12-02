@@ -404,13 +404,13 @@ export default function createOverlay (ctx) {
 
   /** "Elaborata con la versione X (ora Y)": an older version decided it. */
   function outdatedNotice (d) {
-    if (!d.outdated) return null
-    const refused = d.status === 'rate_limited' || d.status === 'duplicate'
+    // only failures (the API never marks refusals outdated)
+    if (!d.outdated || d.status !== 'failed') return null
     const version = versionLabel(d.processed_version || d.created_version)
     const now = versionLabel(d.current_version)
     const text = version
-      ? (refused ? 'Ricevuta con la versione ' : 'Elaborata con la versione ') + version + (now ? ' (ora ' + now + ')' : '')
-      : (refused ? 'Ricevuta' : 'Elaborata') + ' prima che la versione venisse registrata'
+      ? 'Elaborata con la versione ' + version + (now ? ' (ora ' + now + ')' : '')
+      : 'Elaborata prima che la versione venisse registrata'
     return h('div', { class: 'smr-rd-outdated', id: 'requestOutdated' },
       icon('clock-history', { class: 'smr-rd-outdated-icon' }),
       h('div', null,

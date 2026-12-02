@@ -1013,7 +1013,7 @@ def request_filters(
 ) -> dict[str, Any]:
     """FastAPI dependency: the request filters shared by list and export
     (keyword arguments of ``db.list_requests``, plus ``outdated``: the
-    failures and refusals of another version, see ``gui_queries.is_outdated``).
+    failures of another version, see ``gui_queries.is_outdated``).
     """
     start, end = _date_range(created_from, created_to)
     filters: dict[str, Any] = {

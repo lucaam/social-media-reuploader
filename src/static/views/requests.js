@@ -171,7 +171,7 @@ export default function createView (ctx) {
   })
   table.el.classList.add('smr-requests-table')
 
-  // an outdated failure or refusal: a compact chip with the version that decided it
+  // an outdated failure: a compact chip with the version that decided it
   function statusCell (row) {
     const badge = statusBadge(row.status, { deferred: row.deferred, notBefore: row.not_before })
     if (!row.outdated) return badge

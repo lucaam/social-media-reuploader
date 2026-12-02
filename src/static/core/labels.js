@@ -22,8 +22,8 @@ export const STATUS = freeze({
   duplicate: { label: 'Duplicato', tone: 'secondary', icon: 'files' },
   cancelled: { label: 'Annullata', tone: 'secondary', icon: 'slash-circle' },
   aborted: { label: 'Interrotta', tone: 'secondary', icon: 'stop-circle' },
-  pending: { label: 'In attesa (versione precedente)', tone: 'secondary', icon: 'hourglass' },
-  unlimited: { label: 'Sbloccata (versione precedente)', tone: 'secondary', icon: 'unlock' },
+  pending: { label: 'In attesa (stato legacy)', tone: 'secondary', icon: 'hourglass' },
+  unlimited: { label: 'Sbloccata (stato legacy)', tone: 'secondary', icon: 'unlock' },
   unknown: { label: 'Sconosciuto', tone: 'secondary', icon: 'question-circle' }
 })
 
@@ -47,7 +47,7 @@ export const STATUS_GROUPS = Object.freeze([
   Object.freeze({ id: 'active', label: 'Attive', statuses: Object.freeze(['queued', 'processing', 'sending']) }),
   Object.freeze({ id: 'finished', label: 'Concluse', statuses: Object.freeze(['done', 'failed', 'cancelled', 'aborted']) }),
   Object.freeze({ id: 'refused', label: 'Rifiutate', statuses: Object.freeze(['rate_limited', 'duplicate']) }),
-  Object.freeze({ id: 'legacy', label: 'Versione precedente', statuses: LEGACY, onlyWithData: true })
+  Object.freeze({ id: 'legacy', label: 'Stato legacy', statuses: LEGACY, onlyWithData: true })
 ])
 
 /**

@@ -362,7 +362,7 @@ def test_esiti_adds_up_with_the_legacy_statuses(console, api):
     data = api.get("/api/dashboard", params={"hours": 720}).json()
     assert data["totals"]["legacy"] == 1  # the seed's pending row
     table = view.locator("[data-chart=outcomes] details table")
-    expect(table).to_contain_text("Versione precedente")
+    expect(table).to_contain_text("Stato legacy")
     counts = [
         int(cell)
         for cell in table.locator("tbody tr td:nth-child(2)").all_text_contents()
@@ -372,7 +372,7 @@ def test_esiti_adds_up_with_the_legacy_statuses(console, api):
     console.open("#/requests", "requests")
     group = page.locator("#requestFilters [data-group=legacy]")
     expect(group).to_be_visible()
-    group.get_by_role("button", name="In attesa (versione precedente)").click()
+    group.get_by_role("button", name="In attesa (stato legacy)").click()
     expect(page).to_have_url(re.compile(r"status=pending"))
 
 
@@ -489,6 +489,25 @@ def test_an_outdated_failure_says_so_and_offers_to_retry(console, api):
     expect(rows).to_have_count(1)
     expect(rows.first.locator(".smr-version-chip")).to_have_text("v0.11.0")
     console.assert_contrast("#view-requests .smr-version-chip span")
+
+
+def test_refusals_of_an_older_version_are_not_outdated(console, api):
+    # F1: a duplicate or a rate-limit refusal of v0.8.1 (no version recorded)
+    # says nothing about what a version supports: no "riprova" notice, no chip
+    page = console.page
+    seed = console.server.seed
+    refusals = (seed.requests["duplicate_1"], seed.requests["rate_limited_1"])
+    for request_id in refusals:
+        set_columns(request_id, processed_version=None, created_version=None)
+        assert api.get(f"/api/requests/{request_id}").json()["outdated"] is False
+        open_request(console, request_id)
+        expect(page.locator(f"{REQUEST} .smr-rd-callout")).to_be_visible()
+        expect(page.locator(f"{REQUEST} #requestOutdated")).to_have_count(0)
+        expect(page.locator(REQUEST)).not_to_contain_text("supportano più contenuti")
+    console.open("#/requests?status=duplicate", "requests")
+    rows = page.locator("#view-requests tbody tr[data-key]")
+    expect(rows.first).to_be_visible()
+    expect(page.locator("#view-requests .smr-version-chip")).to_have_count(0)
 
 
 def test_the_drawer_says_which_backend_served_the_request(console):

@@ -687,6 +687,24 @@ def test_request_views_carry_the_versions_and_the_outdated_flag(client, monkeypa
     assert bad.status_code == 400
 
 
+def test_refusals_of_older_versions_are_never_outdated(client, monkeypatch):
+    # F1: rate limits and duplicates do not depend on what a version supports
+    monkeypatch.setattr(src, "__version__", "0.14.0")
+    limited = refuse(1, "https://example.com/limit")
+    duplicate = refuse(1, "https://example.com/dup", "duplicate", "duplicate")
+    set_columns(limited, created_version="0.11.0")
+    set_columns(duplicate, created_version=None, processed_version=None)
+    for request_id in (limited, duplicate):
+        view = client.get(f"/api/requests/{request_id}").json()
+        assert view["outdated"] is False, view["status"]
+    outdated = client.get("/api/requests", params={"outdated": "true"}).json()
+    assert outdated["items"] == [] and outdated["total"] == 0
+    fresh = client.get("/api/requests", params={"outdated": "false"}).json()
+    assert {item["id"] for item in fresh["items"]} == {limited, duplicate}
+    assert gui_queries.is_outdated({"status": "duplicate"}) is False
+    assert gui_queries.is_outdated({"status": "failed"}) is True
+
+
 def test_facets_have_the_versions_the_backends_and_the_outdated_count(
     client, monkeypatch
 ):

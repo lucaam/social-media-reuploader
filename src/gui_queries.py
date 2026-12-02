@@ -30,11 +30,13 @@ logger = logging.getLogger(__name__)
 
 REFUSED_STATUSES: tuple[str, ...] = (db.Status.RATE_LIMITED, db.Status.DUPLICATE)
 RETRYABLE_STATUSES: tuple[str, ...] = (db.Status.FAILED, db.Status.RATE_LIMITED)
-# Statuses of older versions (v0.8.x), shown as "Versione precedente".
+# Statuses of older versions (v0.8.x), shown as "stato legacy".
 LEGACY_STATUSES: tuple[str, ...] = (db.Status.PENDING, db.Status.UNLIMITED)
 # Outcomes that a newer version may change (more sites, more content kinds):
-# such a request is "outdated" when another version decided it.
-VERSIONED_OUTCOMES: tuple[str, ...] = (db.Status.FAILED, *REFUSED_STATUSES)
+# such a request is "outdated" when another version decided it. Only failures:
+# a rate-limit or duplicate refusal says nothing about what a version
+# supports, and requeueing a duplicate would post the link again.
+VERSIONED_OUTCOMES: tuple[str, ...] = (db.Status.FAILED,)
 # The version that decided a request's outcome: the worker that processed it
 # last, or the process that created it when it was never processed (refusals).
 OUTCOME_VERSION_SQL = (
@@ -170,7 +172,7 @@ def outcome_version(row: Mapping[str, Any]) -> str | None:
 
 
 def is_outdated(row: Mapping[str, Any], current: str | None = None) -> bool:
-    """Failed or refused by another (or an unrecorded) version.
+    """Failed with another (or an unrecorded) version (refusals never are).
 
     Plain inequality, like the ``outdated`` filter in SQL: in a normal
     deployment the bot and the console run the same image.

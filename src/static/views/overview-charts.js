@@ -44,7 +44,7 @@ const OUTCOMES = [
   { key: 'outdated_failed', label: 'Fallite con versioni precedenti', color: (t) => t.categorical[7], optional: true },
   { key: 'active', label: 'In corso', color: (t) => t.series.active },
   // the statuses of v0.8.x (pending, unlimited) and any unknown one
-  { key: 'legacy', label: 'Versione precedente', color: (t) => t.categorical[2], optional: true, value: (totals) => (Number(totals.legacy) || 0) + (Number(totals.other) || 0) }
+  { key: 'legacy', label: 'Stato legacy', color: (t) => t.categorical[2], optional: true, value: (totals) => (Number(totals.legacy) || 0) + (Number(totals.other) || 0) }
 ]
 
 /** The count of an outcome segment in the totals. */

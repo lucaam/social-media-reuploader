@@ -260,7 +260,9 @@ versione più recente la sostituisce). Il dettaglio le mostra ("Ricevuta con",
 "Elaborata con"); le richieste registrate prima di questa funzione non ne hanno
 una ("versione non registrata"). Un errore di una versione precedente è
 segnalato come tale, perché le versioni più recenti supportano più contenuti:
-conviene riprovarlo. Panoramica conta a parte gli errori delle versioni
+conviene riprovarlo. I rifiuti (limite, duplicato) non lo sono: non dipendono
+da cosa supporta la versione. Gli stati delle versioni 0.8.x (in attesa,
+sbloccata) compaiono come "stato legacy". Panoramica conta a parte gli errori delle versioni
 precedenti ("N da versioni precedenti", con un elemento in "Da controllare"),
 Richieste ha il filtro "Versione" e il filtro rapido "Errori di versioni
 precedenti", e la cronologia di una richiesta dice quale versione ha fatto cosa.
