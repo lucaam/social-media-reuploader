@@ -528,6 +528,18 @@ _MIN_DESCRIPTION_CHARS = 3  # letters or digits
 _WORD_RE = re.compile(r"\w+")
 
 
+def _trim_connectives(line: str) -> str:
+    """``"due link e"`` -> ``"due link"``: the connecting words left at the
+    end of a line by its removed links. The start is the user's own text
+    ("e poi questo video"); a line made only of them is kept
+    (:func:`message_description` drops it)."""
+    words = line.split(" ")
+    while len(words) > 1 and words[-1].casefold() in _CONNECTIVE_WORDS:
+        words.pop()
+        words[-1] = words[-1].rstrip(_DESCRIPTION_TRIM)
+    return " ".join(word for word in words if word).strip(_DESCRIPTION_TRIM)
+
+
 def message_description(
     text: str | None,
     entities: Iterable[Any] | None = None,
@@ -539,7 +551,9 @@ def message_description(
     :func:`text_without_urls` without the bot's commands (``bot_command``
     entities such as ``/scarica@bot``) and the mentions of the bot itself
     (``@bot_username``, any case). The ends of each line lose the separators
-    left by the removed links, empty brackets are dropped. Text with fewer
+    (and, at the end, the connecting words such as "e") left by the
+    removed links, empty
+    brackets are dropped. Text with fewer
     than three letters or digits, or made only of connecting words ("e poi",
     "and"), is not a description: ``None``.
     """
@@ -560,7 +574,7 @@ def message_description(
     lines = []
     for line in _without_spans(source, spans):
         line = " ".join(_EMPTY_BRACKETS_RE.sub(" ", line).split())
-        line = line.strip(_DESCRIPTION_TRIM)
+        line = _trim_connectives(line.strip(_DESCRIPTION_TRIM))
         if line:
             lines.append(line)
     description = "\n".join(lines)

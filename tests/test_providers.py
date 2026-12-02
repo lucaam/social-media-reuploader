@@ -2202,6 +2202,9 @@ def _entity(text, part, etype):
             "guarda questo video\nbellissimo",
         ),
         ("e poi questo video https://a.com/x", [], "e poi questo video"),
+        ("due link https://a.com/x e https://b.com/y", [], "due link"),
+        ("bello, https://a.com/x e poi https://b.com/y", [], "bello"),
+        ("Tom e Jerry https://a.com/x", [], "Tom e Jerry"),
     ],
 )
 def test_message_description(text, parts, expected):

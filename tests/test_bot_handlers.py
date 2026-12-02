@@ -314,7 +314,7 @@ def test_utf16_entity_offsets_end_to_end():
         VIMEO,
     ]
     # The visible text of the text_link is kept, written URLs are removed.
-    assert pool.calls[0]["description"] == f"{FIRE}{FIRE} {CLAPPER} vedi qui e"
+    assert pool.calls[0]["description"] == f"{FIRE}{FIRE} {CLAPPER} vedi qui"
 
 
 def test_scheme_less_url_entity_gets_https():
