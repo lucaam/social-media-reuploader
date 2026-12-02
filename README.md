@@ -236,6 +236,20 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 | `YTDLP_IMPERSONATE` | – | Target di `--impersonate` (es. `chrome`); curl_cffi è già installato. |
 | `YTDLP_PROXY` | – | Proxy per yt-dlp, es. `socks5://host:1080`. La risoluzione degli share link (es. `pin.it`, `fb.watch`) lo usa solo se è un proxy `http(s)`; con un proxy SOCKS quelle richieste partono dirette (avviso all'avvio). |
 
+#### Fallback senza cookie (TikTok e Instagram)
+
+Quando yt-dlp senza cookie non riesce (muro di login, nessun media) il bot prova da solo le pagine pubbliche del
+sito: per TikTok l'API del player, per Instagram la pagina del post e poi la pagina embed. Il fallback non invia mai
+cookie e non salva gli URL firmati dei media.
+
+| Variabile | Default | Descrizione |
+|---|---|---|
+| `TIKTOK_FALLBACK` | `true` | Usa l'API del player di TikTok quando yt-dlp senza cookie non riesce, e per gli slideshow di foto (pubblicati come album, più la musica come audio separato). Video solo H.264 (circa 540p). |
+| `INSTAGRAM_FALLBACK` | `true` | Usa la pagina del post di Instagram, poi la pagina embed, quando yt-dlp senza cookie non riesce. |
+| `FALLBACK_WITH_COOKIES` | `false` | Prova il fallback anche quando i cookie sono configurati e yt-dlp non riesce (il fallback non invia mai i cookie). Gli slideshow di TikTok lo usano sempre. |
+| `FALLBACK_TIMEOUT` | `20` | Tempo massimo in secondi del fallback per un link (min 5; ogni richiesta HTTP al massimo 10 s). |
+| `FALLBACK_RATE_LIMIT` | `30` | Richieste massime del fallback al minuto per piattaforma (min 1); oltre il limite il fallback non viene provato. |
+
 #### Provider
 
 | Variabile | Default | Descrizione |

@@ -41,6 +41,13 @@ JOB_OUTCOMES = ("done", "failed", "retry", "skipped", "interrupted", "crashed")
 DOWNLOAD_METHODS = ("local", "server_fetch")
 MEDIA_TYPES = ("video", "audio", "document")
 QUEUE_STATES = ("queued", "deferred", "running")
+# Cookie-less fallback (src.fallback): platform -> its backends, and the
+# outcomes of one fallback attempt.
+FALLBACK_BACKENDS = {
+    "tiktok": ("tiktok_player",),
+    "instagram": ("instagram_page", "instagram_embed"),
+}
+FALLBACK_OUTCOMES = ("ok", "unavailable", "failed", "budget", "disabled")
 # Error phases: "download" (extract/download/convert) or "send" (Telegram).
 DOWNLOAD_PHASE = "download"
 SEND_PHASE = "send"
@@ -98,6 +105,14 @@ processing_duration_seconds = Histogram(
     ["outcome"],
     buckets=(1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600),
 )
+fallback_attempts_total = Counter(
+    f"{_PREFIX}_fallback_attempts_total",
+    "Cookie-less fallback extractions (src.fallback), by platform, backend and "
+    "outcome (ok, unavailable, failed, budget, disabled)",
+    ["platform", "backend", "outcome"],
+)
+# Name used by src.fallback (fallback contract).
+FALLBACK_ATTEMPTS = fallback_attempts_total
 queue_depth = Gauge(
     f"{_PREFIX}_queue_depth",
     "Requests waiting (queued: due now, deferred: later) or running",
@@ -118,6 +133,12 @@ for _value in MEDIA_TYPES:
     files_sent_total.labels(media_type=_value)
 for _value in QUEUE_STATES:
     queue_depth.labels(state=_value)
+for _platform, _backends in FALLBACK_BACKENDS.items():
+    for _backend in _backends:
+        for _value in FALLBACK_OUTCOMES:
+            fallback_attempts_total.labels(
+                platform=_platform, backend=_backend, outcome=_value
+            )
 
 
 def record_submit(result: str) -> None:

@@ -203,7 +203,7 @@ def test_migration_6_and_backfill_on_a_v081_database(isolated):
     legacy_database(isolated)
     db.init_db()
     with db.connect() as conn:
-        assert db._user_version(conn) == db.SCHEMA_VERSION == 6
+        assert db._user_version(conn) == db.SCHEMA_VERSION >= 6
         assert "site" in db._table_columns(conn, "requests")
         assert db._index_exists(conn, "idx_requests_site_created")
         plan = conn.execute(

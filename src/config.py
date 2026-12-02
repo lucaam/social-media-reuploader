@@ -293,6 +293,23 @@ YTDLP_IMPERSONATE: str | None = env_str("YTDLP_IMPERSONATE")
 YTDLP_PROXY: str | None = env_str("YTDLP_PROXY")
 
 # ---------------------------------------------------------------------------
+# Cookie-less fallback (src/fallback) for TikTok and Instagram
+# ---------------------------------------------------------------------------
+# Use TikTok's player API when yt-dlp cannot serve a link without cookies
+# (login wall, no media), and for photo slideshows, which yt-dlp cannot do.
+TIKTOK_FALLBACK: bool = env_bool("TIKTOK_FALLBACK", True)
+# Use Instagram's post page, then its embed page, when yt-dlp without cookies
+# fails (login wall, rate limit, no media).
+INSTAGRAM_FALLBACK: bool = env_bool("INSTAGRAM_FALLBACK", True)
+# Also try the fallback when cookies are configured and yt-dlp fails (the
+# fallback never sends cookies). TikTok slideshows always use it.
+FALLBACK_WITH_COOKIES: bool = env_bool("FALLBACK_WITH_COOKIES", False)
+# Total seconds the fallback may spend on one link (each HTTP request <= 10 s).
+FALLBACK_TIMEOUT: float = env_float("FALLBACK_TIMEOUT", 20.0, minimum=5.0)
+# Fallback requests allowed per platform per minute (in memory, per process).
+FALLBACK_RATE_LIMIT: int = env_int("FALLBACK_RATE_LIMIT", 30, minimum=1)
+
+# ---------------------------------------------------------------------------
 # Providers
 # ---------------------------------------------------------------------------
 # Restrict accepted providers (yt-dlp extractor names such as "youtube",
@@ -498,4 +515,9 @@ def summary() -> dict:
         "sqlite_journal_mode": SQLITE_JOURNAL_MODE,
         "cookies_configured": bool(YTDLP_COOKIES_PATH or YTDLP_COOKIES_FROM_BROWSER),
         "proxy_configured": bool(YTDLP_PROXY),
+        "tiktok_fallback": TIKTOK_FALLBACK,
+        "instagram_fallback": INSTAGRAM_FALLBACK,
+        "fallback_with_cookies": FALLBACK_WITH_COOKIES,
+        "fallback_timeout": FALLBACK_TIMEOUT,
+        "fallback_rate_limit": FALLBACK_RATE_LIMIT,
     }

@@ -53,7 +53,7 @@ from . import config
 logger = logging.getLogger(__name__)
 
 # Version written to ``PRAGMA user_version`` once every migration has run.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # Seconds a connection waits for a lock held by another connection before
 # raising ``sqlite3.OperationalError: database is locked``. Read on every
 # connect, so tests may lower it.
@@ -156,10 +156,31 @@ _SETTABLE_FIELDS = frozenset(
         "sent_message_id",
     }
 )
+# Longest ``requests.backend`` value stored by set_backend() (backend names are
+# short identifiers such as "yt-dlp" or "tiktok_player").
+MAX_BACKEND_LENGTH = 64
 _NOTICE_COLUMNS = {
     "rate": "last_rate_notice_at",
     "duplicate": "last_duplicate_notice_at",
 }
+
+
+# ---------------------------------------------------------------------------
+# Code version
+# ---------------------------------------------------------------------------
+def code_version() -> str:
+    """``src.__version__`` of this process (the version stored on requests).
+
+    Read on every call, not at import, so tests can patch ``src.__version__``.
+    """
+    from . import __version__
+
+    return __version__
+
+
+# Statuses whose transition event carries the code version (and the backend,
+# when the row has one): processing starts, or the request ends.
+_VERSIONED_STATUSES = frozenset((Status.PROCESSING, *TERMINAL_STATUSES))
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +872,27 @@ def _migration_6_request_site(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_7_request_versions(conn: sqlite3.Connection) -> None:
+    """Which code version received and processed a request, and its backend.
+
+    ``created_version`` is the ``src.__version__`` of the process that created
+    the row, ``processed_version`` the one of the worker that claimed it last
+    (every attempt overwrites it) and ``backend`` the extractor that served the
+    last attempt (``"yt-dlp"`` or a fallback backend, see src/fallback).
+    Existing rows keep NULL in all three: the past is not backfilled.
+    """
+    _add_missing_columns(
+        conn,
+        "requests",
+        {"created_version": "TEXT", "processed_version": "TEXT", "backend": "TEXT"},
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_processed_version"
+        " ON requests(processed_version)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_backend ON requests(backend)")
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_1_legacy_baseline),
     (2, _migration_2_queue_and_limits),
@@ -858,6 +900,7 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (4, _migration_4_gui_sessions),
     (5, _migration_5_created_index),
     (6, _migration_6_request_site),
+    (7, _migration_7_request_versions),
 )
 
 
@@ -936,6 +979,14 @@ def _insert_request_event(
     return int(cur.lastrowid)
 
 
+def _row_value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
+    """``row[key]``, or None when the row has no such column."""
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
+
+
 def _fetch_request(conn: sqlite3.Connection, request_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM requests WHERE id = ?", (request_id,)).fetchone()
 
@@ -957,15 +1008,17 @@ def _insert_request(
     not_before: str | datetime | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    created_version: str | None = None,
 ) -> int:
     status = _validate_status(status)
     not_before = _optional_iso(not_before)
+    version = created_version if created_version is not None else code_version()
     cur = conn.execute(
         """INSERT INTO requests (chat_id, url, status, created_at, updated_at,
                normalized_url, provider, site, chat_type, user_id, description,
                original_message_id, not_before, slot_at, error_code, error_message,
-               attempts)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+               created_version, attempts)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
         (
             chat_id,
             url,
@@ -983,6 +1036,7 @@ def _insert_request(
             not_before or now,  # slot_at: deferred at submit = counted then
             error_code,
             _truncate(error_message),
+            version,
         ),
     )
     request_id = int(cur.lastrowid)
@@ -996,6 +1050,7 @@ def _insert_request(
             "url": url,
             "status": status,
             "not_before": not_before,
+            "version": version,
         },
         now,
     )
@@ -1020,6 +1075,9 @@ def _apply_transition(
 
     ``assignments`` keys are column names chosen by this module, never by
     callers. ``history`` names the request_events row to append (None = none).
+    The event of a transition to ``processing`` or to a final status carries
+    ``version`` (:func:`code_version`) and, when the row has one after the
+    update, ``backend``.
     """
     if before is None or before["status"] not in allowed_from:
         return False
@@ -1046,6 +1104,12 @@ def _apply_transition(
         "status": str(to_status),
         "previous": before["status"],
     }
+    if to_status in _VERSIONED_STATUSES:
+        values = assignments or {}
+        payload["version"] = values.get("processed_version") or code_version()
+        backend = values.get("backend", _row_value(before, "backend"))
+        if backend:
+            payload["backend"] = backend
     if extra:
         payload.update(extra)
     _append_event(conn, EventType.REQUEST_STATUS, payload, now)
@@ -1086,8 +1150,18 @@ def _duration(before: Mapping[str, Any] | None, now: str) -> float | None:
 
 
 def _claim_row(
-    conn: sqlite3.Connection, before: sqlite3.Row | None, now: str
+    conn: sqlite3.Connection,
+    before: sqlite3.Row | None,
+    now: str,
+    version: str | None = None,
 ) -> dict[str, Any] | None:
+    """Claim one queued row for a new attempt.
+
+    The attempt belongs to this code version: ``processed_version`` is
+    overwritten (a retry by a newer worker replaces the older version) and
+    ``backend`` is cleared until the attempt records its own
+    (:func:`set_backend`), so the row never mixes two attempts.
+    """
     if before is None:
         return None
     attempt = int(before["attempts"] or 0) + 1
@@ -1101,6 +1175,8 @@ def _claim_row(
             "processing_started_at": now,
             "processing_finished_at": None,
             "processing_duration_seconds": None,
+            "processed_version": version if version is not None else code_version(),
+            "backend": None,
         },
         increment_attempts=True,
         history=Status.PROCESSING,
@@ -1185,6 +1261,7 @@ def create_request(
     not_before: str | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    created_version: str | None = None,
 ) -> int:
     """Insert a request (plus its ``request_created`` event) and return its id.
 
@@ -1192,6 +1269,7 @@ def create_request(
     ``rate_limited`` / ``duplicate`` with ``error_code``/``error_message``.
     ``not_before`` (ISO) defers a ``queued`` request. ``provider`` is the
     yt-dlp extractor key, ``site`` the canonical site (``providers.site_of``).
+    ``created_version`` defaults to :func:`code_version` (every status).
     """
     now = _utc_now()
     with write() as conn:
@@ -1211,6 +1289,7 @@ def create_request(
             not_before=not_before,
             error_code=error_code,
             error_message=error_message,
+            created_version=created_version,
         )
 
 
@@ -1278,12 +1357,16 @@ def find_recent_duplicate(
     return _dict(row)
 
 
-def claim_next_request(now_iso: str | None = None) -> dict[str, Any] | None:
+def claim_next_request(
+    now_iso: str | None = None, *, version: str | None = None
+) -> dict[str, Any] | None:
     """Atomically claim the next due ``queued`` request (``processing``).
 
     Picks the oldest row with ``not_before`` unset or due (ordered by
     ``COALESCE(not_before, created_at), id``), sets ``processing_started_at``,
-    increments ``attempts`` and returns the updated row, or None.
+    increments ``attempts``, sets ``processed_version`` to ``version``
+    (default :func:`code_version`) on every attempt, clears ``backend`` and
+    returns the updated row, or None.
     """
     now = _canonical_iso(now_iso) if now_iso is not None else _utc_now()
     with write() as conn:
@@ -1293,11 +1376,11 @@ def claim_next_request(now_iso: str | None = None) -> dict[str, Any] | None:
                ORDER BY COALESCE(not_before, created_at), id LIMIT 1""",
             (Status.QUEUED, now),
         ).fetchone()
-        return _claim_row(conn, before, now)
+        return _claim_row(conn, before, now, version)
 
 
 def claim_request(
-    request_id: int, *, now_iso: str | None = None
+    request_id: int, *, now_iso: str | None = None, version: str | None = None
 ) -> dict[str, Any] | None:
     """Like :func:`claim_next_request` for one id (queued and due only)."""
     now = _canonical_iso(now_iso) if now_iso is not None else _utc_now()
@@ -1307,7 +1390,7 @@ def claim_request(
                WHERE id = ? AND status = ? AND (not_before IS NULL OR not_before <= ?)""",
             (request_id, Status.QUEUED, now),
         ).fetchone()
-        return _claim_row(conn, before, now)
+        return _claim_row(conn, before, now, version)
 
 
 def mark_sending(request_id: int) -> bool:
@@ -1487,6 +1570,22 @@ def set_request_fields(request_id: int, **fields: Any) -> None:
     now = _utc_now()
     with write() as conn:
         _update_fields(conn, request_id, values, now)
+
+
+def set_backend(request_id: int, backend: str | None) -> bool:
+    """Record the extractor that served the current attempt of a request.
+
+    ``backend`` is ``"yt-dlp"`` or a fallback backend name
+    (``src.fallback.BACKENDS``); None or a blank string clears it. Values are
+    stripped and clipped to :data:`MAX_BACKEND_LENGTH`. Appends one
+    ``request_updated`` event; False when the request does not exist.
+    """
+    if backend is not None and not isinstance(backend, str):
+        raise TypeError("backend must be a string or None")
+    value = (backend or "").strip()[:MAX_BACKEND_LENGTH] or None
+    now = _utc_now()
+    with write() as conn:
+        return _update_fields(conn, request_id, {"backend": value}, now)
 
 
 def recover_interrupted(*, rehydrate: bool, max_attempts: int) -> dict[str, int]:
@@ -1726,10 +1825,19 @@ REQUEST_SORT_COLUMNS: dict[str, str] = {
     "not_before": "not_before",
 }
 _SORT_ORDERS = {"asc": "ASC", "desc": "DESC"}
-_FILTER_COLUMNS = ("provider", "site", "media_type", "error_code", "chat_type")
+_FILTER_COLUMNS = (
+    "provider",
+    "site",
+    "media_type",
+    "error_code",
+    "chat_type",
+    "processed_version",
+    "backend",
+)
 # Filter columns where "" also means unknown (backfill_sites stores "" for a
-# row it could not classify, so that it is not retried forever).
-_BLANK_IS_UNKNOWN = frozenset({"site"})
+# row it could not classify, so that it is not retried forever; a version or
+# backend is either known or missing).
+_BLANK_IS_UNKNOWN = frozenset({"site", "processed_version", "backend"})
 # Filter columns compared case-insensitively: extractor keys are stored as
 # yt-dlp spells them ("TikTok") and the GUI sends them lowercase.
 _NOCASE_FILTERS = frozenset({"provider"})
@@ -1769,15 +1877,18 @@ def _request_filters(
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
+    processed_version: str | Sequence[str | None] | None = None,
+    backend: str | Sequence[str | None] | None = None,
     user_id: int | None = None,
     created_from: str | datetime | None = None,
     created_to: str | datetime | None = None,
 ) -> tuple[str, list[Any]]:
     """WHERE clause of :func:`list_requests` / :func:`count_requests`.
 
-    ``provider``, ``site``, ``media_type``, ``error_code`` and ``chat_type``
-    are one value or a list (an item ``None`` or ``"none"`` matches NULL; for
-    ``site`` also ``""``, and it matches the unclassified ``""`` rows too);
+    ``provider``, ``site``, ``media_type``, ``error_code``, ``chat_type``,
+    ``processed_version`` and ``backend`` are one value or a list (an item
+    ``None`` or ``"none"`` matches NULL; for ``site``, ``processed_version``
+    and ``backend`` also ``""``, and it matches the blank ``""`` rows too);
     ``created_from`` is inclusive and ``created_to`` exclusive.
     """
     clauses: list[str] = []
@@ -1803,7 +1914,15 @@ def _request_filters(
     lists = dict(
         zip(
             _FILTER_COLUMNS,
-            (provider, site, media_type, error_code, chat_type),
+            (
+                provider,
+                site,
+                media_type,
+                error_code,
+                chat_type,
+                processed_version,
+                backend,
+            ),
             strict=True,
         )
     )
@@ -1849,6 +1968,8 @@ def list_requests(
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
+    processed_version: str | Sequence[str | None] | None = None,
+    backend: str | Sequence[str | None] | None = None,
     user_id: int | None = None,
     created_from: str | datetime | None = None,
     created_to: str | datetime | None = None,
@@ -1873,6 +1994,8 @@ def list_requests(
         media_type=media_type,
         error_code=error_code,
         chat_type=chat_type,
+        processed_version=processed_version,
+        backend=backend,
         user_id=user_id,
         created_from=created_from,
         created_to=created_to,
@@ -1897,6 +2020,8 @@ def count_requests(
     media_type: str | Sequence[str | None] | None = None,
     error_code: str | Sequence[str] | None = None,
     chat_type: str | Sequence[str] | None = None,
+    processed_version: str | Sequence[str | None] | None = None,
+    backend: str | Sequence[str | None] | None = None,
     user_id: int | None = None,
     created_from: str | datetime | None = None,
     created_to: str | datetime | None = None,
@@ -1911,6 +2036,8 @@ def count_requests(
         media_type=media_type,
         error_code=error_code,
         chat_type=chat_type,
+        processed_version=processed_version,
+        backend=backend,
         user_id=user_id,
         created_from=created_from,
         created_to=created_to,

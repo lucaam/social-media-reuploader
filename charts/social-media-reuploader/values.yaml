@@ -241,6 +241,18 @@ env:
   YTDLP_IMPERSONATE: null
   YTDLP_PROXY: null
 
+  # --- Cookie-less fallback (TikTok, Instagram) -------------------------------
+  # TikTok player API / Instagram post and embed pages when yt-dlp without
+  # cookies fails (defaults true); TikTok slideshows always use it.
+  TIKTOK_FALLBACK: null
+  INSTAGRAM_FALLBACK: null
+  # Also try it when cookies are configured (default false; never sends them).
+  FALLBACK_WITH_COOKIES: null
+  # Total seconds per link (default 20, min 5) and requests per minute per
+  # platform (default 30, min 1).
+  FALLBACK_TIMEOUT: null
+  FALLBACK_RATE_LIMIT: null
+
   # --- Providers -------------------------------------------------------------
   # Every site supported by yt-dlp is accepted unless restricted here.
   # yt-dlp extractor names (youtube, tiktok, instagram, twitter, reddit, ...)
