@@ -78,13 +78,11 @@ def test_tiktok_video_item(tmp_path):
 
 def test_tiktok_slideshow_items(tmp_path, monkeypatch):
     info = tiktok.build_info(load("tiktok_slideshow_16.json"), "7240568259186019630")
-    # default MAX_ITEMS_PER_LINK: the first 10 photos
+    assert info["_smr_max_items"] == 17
+    # the downloader honours _smr_max_items over MAX_ITEMS_PER_LINK (10 here):
+    # every photo and the music
     media = build(info, tmp_path).media
-    assert [it.kind for it in media.items] == ["image"] * 10
     assert media.entry_count == 17
-    # the delivery honours _smr_max_items: every photo and the music
-    monkeypatch.setattr(config, "MAX_ITEMS_PER_LINK", info["_smr_max_items"])
-    media = build(info, tmp_path).media
     assert [it.kind for it in media.items] == ["image"] * 16 + ["audio"]
     assert media.is_playlist
     assert media.items[-1].format_id == "audio"

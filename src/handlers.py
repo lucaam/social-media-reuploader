@@ -741,8 +741,8 @@ def _record_refused(message: Message, refused: Sequence[LinkCheck]) -> None:
     """Count and log the refused links (blocking: offline provider lookups)."""
     for check in refused:
         reason = check.reason or Rejection.UNSUPPORTED
-        metrics.record_submit(reason.value)
         site = providers.site_of(None, check.url) if check.url else None
+        metrics.record_submit(reason.value, site=site)
         logger.info(
             "Refused link chat=%s message=%s: reason=%s site=%s host=%s",
             message.chat.id,

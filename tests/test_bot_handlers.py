@@ -1380,9 +1380,10 @@ def test_refused_links_are_counted_and_logged_by_reason_and_site(caplog, telegra
     received = "telegram_downloader_links_received_total"
     refused = "telegram_downloader_links_refused_total"
     before = {
-        "received": _sample(received),
-        "unsupported": _sample(refused, reason="unsupported"),
-        "collection": _sample(refused, reason="collection"),
+        "received": _sample(received, site="other")
+        + _sample(received, site="youtube"),
+        "unsupported": _sample(refused, reason="unsupported", site="other"),
+        "collection": _sample(refused, reason="collection", site="youtube"),
     }
     secret_path = "/video/segreto-1234"
     unsupported = f"https://www.example.com{secret_path}"
@@ -1394,9 +1395,16 @@ def test_refused_links_are_counted_and_logged_by_reason_and_site(caplog, telegra
         pool = feed(raw)
 
     assert pool.calls == []
-    assert _sample(received) == before["received"] + 2  # not the Telegram link
-    assert _sample(refused, reason="unsupported") == before["unsupported"] + 1
-    assert _sample(refused, reason="collection") == before["collection"] + 1
+    received_now = _sample(received, site="other") + _sample(received, site="youtube")
+    assert received_now == before["received"] + 2  # not the Telegram link
+    assert (
+        _sample(refused, reason="unsupported", site="other")
+        == before["unsupported"] + 1
+    )
+    assert (
+        _sample(refused, reason="collection", site="youtube")
+        == before["collection"] + 1
+    )
     lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert (
         "Refused link chat=-100 message=7: reason=unsupported site=example.com "

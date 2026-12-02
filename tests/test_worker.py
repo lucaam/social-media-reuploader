@@ -694,8 +694,16 @@ def test_video_item_that_yields_only_audio_is_not_sent(env):
 # ---------------------------------------------------------------------------
 # Pipeline: Telegram server-side URL fetch
 # ---------------------------------------------------------------------------
+def _sent_video(size, chat_id=42):
+    """A sendVideo answer whose video has Telegram's ``file_size``."""
+    video = {"file_id": "x", "file_size": size}
+    return {"ok": True, "result": {"message_id": 600, "chat": {"id": chat_id}, "video": video}}
+
+
 def test_server_side_fetch_delivers_without_downloading(env):
     env.site.items = [make_item(1, direct_url=DIRECT, filesize=5 * MIB)]
+    # final_size is the size Telegram reports for the file it fetched
+    env.tg.respond("send_video", _sent_video(5 * MIB))
     result, row = process_new()
     [(_, _, args, kwargs)] = env.tg.uploads()
     assert args[0] == DIRECT
@@ -707,6 +715,15 @@ def test_server_side_fetch_delivers_without_downloading(env):
     assert row["final_size"] == 5 * MIB
     assert row["media_type"] == "video"
     assert env.tg.reactions() == ["👀", "🏆"]
+
+
+def test_server_side_fetch_without_a_reported_size_records_none(env):
+    # yt-dlp's filesize is only an estimate: never stored as the final size
+    env.site.items = [make_item(1, direct_url=DIRECT, filesize=5 * MIB)]
+    result, row = process_new()
+    assert result.method == "server_fetch"
+    assert row["status"] == "done"
+    assert row["final_size"] is None
 
 
 def test_server_side_fetch_refused_falls_back_to_a_local_upload(env):
@@ -887,7 +904,12 @@ def test_failures_are_explained_per_code_and_chat_type(
     assert row["error_message"] == "technical detail"
     assert env.tg.reactions() == ["👀", "🍌"]
     expected = messages.failure(
-        error.code, url=URL, max_duration_seconds=3600, step="download"
+        error.code,
+        url=URL,
+        max_duration_seconds=3600,
+        step="download",
+        site=providers.site_display_name(row["site"]),
+        cookies_configured=downloader.cookies_configured(),
     )
     if chat_type == "private" or error.code == "too_large":
         assert env.tg.texts() == [expected]
@@ -1254,7 +1276,13 @@ def test_group_that_refuses_the_banana_gets_the_text_and_loses_the_eyes(env):
     _, row = process_new(chat_id=-1001, chat_type="supergroup")
     assert row["status"] == "failed"
     assert env.tg.reactions() == ["👀", "🍌", None]
-    assert env.tg.texts() == [messages.failure("auth_required")]
+    assert env.tg.texts() == [
+        messages.failure(
+            "auth_required",
+            site=providers.site_display_name(row["site"]),
+            cookies_configured=False,
+        )
+    ]
 
 
 def test_refused_trophy_removes_the_eyes(env):
@@ -1496,6 +1524,7 @@ def test_url_fetch_delivery_is_recorded_once_the_database_recovers(
     env, monkeypatch, fast_retries
 ):
     env.site.items = [make_item(1, direct_url=DIRECT, filesize=5 * MIB)]
+    env.tg.respond("send_video", _sent_video(5 * MIB))
     break_db(monkeypatch, "mark_done", failures=pipeline.OUTCOME_WRITE_ATTEMPTS + 2)
     sent = metric("files_sent_total", media_type="video")
 
