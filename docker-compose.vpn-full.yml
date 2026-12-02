@@ -29,7 +29,15 @@ services:
     security_opt: ["no-new-privileges:true"]
     devices:
       - /dev/net/tun:/dev/net/tun
+    # The start script of the Helm chart: it locks every route of gluetun's
+    # control server (reachable from the bot, which shares this network) with
+    # a random key nobody knows, then runs gluetun.
+    entrypoint: ["/bin/sh", "/vpn/gluetun-start.sh"]
+    volumes:
+      - ./charts/social-media-reuploader/files/vpn-gluetun-start.sh:/vpn/gluetun-start.sh:ro
     environment:
+      # gluetun's firewall (kill switch): nothing leaves outside the tunnel.
+      FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: "on"
       VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:?Set VPN_SERVICE_PROVIDER (e.g. protonvpn) and its credentials in .env, see docs/vpn.md}
       VPN_TYPE: ${VPN_TYPE:-wireguard}
       # Credentials and server selection, passed through from .env when set
@@ -55,8 +63,10 @@ services:
       # Networks reached outside the tunnel (e.g. a local Bot API server),
       # comma separated; everything else only through the VPN.
       FIREWALL_OUTBOUND_SUBNETS: ${VPN_OUTBOUND_SUBNETS:-}
-      # The control server stays inside the container network.
+      # The control server stays inside the container network (and needs the
+      # key of the start script); the health server of the healthcheck too.
       HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+      HEALTH_SERVER_ADDRESS: 127.0.0.1:9999
     ports:
       # The bot port, published here because the bot uses this network.
       - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
