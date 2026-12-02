@@ -200,6 +200,10 @@ Quali richieste consumano quota:
   `send_failed`), il download è scaduto (`timeout`) o è fallito per un errore
   generico (`failed`). Così un gruppo i cui link di Instagram trovano il muro
   di login non esaurisce la quota oraria e mensile senza ricevere nulla.
+  `auth_required` e `timeout` però dipendono anche dal link (un post privato,
+  un video con limite d'età), quindi non consumano quota solo i primi 3 di ogni
+  ora per chat: dal quarto contano come gli altri, così chi invia di continuo
+  link privati non ottiene download illimitati.
 
 Alcuni contenuti funzionano solo con un account: per quelli serve un file di
 cookie esportato dal browser (`YTDLP_COOKIES_PATH`, vedi [Deploy](deploy.md)).

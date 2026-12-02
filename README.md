@@ -131,7 +131,9 @@ gruppi esistenti) oppure rendi il bot amministratore del gruppo.
   sito chiede un account (`auth_required`), il bot si è riavviato
   (`interrupted`, `interrupted_while_sending`), conversione o invio a Telegram
   non riusciti (`conversion_failed`, `conversion_timeout`, `send_failed`),
-  download scaduto (`timeout`) o errore generico (`failed`). Contano i link
+  download scaduto (`timeout`) o errore generico (`failed`); per
+  `auth_required` e `timeout`, che un utente può provocare a piacere, solo i
+  primi 3 di ogni ora per chat (gli altri contano). Contano i link
   accettati e i fallimenti che dipendono dal link (non supportato, troppo
   lungo o grande, diretta, nessun media, rimosso, bloccato). Dalla GUI si
   possono azzerare i limiti di una chat e rimettere in coda o annullare le

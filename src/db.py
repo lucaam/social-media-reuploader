@@ -42,6 +42,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -97,12 +98,12 @@ ACCEPTED_STATUSES: tuple[str, ...] = (
     Status.DONE,
     Status.FAILED,
 )
-# Failures the user cannot avoid (a login wall, a restart, the bot's own
-# conversion or upload errors, a timeout, an unknown error): a ``failed``
-# request with one of these codes gives its rate-limit slot back. Failures
-# caused by the link itself (unsupported, too_long, too_large, live, no_media,
-# unavailable, blocked, geo_blocked, ...) and failures without a code still
-# count. Prune protection keeps every accepted row regardless.
+# Failures the user cannot avoid (a restart, the bot's own conversion or
+# upload errors, an unknown error): a ``failed`` request with one of these
+# codes gives its rate-limit slot back. Failures caused by the link itself
+# (unsupported, too_long, too_large, live, no_media, unavailable, blocked,
+# geo_blocked, ...) and failures without a code still count. Prune protection
+# keeps every accepted row regardless.
 QUOTA_EXEMPT_ERROR_CODES: tuple[str, ...] = (
     "auth_required",
     "interrupted",
@@ -113,6 +114,14 @@ QUOTA_EXEMPT_ERROR_CODES: tuple[str, ...] = (
     "timeout",
     "failed",
 )
+# Exempt failures a user can provoke at will (a private post, an age-gated
+# video, a slow link): each one still costs extractions (and cookie-less
+# fallback requests, whose budget all chats share), so only the first
+# QUOTA_CAPPED_EXEMPTIONS of them in any QUOTA_CAPPED_EXEMPTION_WINDOW seconds
+# give their slot back; the others count like any accepted request.
+QUOTA_CAPPED_EXEMPT_ERROR_CODES: tuple[str, ...] = ("auth_required", "timeout")
+QUOTA_CAPPED_EXEMPTIONS = 3
+QUOTA_CAPPED_EXEMPTION_WINDOW = 3600
 # Pseudo-status accepted by the list filters (list_requests, count_requests):
 # ``queued`` rows whose ``not_before`` is still in the future.
 DEFERRED_FILTER = "deferred"
@@ -2240,46 +2249,74 @@ def accepted_times(chat_id: int, since_iso: str) -> list[float]:
 
     Accepted = :data:`ACCEPTED_STATUSES`, except the ``failed`` rows whose
     ``error_code`` is in :data:`QUOTA_EXEMPT_ERROR_CODES` (failures the user
-    cannot avoid give their slot back). Rows created before
-    ``chat_limits.reset_at`` are ignored. The slot (``requests.slot_at``) is
-    fixed at submission: ``COALESCE(not_before, created_at)``, so requests
-    deferred at submit count at their ``not_before``. Claims and retries
-    (:func:`defer_request`) never move it; :func:`requeue_requests` gives the
-    row a new one (the requeue time).
+    cannot avoid give their slot back). For the codes in
+    :data:`QUOTA_CAPPED_EXEMPT_ERROR_CODES` (which a user can provoke at will)
+    the exemption is capped: at most :data:`QUOTA_CAPPED_EXEMPTIONS` of them
+    in any :data:`QUOTA_CAPPED_EXEMPTION_WINDOW` seconds are left out, the
+    others count. Rows created before ``chat_limits.reset_at`` are ignored.
+    The slot (``requests.slot_at``) is fixed at submission:
+    ``COALESCE(not_before, created_at)``, so requests deferred at submit count
+    at their ``not_before``. Claims and retries (:func:`defer_request`) never
+    move it; :func:`requeue_requests` gives the row a new one (the requeue
+    time).
     """
     since = _canonical_iso(since_iso)
-    exempt = _marks(len(QUOTA_EXEMPT_ERROR_CODES))
+    since_ts = ts_from_iso(since)
+    # The capped exemptions of the hour before the window decide whether the
+    # first capped failures inside it are exempt, so that hour is read too.
+    lookback = _canonical_iso(iso_from_ts(since_ts - QUOTA_CAPPED_EXEMPTION_WINDOW))
+    free = tuple(
+        code
+        for code in QUOTA_EXEMPT_ERROR_CODES
+        if code not in QUOTA_CAPPED_EXEMPT_ERROR_CODES
+    )
     with connect() as conn:
         # One index range per status on (chat_id, status, slot_at): only the
         # window is read. The unary + makes reset_at and the exemption plain
         # filters, so the planner never prefers a created_at range over the
         # whole history. IFNULL: a failure without a code still counts.
         rows = conn.execute(
-            f"""SELECT slot_at FROM requests
+            f"""SELECT slot_at,
+                       +status = ? AND IFNULL(error_code, '')
+                           IN ({_marks(len(QUOTA_CAPPED_EXEMPT_ERROR_CODES))})
+                FROM requests
                 WHERE chat_id = ?
                   AND status IN ({_marks(len(ACCEPTED_STATUSES))})
                   AND slot_at >= ?
                   AND +created_at >= COALESCE(
                       (SELECT reset_at FROM chat_limits WHERE chat_id = ?), '')
-                  AND NOT (+status = ? AND IFNULL(error_code, '') IN ({exempt}))
+                  AND NOT (+status = ? AND IFNULL(error_code, '')
+                           IN ({_marks(len(free))}))
                 ORDER BY slot_at""",
             (
+                Status.FAILED,
+                *QUOTA_CAPPED_EXEMPT_ERROR_CODES,
                 chat_id,
                 *ACCEPTED_STATUSES,
-                since,
+                lookback,
                 chat_id,
                 Status.FAILED,
-                *QUOTA_EXEMPT_ERROR_CODES,
+                *free,
             ),
         ).fetchall()
     times: list[float] = []
-    for row in rows:
+    exempted: deque[float] = deque()  # slots of the capped exemptions granted
+    for slot_at, capped in rows:
         try:
-            times.append(ts_from_iso(row[0]))
+            slot = ts_from_iso(slot_at)
         except (TypeError, ValueError):
             logger.warning(
-                "Ignoring an invalid timestamp %r of chat %s", row[0], chat_id
+                "Ignoring an invalid timestamp %r of chat %s", slot_at, chat_id
             )
+            continue
+        if capped:
+            while exempted and exempted[0] <= slot - QUOTA_CAPPED_EXEMPTION_WINDOW:
+                exempted.popleft()
+            if len(exempted) < QUOTA_CAPPED_EXEMPTIONS:
+                exempted.append(slot)
+                continue
+        if slot >= since_ts:
+            times.append(slot)
     return times
 
 

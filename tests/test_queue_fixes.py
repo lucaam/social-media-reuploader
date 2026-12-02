@@ -744,6 +744,59 @@ def test_only_avoidable_failures_count_for_the_quota(env):
     assert len(db.accepted_times(2000, since)) == 1
 
 
+def _failed(chat_id, code, *, slot_ago):
+    request_id = new_request(chat_id=chat_id)
+    claim(request_id)
+    db.mark_failed(request_id, error_code=code, error_message="x")
+    force(request_id, slot_at=db.iso_from_ts(time.time() - slot_ago))
+    return request_id
+
+
+def test_failures_a_user_can_provoke_are_exempt_only_a_few_times(env):
+    # SEC-1: a private post (auth_required) resent over and over must not give
+    # unlimited free extractions: the 4th auth_required of the hour counts.
+    from src.ratelimit import Outcome, RateLimiter
+
+    limiter = RateLimiter(limits=[(2, 3600)], max_pending=3)
+    decisions = []
+    for index in range(50):
+        _failed(42, "auth_required", slot_ago=600 - index)
+        decisions.append(limiter.check(42).outcome)
+    cap = db.QUOTA_CAPPED_EXEMPTIONS
+    assert decisions[: cap + 1] == [Outcome.ACCEPT] * (cap + 1)
+    assert Outcome.ACCEPT not in decisions[cap + 1 :]
+    since = db.iso_from_ts(time.time() - 3600)
+    assert len(db.accepted_times(42, since)) == 50 - cap
+    # the same holds for timeouts, and both codes share the cap
+    for index in range(cap):
+        _failed(43, "timeout" if index % 2 else "auth_required", slot_ago=900)
+    assert db.accepted_times(43, since) == []
+    _failed(43, "timeout", slot_ago=800)
+    assert len(db.accepted_times(43, since)) == 1
+    # the bot's own failures stay exempt however many there are
+    for _ in range(10):
+        _failed(44, "send_failed", slot_ago=700)
+        _failed(44, "interrupted", slot_ago=700)
+    assert db.accepted_times(44, since) == []
+
+
+def test_capped_exemptions_come_back_after_their_window(env):
+    window = db.QUOTA_CAPPED_EXEMPTION_WINDOW
+    cap = db.QUOTA_CAPPED_EXEMPTIONS
+    for _ in range(cap + 1):
+        _failed(42, "auth_required", slot_ago=window + 600)  # an hour earlier
+    for _ in range(cap):
+        _failed(42, "auth_required", slot_ago=300)
+    # the old ones are out of their window: the recent ones are free again
+    assert db.accepted_times(42, db.iso_from_ts(time.time() - 3600)) == []
+    # a wider scan sees the 4th old one counted, and the exemptions granted
+    # before the window are known (the hour before it is read too)
+    wide = db.accepted_times(42, db.iso_from_ts(time.time() - window - 900))
+    assert len(wide) == 1
+    narrow = db.accepted_times(42, db.iso_from_ts(time.time() - window - 590))
+    assert narrow == []
+
+
 def test_quota_query_still_reads_only_the_window(env, monkeypatch):
     request_id = new_request(chat_id=7)
     claim(request_id)
