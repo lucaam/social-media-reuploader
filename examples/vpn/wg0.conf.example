@@ -1,0 +1,20 @@
+# What a WireGuard configuration file of ProtonVPN looks like (docs/vpn.md).
+# Do not copy this one: download your own from account.protonvpn.com
+# (Downloads -> WireGuard configuration) and keep it out of git, it holds the
+# private key. Proxy mode uses the whole file; full mode only PrivateKey.
+[Interface]
+# Key for smr-bot
+# Bouncing = 1
+# NetShield = 0
+# Moderate NAT = off
+# NAT-PMP (Port Forwarding) = off
+# VPN Accelerator = on
+PrivateKey = <base64 private key, 44 characters>
+Address = 10.2.0.2/32
+DNS = 10.2.0.1
+
+[Peer]
+# NL-FREE#1
+PublicKey = <base64 public key of the server>
+AllowedIPs = 0.0.0.0/0
+Endpoint = <server address>:51820

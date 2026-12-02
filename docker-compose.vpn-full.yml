@@ -1,0 +1,71 @@
+# The whole egress of the bot through the VPN (docs/vpn.md, "full" mode): the
+# bot joins the network of a gluetun container (https://github.com/qdm12/gluetun),
+# whose firewall (kill switch) blocks every connection outside the tunnel,
+# Telegram included. The GUI is not affected.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.vpn-full.yml up -d
+#
+# In .env: VPN_SERVICE_PROVIDER and the credentials of the provider. ProtonVPN
+# Free with WireGuard (the PrivateKey of a configuration of the Proton
+# dashboard; examples/vpn/compose-vpn.env.example):
+#   VPN_SERVICE_PROVIDER=protonvpn
+#   VPN_TYPE=wireguard
+#   WIREGUARD_PRIVATE_KEY=<PrivateKey>
+#   FREE_ONLY=on
+#   SERVER_COUNTRIES=Netherlands
+# The vpn service publishes the bot port (BIND_ADDRESS:8080). If gluetun is
+# recreated, Compose restarts the bot too (it lives in gluetun's network).
+# Needs Docker Compose 2.24.4 or later (`!reset`).
+
+services:
+  vpn:
+    # Same image and digest as the Helm chart (vpn.full.image).
+    image: ghcr.io/qdm12/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    restart: unless-stopped
+    # Root with NET_ADMIN (firewall, routes, interfaces), NET_BIND_SERVICE
+    # (DNS server on port 53), CHOWN and DAC_OVERRIDE (its own files).
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_BIND_SERVICE, CHOWN, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:?Set VPN_SERVICE_PROVIDER (e.g. protonvpn) and its credentials in .env, see docs/vpn.md}
+      VPN_TYPE: ${VPN_TYPE:-wireguard}
+      # Credentials and server selection, passed through from .env when set
+      # (other gluetun settings: add them here the same way).
+      WIREGUARD_PRIVATE_KEY:
+      WIREGUARD_PRESHARED_KEY:
+      WIREGUARD_ADDRESSES:
+      WIREGUARD_PUBLIC_KEY:
+      WIREGUARD_ENDPOINT_IP:
+      WIREGUARD_ENDPOINT_PORT:
+      WIREGUARD_IMPLEMENTATION:
+      OPENVPN_USER:
+      OPENVPN_PASSWORD:
+      SERVER_COUNTRIES:
+      SERVER_CITIES:
+      SERVER_HOSTNAMES:
+      FREE_ONLY:
+      DNS_UPSTREAM_RESOLVER_TYPE:
+      LOG_LEVEL:
+      TZ:
+      # Inbound connections to the bot: /health, /metrics, webhook.
+      FIREWALL_INPUT_PORTS: "8080"
+      # Networks reached outside the tunnel (e.g. a local Bot API server),
+      # comma separated; everything else only through the VPN.
+      FIREWALL_OUTBOUND_SUBNETS: ${VPN_OUTBOUND_SUBNETS:-}
+      # The control server stays inside the container network.
+      HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+    ports:
+      # The bot port, published here because the bot uses this network.
+      - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    # The image healthcheck (gluetun-entrypoint healthcheck) gates the bot.
+
+  bot:
+    network_mode: service:vpn
+    ports: !reset []
+    depends_on:
+      vpn:
+        condition: service_healthy
+        restart: true
