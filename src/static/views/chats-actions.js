@@ -57,6 +57,20 @@ function choices (all, maxAge) {
   return list
 }
 
+/**
+ * "1 chat sbloccata, limiti azzerati per 3" / "Limiti azzerati per 3 chat":
+ * `unblocked` are the chats that were blocked, `chats` every chat reset.
+ */
+export function unlimitAllText (result) {
+  const reset = Number(result && result.chats) || 0
+  const known = result && typeof result.unblocked === 'number'
+  const unblocked = known ? result.unblocked : reset
+  const resetText = reset === 1 ? '1 chat' : fmtNumber(reset) + ' chat'
+  if (!unblocked) return 'Limiti azzerati per ' + resetText
+  const head = unblocked === 1 ? '1 chat sbloccata' : fmtNumber(unblocked) + ' chat sbloccate'
+  return known && reset !== unblocked ? head + ', limiti azzerati per ' + fmtNumber(reset) : head
+}
+
 function requeuedOf (result) {
   return requeuedText(Array.isArray(result && result.requeued) ? result.requeued.length : 0)
 }
@@ -93,10 +107,7 @@ export async function unlimitAll (opts) {
   if (!choice) return undefined
   const requeue = choice === 'requeue'
   return runAction(o.button || null, () => post('api/rate_limits/unlimit_all', { requeue }), {
-    success: (result) => {
-      const n = Number(result && result.chats) || 0
-      return (n === 1 ? '1 chat sbloccata' : fmtNumber(n) + ' chat sbloccate') + (requeue ? ' · ' + requeuedOf(result) : '')
-    },
+    success: (result) => unlimitAllText(result) + (requeue ? ' · ' + requeuedOf(result) : ''),
     busyText: 'Sblocco delle chat in corso'
   })
 }

@@ -1,16 +1,22 @@
 /*
  * Chat detail drawer (?chat=<chat id> on any route): limit state with a
  * countdown, totals, breakdowns and the latest requests of the chat.
+ * "Errori" lists failures only, "Motivi dei rifiuti" the refusals. In a
+ * group, when the bot reported privacy mode on (runtimeConfig.bot), a note
+ * says it may not see the links.
  */
 import { get } from '../core/api.js'
 import { requestLink, statusBadge, toneBadge } from '../core/badges.js'
 import { emptyState, errorState, externalLink, h, icon, internalLink, loadStylesheet, timeEl } from '../core/dom.js'
 import { fmtDate, fmtNumber, fmtSeconds } from '../core/format.js'
-import { CHAT_TYPE, CHAT_TYPE_ICON, errorMeta, mediaMeta } from '../core/labels.js'
+import { CHAT_TYPE, CHAT_TYPE_ICON, errorMeta, mediaMeta, refusalLabel } from '../core/labels.js'
 import { href } from '../core/router.js'
+import * as store from '../core/state.js'
 import { cancelChatQueue, unlimitChat } from './chats-actions.js'
 
 const NOT_FOUND = 'Nessuna richiesta o limite per questa chat.'
+const GROUP_TYPES = ['group', 'supergroup']
+const PRIVACY_NOTE = 'Il bot potrebbe non vedere i link di questa chat: la modalità privacy è attiva, quindi nei gruppi li vede solo se è amministratore (disattivala con /setprivacy in @BotFather).'
 
 let counter = 0
 
@@ -112,6 +118,17 @@ export default function createOverlay (ctx) {
         chat.reset_at ? h('p', { class: 'smr-cd-limit-text' }, 'Ultimo sblocco ', timeEl(chat.reset_at)) : null))
   }
 
+  // the bot said it cannot read every group message (privacy mode on)
+  function privacyNote (chat) {
+    if (!GROUP_TYPES.includes(chat.chat_type)) return null
+    const cfg = store.get('runtimeConfig')
+    const bot = cfg && cfg.bot
+    if (!bot || bot.can_read_all_group_messages !== false) return null
+    return h('div', { class: 'smr-cd-limit tone-warning smr-cd-privacy', data: { note: 'privacy' } },
+      icon('eye-slash', { class: 'smr-cd-limit-icon' }),
+      h('p', { class: 'smr-cd-limit-text mb-0', text: PRIVACY_NOTE }))
+  }
+
   function stats (chat) {
     const items = [
       ['Richieste', fmtNumber(chat.total)],
@@ -158,11 +175,16 @@ export default function createOverlay (ctx) {
       internalLink(href('requests', { chat_id: id }), h('span', null, 'Vedi tutte', h('span', { class: 'visually-hidden', text: ' le richieste della chat ' + id }), ' ', icon('arrow-right'))))
     drawer.setBody(
       limitState(chat),
+      privacyNote(chat),
       section('Numeri', stats(chat)),
       section('Distribuzione',
         h('div', { class: 'smr-cd-breakdowns' },
           breakdown('Siti', data.sites || [], (row) => row.name || row.site || 'Sito non riconosciuto', (row) => ({ chat_id: id, site: row.site || 'none' })),
-          breakdown('Errori', data.error_codes || [], (row) => errorMeta(row.error_code).label, (row) => ({ chat_id: id, error_code: row.error_code })),
+          // failures only: the refusals are the next list
+          breakdown('Errori', data.error_codes || [], (row) => errorMeta(row.error_code).label,
+            (row) => ({ chat_id: id, error_code: row.error_code, status: row.error_code === 'none' ? 'failed' : null })),
+          breakdown('Motivi dei rifiuti', data.refusal_reasons || [], (row) => refusalLabel(row.reason),
+            (row) => (row.reason === 'duplicate' ? { chat_id: id, status: 'duplicate' } : { chat_id: id, status: 'rate_limited', error_code: row.reason === 'rate_limited' ? null : row.reason })),
           // delivered requests only; 'historical' = done without a stored type
           breakdown('Consegnate per tipo', data.media_types || [], (row) => mediaMeta(row.media_type).label,
             (row) => ({ chat_id: id, status: 'done', media_type: !row.media_type || row.media_type === 'historical' ? 'none' : row.media_type })))),

@@ -219,8 +219,19 @@
   color: var(--smr-text-muted);
 }
 
-.smr-overview .smr-delta.neutral {
+.smr-overview .smr-delta.neutral,
+.smr-overview .smr-delta-partial {
   color: var(--smr-text-muted);
+}
+
+.smr-overview .smr-kpi-link {
+  font-size: .875rem;
+}
+
+/* --------------------------------------------------------------- backends */
+.smr-overview .smr-backends-table {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ----------------------------------------------------------------- charts */

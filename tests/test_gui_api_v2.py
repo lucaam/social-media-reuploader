@@ -663,6 +663,8 @@ def test_timeline_merges_history_and_log_with_actors(client):
         "actor",
         "error_code",
         "fields",
+        "version",
+        "backend",
         "id",
     }
     assert client.get("/api/requests/999999/timeline").status_code == 404
@@ -697,8 +699,20 @@ def test_dashboard_on_an_empty_database(client):
         "cancelled": 0,
         "aborted": 0,
         "active": 0,
+        "outdated_failed": 0,
+        "legacy": 0,
+        "other": 0,
     }
-    assert dash["previous"] == {"total": 0, "done": 0, "failed": 0, "refused": 0}
+    assert dash["previous"] == {
+        "total": 0,
+        "done": 0,
+        "failed": 0,
+        "outdated_failed": 0,
+        "refused": 0,
+    }
+    assert dash["comparison"] == "none" and dash["first_request_at"] is None
+    assert dash["error_codes_rest"] == {"count": 0, "outdated": 0}
+    assert dash["refusal_reasons"] == [] and dash["backends"] == []
     assert dash["success_rate"] is None
     assert dash["durations"] == {
         "count": 0,
@@ -777,7 +791,13 @@ def test_dashboard_windows_percentiles_and_media(client):
         and totals["refused"] == 2
     )
     assert totals["active"] == 2
-    assert dash["previous"] == {"total": 1, "done": 1, "failed": 0, "refused": 0}
+    assert dash["previous"] == {
+        "total": 1,
+        "done": 1,
+        "failed": 0,
+        "outdated_failed": 0,
+        "refused": 0,
+    }
     assert dash["success_rate"] == pytest.approx(10 / 11)
     assert dash["bytes"] == {"downloaded": 10000, "uploaded": 4000}
     d = dash["durations"]
@@ -813,11 +833,14 @@ def test_dashboard_windows_percentiles_and_media(client):
     assert sum(item["total"] for item in full_media) == totals["done"]
     assert all(item["done"] == item["total"] for item in full_media)
     assert {"photo", "album"} <= {item["media_type"] for item in full_media}
-    assert dash["error_codes"][0]["error_code"] in (
-        "too_large",
-        "rate_limited",
-        "duplicate",
-    )
+    # failures only: the refusals are counted by reason
+    assert [item["error_code"] for item in dash["error_codes"]] == ["too_large"]
+    assert dash["error_codes"][0]["count"] == 1
+    assert dash["error_codes"][0]["outdated"] == 0
+    assert {item["reason"]: item["count"] for item in dash["refusal_reasons"]} == {
+        "rate_limited": 1,
+        "duplicate": 1,
+    }
     assert all(item["last_at"].endswith("+00:00") for item in dash["error_codes"])
     assert dash["top_chats"][0]["chat_id"] in (10, -10)
     points = dash["timeseries"]["points"]
@@ -961,10 +984,9 @@ def test_chats_list_detail_blocked_and_sort(client):
         "name": "Instagram",
         "count": 3,
     }
-    assert detail["error_codes"] == [
-        {"error_code": "rate_limited", "count": 1},
-        {"error_code": "too_large", "count": 1},
-    ]
+    # failures only; the refusals (with or without a code) are listed apart
+    assert detail["error_codes"] == [{"error_code": "too_large", "count": 1}]
+    assert detail["refusal_reasons"] == [{"reason": "rate_limited", "count": 2}]
     assert {"media_type": "video", "count": 3} in detail["media_types"]
     assert len(detail["recent"]) == 6 and detail["recent"][0]["id"] == old_refused
     assert {"requeueable", "status", "url"} <= set(detail["recent"][0])

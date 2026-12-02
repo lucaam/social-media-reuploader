@@ -13,7 +13,9 @@ import { chatLabel, errorBadge, mediaLabel, requestLink, statusBadge } from '../
 import { confirmDialog } from '../core/dialog.js'
 import { copyButton, emptyState, errorState, externalLink, h, icon, internalLink, loadStylesheet, pii, timeEl } from '../core/dom.js'
 import { fmtBytes, fmtDate, fmtNumber, fmtPercent, fmtSeconds } from '../core/format.js'
-import { ERROR, EVENT, FIELD, HISTORY, STATUS, errorMeta, eventMeta, statusMeta } from '../core/labels.js'
+import {
+  CRASH_HINT, ERROR, EVENT, FIELD, HISTORY, HISTORY_ICON, NO_VERSION, STATUS, backendMeta, errorMeta, eventMeta, statusMeta, versionLabel
+} from '../core/labels.js'
 import { href } from '../core/router.js'
 import { cancelChatQueue, unlimitChat } from './chats-actions.js'
 import { blockedUntilBadge, requeueOne } from './requests-common.js'
@@ -26,7 +28,14 @@ const STATUS_HINT = {
   aborted: 'È stata interrotta prima di essere completata: puoi rimetterla in coda.'
 }
 const TEXT_COLLAPSE_LINES = 6
-const ITEM_KINDS_WITH_HISTORY = new Set(['request_status', 'request_event'])
+const ITEM_KINDS_WITH_HISTORY = new Set(['request_status', 'request_event', 'request_created'])
+// Older versions (v0.8.x) wrote a history row and its event-log row with two
+// clocks a few microseconds apart: they are paired within this tolerance.
+const PAIR_TOLERANCE_MS = 1000
+const BLOCKED_HINT = {
+  delivered: 'Il link è già stato consegnato in questa chat: rimetterla in coda lo invierebbe di nuovo, quindi non è possibile.',
+  active: 'Lo stesso link è già in coda o in elaborazione in questa chat: non serve rimetterla in coda.'
+}
 
 let counter = 0
 
@@ -67,9 +76,17 @@ function itemKey (item) {
   return (item.source === 'history' ? 'h' : 'l') + item.id
 }
 
+function timeOf (item) {
+  const value = Date.parse(item.at)
+  return Number.isFinite(value) ? value : null
+}
+
 /**
  * The status change of the event log and the history row written in the
- * same transaction (same instant) become one item.
+ * same transaction (same instant) become one item. Older versions wrote the
+ * two rows of a request event (or of the creation) with two clocks: those
+ * are paired when the history kind is the event's and they are at most
+ * PAIR_TOLERANCE_MS apart, so each step appears once.
  */
 export function mergeTimeline (items) {
   const result = []
@@ -83,18 +100,25 @@ export function mergeTimeline (items) {
     details: item.details,
     actor: item.actor,
     error_code: item.error_code,
-    fields: item.fields
+    fields: item.fields,
+    version: item.version || null,
+    backend: item.backend || null
   })
-  const matches = (history, log) => (log.kind === 'request_event'
-    ? history.kind === log.details
-    : history.status === log.status || !history.status)
+  const matches = (history, log) => {
+    if (log.kind === 'request_event') return history.kind === log.details
+    if (log.kind === 'request_created') return history.kind === 'created'
+    return history.status === log.status || !history.status
+  }
+  const nearMatch = (history, log) => (log.kind === 'request_event' && history.kind === log.details) ||
+    (log.kind === 'request_created' && history.kind === 'created')
+  const partners = new Map()
+  // 1. the same instant (one transaction)
   let index = 0
   while (index < items.length) {
     let end = index
     while (end < items.length && items[end].at === items[index].at) end += 1
     const group = items.slice(index, end)
     const history = group.filter((item) => item.source === 'history')
-    const partners = new Map()
     for (const item of group) {
       if (item.source !== 'log' || !ITEM_KINDS_WITH_HISTORY.has(item.kind)) continue
       const partner = history.find((other) => !partners.has(other) && matches(other, item))
@@ -103,24 +127,48 @@ export function mergeTimeline (items) {
         partners.set(item, partner)
       }
     }
-    for (const item of group) {
-      const partner = partners.get(item)
-      if (!partner) {
-        result.push(single(item))
-      } else if (item.source === 'history') {
-        result.push({
-          ...single(item),
-          key: itemKey(item) + '|' + itemKey(partner),
-          logKind: partner.kind,
-          status: partner.status || item.status,
-          previous: partner.previous,
-          actor: partner.actor || item.actor,
-          error_code: partner.error_code,
-          fields: partner.fields
-        })
+    index = end
+  }
+  // 2. the legacy pairs: the closest unpaired history row within the tolerance
+  const unpairedHistory = items.filter((item) => item.source === 'history' && !partners.has(item))
+  for (const item of items) {
+    if (item.source !== 'log' || partners.has(item) || (item.kind !== 'request_event' && item.kind !== 'request_created')) continue
+    const at = timeOf(item)
+    if (at === null) continue
+    let best = null
+    let bestGap = Infinity
+    for (const other of unpairedHistory) {
+      if (partners.has(other) || !nearMatch(other, item)) continue
+      const otherAt = timeOf(other)
+      const gap = otherAt === null ? Infinity : Math.abs(otherAt - at)
+      if (gap <= PAIR_TOLERANCE_MS && gap < bestGap) {
+        best = other
+        bestGap = gap
       }
     }
-    index = end
+    if (best) {
+      partners.set(best, item)
+      partners.set(item, best)
+    }
+  }
+  for (const item of items) {
+    const partner = partners.get(item)
+    if (!partner) {
+      result.push(single(item))
+    } else if (item.source === 'history') {
+      result.push({
+        ...single(item),
+        key: itemKey(item) + '|' + itemKey(partner),
+        logKind: partner.kind,
+        status: partner.status || item.status,
+        previous: partner.previous,
+        actor: partner.actor || item.actor,
+        error_code: partner.error_code,
+        fields: partner.fields,
+        version: partner.version || null,
+        backend: partner.backend || null
+      })
+    }
   }
   return result
 }
@@ -133,7 +181,9 @@ function statusArrow (previous, status) {
 
 function itemLook (item) {
   if (item.kind && Object.prototype.hasOwnProperty.call(HISTORY, item.kind)) {
-    return { label: HISTORY[item.kind], icon: item.kind === 'requeued' ? 'arrow-counterclockwise' : 'arrow-repeat', tone: 'info', sub: statusArrow(item.previous, item.status) }
+    const iconName = Object.prototype.hasOwnProperty.call(HISTORY_ICON, item.kind) ? HISTORY_ICON[item.kind] : 'dot'
+    const sub = item.kind === 'created' ? null : statusArrow(item.previous, item.status)
+    return { label: HISTORY[item.kind], icon: iconName, tone: item.kind === 'error' ? 'danger' : 'info', sub }
   }
   if (item.logKind === 'request_status' || (item.kind && Object.prototype.hasOwnProperty.call(STATUS, item.kind))) {
     const status = item.status || item.kind
@@ -177,6 +227,8 @@ function timelineNode (item, previousAt) {
   const gap = previousAt ? (new Date(item.at).getTime() - new Date(previousAt).getTime()) / 1000 : null
   const meta = []
   if (item.actor) meta.push(h('span', { class: 'smr-tl-actor', text: 'da ' + item.actor }))
+  if (item.version) meta.push(h('span', { class: 'smr-tl-version', text: 'versione ' + (versionLabel(item.version) || item.version) }))
+  if (item.backend) meta.push(h('span', { class: 'smr-tl-backend', text: 'servita da ' + backendMeta(item.backend).short }))
   if (gap !== null && gap >= 0.1) {
     meta.push(h('span', { class: 'smr-tl-gap' }, '+' + fmtSeconds(gap), h('span', { class: 'visually-hidden', text: ' dal passo precedente' })))
   }
@@ -302,15 +354,18 @@ export default function createOverlay (ctx) {
       built = true
     }
     const keyOf = (value) => JSON.stringify(value)
-    const headKey = keyOf([d.id, d.status, d.deferred, d.not_before, d.created_at])
+    const headKey = keyOf([d.id, d.status, d.deferred, d.not_before, d.created_at, d.updated_at])
     if (headKey !== rendered.head) {
       rendered.head = headKey
       drawer.setTitle(h('span', { class: 'smr-rd-title' },
         h('span', { text: 'Richiesta #' + d.id }),
         statusBadge(d.status, { deferred: d.deferred, notBefore: d.not_before })))
-      metaEl.replaceChildren('creata ', timeEl(d.created_at), d.updated_at && d.updated_at !== d.created_at ? h('span', null, ' · aggiornata ', timeEl(d.updated_at)) : null)
+      // replaceChildren() would write a null as the text "null"
+      const updated = d.updated_at && d.updated_at !== d.created_at ? [h('span', null, ' · aggiornata ', timeEl(d.updated_at))] : []
+      metaEl.replaceChildren('creata ', timeEl(d.created_at), ...updated)
     }
-    const calloutKey = keyOf([d.status, d.error_code, d.error_message, d.requeueable, d.chat_id, d.chat_limit])
+    const calloutKey = keyOf([d.status, d.error_code, d.error_message, d.requeueable, d.requeue_blocked, d.chat_id, d.chat_limit,
+      d.outdated, d.processed_version, d.created_version, d.current_version, d.duplicate_of, d.crash_suspect])
     if (calloutKey !== rendered.callout) {
       rendered.callout = calloutKey
       calloutEl.replaceChildren(...[callout(d)].filter(Boolean))
@@ -339,15 +394,48 @@ export default function createOverlay (ctx) {
   }
 
   // ------------------------------------------------------------- callout
+  function requeueAction (d, label) {
+    const btn = h('button', { type: 'button', class: 'btn btn-sm btn-primary', id: 'requestRetryBtn' }, icon('arrow-counterclockwise'), ' ' + label)
+    btn.addEventListener('click', async () => {
+      if (await requeueOne(btn, d.id) !== undefined) reload()
+    })
+    return btn
+  }
+
+  /** "Elaborata con la versione X (ora Y)": an older version decided it. */
+  function outdatedNotice (d) {
+    if (!d.outdated) return null
+    const refused = d.status === 'rate_limited' || d.status === 'duplicate'
+    const version = versionLabel(d.processed_version || d.created_version)
+    const now = versionLabel(d.current_version)
+    const text = version
+      ? (refused ? 'Ricevuta con la versione ' : 'Elaborata con la versione ') + version + (now ? ' (ora ' + now + ')' : '')
+      : (refused ? 'Ricevuta' : 'Elaborata') + ' prima che la versione venisse registrata'
+    return h('div', { class: 'smr-rd-outdated', id: 'requestOutdated' },
+      icon('clock-history', { class: 'smr-rd-outdated-icon' }),
+      h('div', null,
+        h('p', { class: 'smr-rd-outdated-title', text }),
+        h('p', { class: 'smr-rd-outdated-text', text: 'Le versioni più recenti supportano più contenuti: riprova.' }),
+        d.requeueable ? requeueAction(d, 'Riprova') : null))
+  }
+
   function callout (d) {
     if (!CALLOUT_STATUSES.includes(d.status)) return null
     const meta = errorMeta(d.error_code)
     const reason = meta ? meta.label : statusMeta(d.status).label
-    const hint = meta ? meta.hint : (STATUS_HINT[d.status] || (errorMeta(d.status) || {}).hint || '')
+    let hint = meta ? meta.hint : (STATUS_HINT[d.status] || (errorMeta(d.status) || {}).hint || '')
+    if (d.crash_suspect) hint = CRASH_HINT
+    if (d.requeue_blocked && BLOCKED_HINT[d.requeue_blocked]) hint = BLOCKED_HINT[d.requeue_blocked]
     const action = meta ? meta.action : (d.requeueable ? 'requeue' : 'none')
     const titleId = 'requestCalloutTitle'
+    const original = d.duplicate_of !== null && d.duplicate_of !== undefined
+      ? h('p', { class: 'smr-rd-hint', id: 'requestDuplicateOf' }, 'Già inviato: ', requestLink(d.duplicate_of))
+      : null
+    const notice = outdatedNotice(d)
     let actionNode = null
-    if (action === 'requeue' && d.requeueable) {
+    if (notice) {
+      // the notice has the Riprova button
+    } else if (action === 'requeue' && d.requeueable) {
       const btn = h('button', { type: 'button', class: 'btn btn-sm btn-primary' }, icon('arrow-counterclockwise'), ' Rimetti in coda')
       btn.addEventListener('click', async () => {
         if (await requeueOne(btn, d.id) !== undefined) reload()
@@ -365,8 +453,10 @@ export default function createOverlay (ctx) {
     const limit = d.chat_limit
     return h('section', { class: ['smr-rd-callout', 'tone-' + (CALLOUT_TONE[d.status] || 'secondary')], aria: { labelledby: titleId } },
       h('h3', { id: titleId, class: 'smr-rd-callout-title' }, icon('question-diamond'), ' Perché non è andata a buon fine'),
+      notice,
       h('p', { class: 'smr-rd-reason' }, h('strong', { text: reason })),
       hint ? h('p', { class: 'smr-rd-hint', text: hint }) : null,
+      original,
       action === 'unlimit' && limit && limit.blocked && limit.blocked_until ? h('p', { class: 'smr-rd-hint' }, 'La chat è ', blockedUntilBadge(limit.blocked_until)) : null,
       d.error_message
         ? h('div', { class: 'smr-rd-message' },
@@ -395,6 +485,13 @@ export default function createOverlay (ctx) {
     return h('div', null, body, toggle)
   }
 
+  // "v0.13.0", "versione non registrata" (older rows) or nothing (never processed)
+  function versionValue (version, expected) {
+    const label = versionLabel(version)
+    if (label) return h('span', { class: 'smr-mono', text: label })
+    return expected ? h('span', { class: 'text-body-secondary', text: NO_VERSION }) : null
+  }
+
   // The yt-dlp extractor: "TikTok (TikTokVM)", or its key alone.
   function extractorText (d) {
     const name = d.provider_name || null
@@ -414,6 +511,7 @@ export default function createOverlay (ctx) {
     const user = d.user_id === null || d.user_id === undefined
       ? null
       : pii(h('span', { class: 'smr-mono', tabIndex: 0, text: String(d.user_id) }))
+    const processed = ['done', 'failed', 'processing', 'sending'].includes(d.status) || Number(d.attempts) > 0
     const rows = [
       ['Link', link],
       d.normalized_url && d.normalized_url !== d.url ? ['Link normalizzato', externalLink(d.normalized_url, { maxLength: 2048, class: 'smr-mono text-break' })] : null,
@@ -431,6 +529,9 @@ export default function createOverlay (ctx) {
       ['Durata', d.processing_duration_seconds === null || d.processing_duration_seconds === undefined ? null : fmtSeconds(d.processing_duration_seconds)],
       ['Dimensioni', sizesValue(d)],
       ['Compressa', d.compressed === null || d.compressed === undefined ? null : d.compressed ? 'sì' : 'no'],
+      ['Ricevuta con', versionValue(d.created_version, true)],
+      ['Elaborata con', versionValue(d.processed_version, processed)],
+      ['Servita da', d.backend ? backendMeta(d.backend).label : null],
       ['Messaggio originale', idWithCopy(d.original_message_id, 'Copia l\'ID del messaggio originale')],
       ['Messaggio inviato', idWithCopy(d.sent_message_id, 'Copia l\'ID del messaggio inviato')],
       ['Testo del messaggio', textValue(d.description)]

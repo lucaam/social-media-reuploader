@@ -14,7 +14,7 @@ import { chatLabel, errorBadge, requestLink, statusBadge, toneBadge, workerPill 
 import { confirmDialog } from '../core/dialog.js'
 import { emptyState, errorState, externalLink, h, icon, internalLink, loadStylesheet, timeEl } from '../core/dom.js'
 import { fmtDate, fmtNumber, fmtSeconds, parseDate } from '../core/format.js'
-import { REPORTED_STATE } from '../core/labels.js'
+import { REPORTED_STATE, errorMeta } from '../core/labels.js'
 import { menuButton } from '../core/menu.js'
 import { href, openOverlay } from '../core/router.js'
 import * as store from '../core/state.js'
@@ -317,8 +317,22 @@ export default function createView (ctx) {
   })
   retryCard.body.append(retryTable.el)
 
+  /**
+   * The rows of "Da riprovare" worth retrying: requeueable, and not failed
+   * for a reason a retry cannot fix (ERROR action 'none': unsupported,
+   * private or removed content...), unless an older version decided it.
+   */
+  function retryWorth (row) {
+    const meta = errorMeta(row.error_code)
+    return !meta || meta.action !== 'none' || Boolean(row.outdated)
+  }
+
+  function retryRows () {
+    return ((lastData && lastData.retryable) || []).filter((row) => row.requeueable)
+  }
+
   function retryIds () {
-    return ((lastData && lastData.retryable) || []).filter((row) => row.requeueable).map((row) => row.id)
+    return retryRows().filter(retryWorth).map((row) => row.id)
   }
 
   function renderRequeueAll () {
@@ -460,14 +474,32 @@ export default function createView (ctx) {
     await reload()
   }
 
+  function requeueAllMessage (rows, skipped) {
+    const one = rows.length === 1
+    const lines = [
+      (one ? 'La richiesta fallita o rifiutata mostrata qui verrà rimessa in coda.' : 'Le ' + fmtNumber(rows.length) + ' richieste fallite o rifiutate mostrate qui verranno rimesse in coda.') +
+        ' I link già in coda o già consegnati vengono saltati.'
+    ]
+    if (skipped) {
+      lines.push(fmtNumber(rows.length) + (one ? ' riprovabile, ' : ' riprovabili, ') + fmtNumber(skipped) + (skipped === 1 ? ' non riprovabile' : ' non riprovabili') +
+        ' (link non supportati, contenuti privati o rimossi: fallirebbero di nuovo) ' + (skipped === 1 ? 'esclusa' : 'escluse') + '.')
+    }
+    const limited = rows.filter((row) => row.status === 'rate_limited').length
+    if (limited) {
+      lines.push((limited === 1 ? 'La richiesta rifiutata dal limite di frequenza viene rimessa' : 'Le ' + fmtNumber(limited) + ' richieste rifiutate dal limite di frequenza vengono rimesse') +
+        ' in coda senza controllare di nuovo i limiti della chat.')
+    }
+    return h('div', null, ...lines.map((text, index) => h('p', { class: ['smr-dialog-message', index ? 'mt-2' : null], data: { line: String(index) }, text })))
+  }
+
   requeueAllBtn.addEventListener('click', async () => {
-    const ids = retryIds()
+    const rows = retryRows().filter(retryWorth)
+    const ids = rows.map((row) => row.id)
     if (!ids.length) return
     const one = ids.length === 1
     const ok = await confirmDialog({
       title: one ? 'Rimettere in coda questa richiesta?' : 'Rimettere in coda queste ' + fmtNumber(ids.length) + ' richieste?',
-      message: (one ? 'La richiesta fallita o rifiutata mostrata qui verrà rimessa in coda.' : 'Le ' + fmtNumber(ids.length) + ' richieste fallite o rifiutate mostrate qui verranno rimesse in coda.') +
-        ' I link già in coda o già consegnati vengono saltati.',
+      message: requeueAllMessage(rows, retryRows().length - rows.length),
       confirmLabel: 'Rimetti in coda'
     })
     if (!ok) return
