@@ -256,6 +256,12 @@ def test_an_item_for_another_id_is_not_used():
         "https://user:pw@v19-webapp-prime.tiktok.com/video/x",
         "https://v19-webapp-prime.tiktok.com:8443/video/x",
         "https://tiktokcdn-eu.com.evil.test/x",
+        # lookalike registrable domains (SEC-3): only -eu and -us are TikTok's
+        "https://evil.tiktokcdn-attacker.com/x",
+        "https://a.tiktokcdn-xyzabc.com/x",
+        "https://p16-sign.tiktokcdn-uk.com/x",
+        "https://p16-sign.tiktokcdn--eu.com/x",
+        "https://p16-sign.eviltiktokcdn.com/x",
         "https://127.0.0.1/x",
         "javascript:alert(1)",
         "https://v19-webapp-prime.tiktok.com/video/x\nHost: evil",

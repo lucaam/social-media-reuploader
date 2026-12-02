@@ -62,9 +62,11 @@ PAGE_HOSTS: dict[str, frozenset[str]] = {
 # v16/v19-webapp-prime.tiktok.com (videos); Instagram's
 # scontent-*.cdninstagram.com (and *.fbcdn.net outside Europe). The
 # www.tiktok.com/aweme/v1/play/ URLs of the API are not media hosts (they
-# need a session) and never pass.
+# need a session) and never pass. Only these registrable domains pass (a
+# lookalike such as tiktokcdn-xyz.com is anyone's): add one only once it is
+# seen in real responses.
 _TIKTOK_CDN_RE = re.compile(
-    r"^(?:[a-z0-9-]+\.)+(?:tiktokcdn\.com|tiktokcdn-[a-z]{2,8}\.com)$"
+    r"^(?:[a-z0-9-]+\.)+tiktokcdn(?:-eu|-us)?\.com$"
     r"|^v[0-9]{1,3}(?:-[a-z0-9]+)+\.tiktok\.com$"
 )
 _INSTAGRAM_CDN_RE = re.compile(r"^(?:[a-z0-9-]+\.)+(?:cdninstagram\.com|fbcdn\.net)$")
