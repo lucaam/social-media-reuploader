@@ -138,7 +138,41 @@ CODES = [
     "conversion_timeout",
     "failed",
     "send_failed",
+    "interrupted",
+    "cancelled",
 ]
+
+
+def test_login_wall_text_depends_on_the_cookies():
+    private = messages.failure("auth_required")
+    assert private == (
+        "Questo contenuto è privato o richiede l'accesso a un account: "
+        "non posso scaricarlo."
+    )
+    assert messages.failure("auth_required", site="Reddit") == private
+    assert messages.failure(
+        "auth_required", site="Reddit", cookies_configured=False
+    ) == (
+        "Reddit richiede l'accesso con un account per scaricare questo contenuto "
+        "e il bot non ne ha uno configurato."
+    )
+    for site in (None, "", "  "):
+        assert messages.failure(
+            "auth_required", site=site, cookies_configured=False
+        ).startswith("Questo sito richiede l'accesso con un account")
+    # only login walls change
+    assert messages.failure("unavailable", cookies_configured=False) == (
+        messages.failure("unavailable")
+    )
+
+
+def test_partial_post_note():
+    assert messages.partial_note(10, 12) == "Inviati 10 di 12 elementi"
+    assert messages.partial_note(1, 3) == "Inviato 1 di 3 elementi"
+    assert messages.partial_note(3, 3) is None
+    assert messages.caption("ciao", messages.partial_note(2, 3)) == (
+        "ciao\n\nInviati 2 di 3 elementi"
+    )
 
 
 @pytest.mark.parametrize("code", CODES)
