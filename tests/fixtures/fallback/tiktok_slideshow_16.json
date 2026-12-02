@@ -1,0 +1,235 @@
+{
+ "extra": {
+  "fatal_item_ids": [],
+  "logid": "20261202000000FIXTURE",
+  "now": 1796200000000
+ },
+ "log_pb": {
+  "impr_id": "20261202000000FIXTURE"
+ },
+ "results": [
+  {
+   "code": "ok",
+   "id": 7240568259186019630,
+   "id_str": "7240568259186019630"
+  }
+ ],
+ "status_code": 0,
+ "status_msg": "",
+ "items": [
+  {
+   "author_info": {
+    "avatar_url_list": [
+     "https://p16-common-sign.tiktokcdn-eu.com/fxa092682f9fad/fx55e47aa9603d~fx8d016b0082c3:100:100.jpeg?sig=fixture"
+    ],
+    "nickname": "Example Creator",
+    "secret_id": "MS4wLjABAAAAfixture",
+    "unique_id": "example_creator"
+   },
+   "aweme_type": 150,
+   "brand_organic_type": 0,
+   "desc": "Descrizione di prova 3 #fyp",
+   "id": 7240568259186019630,
+   "id_str": "7240568259186019630",
+   "image_post_info": {
+    "cover": {
+     "display_image": {
+      "height": 1000,
+      "url_list": [
+       "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxb7b665ca6cce~fxec9399ced65c.jpeg?sig=fixture",
+       "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxb7b665ca6cce~fxec9399ced65c.jpeg?sig=fixture"
+      ],
+      "width": 750
+     }
+    },
+    "images": [
+     {
+      "display_image": {
+       "height": 1000,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxb7b665ca6cce~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxb7b665ca6cce~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 750
+      }
+     },
+     {
+      "display_image": {
+       "height": 1276,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxe2bde091dec4~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxe2bde091dec4~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 829,
+       "url_list": [
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx9eeb219bc6d4~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx9eeb219bc6d4~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1284
+      }
+     },
+     {
+      "display_image": {
+       "height": 1411,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxaaaf8d2a22b6~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxaaaf8d2a22b6~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1080,
+       "url_list": [
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx5d5873cb3285~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx5d5873cb3285~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1273
+      }
+     },
+     {
+      "display_image": {
+       "height": 1080,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx262bf49f789a~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx262bf49f789a~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1273
+      }
+     },
+     {
+      "display_image": {
+       "height": 1390,
+       "url_list": [
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxf95279d27979~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxf95279d27979~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1237,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx7335966a0ba3~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx7335966a0ba3~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1286,
+       "url_list": [
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx94b01a7d3e5b~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx94b01a7d3e5b~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1610,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx56d5437061e3~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx56d5437061e3~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1093,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx40d0216256a4~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx40d0216256a4~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1253,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxa18718db50c5~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxa18718db50c5~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1178,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx8fd8cef5445f~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx8fd8cef5445f~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1052,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx5876056228e0~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fx5876056228e0~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1284
+      }
+     },
+     {
+      "display_image": {
+       "height": 1316,
+       "url_list": [
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxa353ae3eb6fc~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxa353ae3eb6fc~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 1080
+      }
+     },
+     {
+      "display_image": {
+       "height": 1000,
+       "url_list": [
+        "https://p16-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxafbf24650b42~fxec9399ced65c.jpeg?sig=fixture",
+        "https://p19-common-sign.tiktokcdn-eu.com/fx0388c3f3df09/fxafbf24650b42~fxec9399ced65c.jpeg?sig=fixture"
+       ],
+       "width": 707
+      }
+     }
+    ]
+   },
+   "is_ec_video": 0,
+   "location_created": "US",
+   "marker_info": {
+    "is_ads": false
+   },
+   "music_info": {
+    "author": "example_artist",
+    "id": 7092182464361204523,
+    "id_str": "7092182464361204523",
+    "title": "suono originale"
+   },
+   "other_info": {
+    "is_tiktok_story": false
+   },
+   "region": "US",
+   "statistics_info": {
+    "comment_count": 1,
+    "digg_count": 2,
+    "share_count": 3
+   },
+   "video_info": {
+    "url_list": [
+     "https://v45.tiktokcdn-eu.com/fx77a1d2659109/6b1156cd/video/tos/maliva/fxf3778fff1396/fx1018c9e37eb9/?mime_type=video_mp4&sig=fixture"
+    ]
+   }
+  }
+ ]
+}
