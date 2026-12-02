@@ -82,8 +82,14 @@ quando sono rivolti al bot (`/help@nomebot`), con le istruzioni per i gruppi.
 Per far scaricare un link già presente nel gruppo, rispondi al messaggio che lo
 contiene con `/scarica` (anche `/scarica@nomebot`) o menzionando il bot: il link
 del messaggio originale viene elaborato come se fosse appena arrivato, con
-reazione e risposta su quel messaggio. In privato, un messaggio senza link
-riceve un breve suggerimento su cosa mandare (al massimo uno ogni 10 minuti).
+reazione e risposta su quel messaggio; funziona anche con la privacy mode
+attiva, perché il bot riceve i comandi e le menzioni. Le richieste esplicite
+(`/scarica` o una menzione) ricevono la spiegazione dei link rifiutati anche nei
+gruppi. Gli inoltri automatici dei post di un canale nel suo gruppo di
+discussione vengono ignorati. In privato, un messaggio senza link riceve un
+breve suggerimento su cosa mandare (al massimo uno ogni 10 minuti). I menu dei
+comandi (`/start`, `/help` in privato; `/scarica`, `/help` nei gruppi) vengono
+registrati all'avvio.
 
 ## Chat private e gruppi
 
@@ -103,8 +109,12 @@ stesso messaggio è in coda, in lavorazione o già inviato.
 
 Nelle **chat private** il bot spiega anche a parole cosa succede (in italiano):
 
-- link non supportato: risposta con l'elenco dei principali siti supportati
-  (configurabile con `UNSUPPORTED_LINK_REPLY`);
+- link non supportato: risposta che inizia con l'host del link, per esempio
+  "example.com: questo sito non è supportato. Posso scaricare da ...", con
+  l'elenco dei principali siti supportati; per una pagina di un sito supportato
+  che non è un singolo post (un profilo, una ricerca) la frase dice cosa si può
+  scaricare da quel sito, e un link di condivisione scaduto viene rifiutato come
+  rimosso (configurabile con `UNSUPPORTED_LINK_REPLY`);
 - link differito per il rate limit: tra quanto verrà elaborato;
 - link rifiutato per rate limit, per troppe richieste in coda o perché
   duplicato: messaggio con il motivo e, per il rate limit, quando riprovare.
@@ -200,7 +210,10 @@ Instagram per i contenuti visibili solo da loggati. Per TikTok e Instagram,
 quando yt-dlp senza cookie non riesce, il bot prova da solo le pagine pubbliche
 del sito (`TIKTOK_FALLBACK`, `INSTAGRAM_FALLBACK`, vedi
 [Configurazione](configuration.md)): i video di TikTok arrivano così in H.264
-a circa 540p. Con yt-dlp 2026.11.23 non è supportato, ad esempio, Threads. Le
+a circa 540p. L'errore di Instagram "rate-limit reached or login required"
+senza cookie è spesso un blocco temporaneo dell'IP del bot: la richiesta viene
+riprovata dopo almeno 5 minuti prima di fallire come contenuto che richiede un
+account. Con yt-dlp 2026.11.23 non è supportato, ad esempio, Threads. Le
 foto dei post degli altri siti (per esempio X) non vengono pubblicate: yt-dlp
 ne fornisce solo i video.
 

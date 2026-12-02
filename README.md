@@ -69,7 +69,7 @@ dello stesso messaggio è in coda, in lavorazione o inviato.
 
 | | Chat privata | Gruppo / supergruppo / canale |
 |---|---|---|
-| Link non supportato | risposta con l'elenco dei siti supportati (`UNSUPPORTED_LINK_REPLY=private`, default) | nessuna risposta (salvo `UNSUPPORTED_LINK_REPLY=always`) |
+| Link non supportato | risposta che nomina l'host del link (`example.com: questo sito non è supportato. Posso scaricare da ...`; per una pagina di un sito supportato che non è un post, una frase su cosa si può scaricare da quel sito) con `UNSUPPORTED_LINK_REPLY=private`, default | nessuna risposta (salvo `UNSUPPORTED_LINK_REPLY=always`, o una richiesta esplicita con `/scarica` o una menzione del bot) |
 | Link differito dal rate limit | 👀 e tra quanto verrà elaborato | solo 👀 |
 | Link rifiutato (rate limit, troppi link in coda, duplicato) | 😴 o 👌 e un messaggio con il motivo e quando riprovare (avvisi limitati da `NOTIFY_*_THROTTLE_SECONDS`: la reazione resta anche quando l'avviso viene saltato) | solo 😴 o 👌, nessun messaggio |
 | Errore (contenuto privato, rimosso, troppo lungo, live, troppi riavvii del bot durante il lavoro, ...) | 🍌 e un messaggio con il motivo | solo la reazione 🍌 |
@@ -91,8 +91,10 @@ se è quel contenuto a far cadere il bot, consuma solo i propri tentativi
 I testi per gli utenti sono in italiano. Se un messaggio viene modificato,
 vengono elaborati solo i link nuovi. Nei gruppi `/help@nomebot` risponde con le
 istruzioni per i gruppi e `/scarica` (o una menzione del bot) inviato in
-risposta a un messaggio con un link scarica quel link; in privato un messaggio
-senza link riceve un breve suggerimento.
+risposta a un messaggio con un link scarica quel link (anche con la privacy
+mode attiva); gli inoltri automatici dal canale collegato vengono ignorati. In
+privato un messaggio senza link riceve un breve suggerimento (al massimo uno
+ogni 10 minuti). I menu dei comandi vengono registrati all'avvio.
 
 **Gruppi e privacy mode**: con le impostazioni predefinite di BotFather un bot
 non riceve i normali messaggi dei gruppi. Disattiva la privacy mode
@@ -285,6 +287,9 @@ sito: per TikTok l'API del player, per Instagram la pagina del post e poi la pag
 cookie e non salva gli URL firmati dei media. Gli slideshow di TikTok passano sempre dal fallback (yt-dlp non li
 scarica). Il dettaglio di una richiesta nella console dice chi l'ha servita ("Servita da") e la metrica
 `telegram_downloader_fallback_attempts_total` conta i tentativi per piattaforma, metodo ed esito.
+Il fallback esce dallo stesso proxy di yt-dlp (`YTDLP_PROXY`) se è `http(s)`; con un proxy SOCKS il fallback resta
+spento, per non collegarsi senza proxy. Dopo un muro di login di TikTok senza cookie, per 30 minuti i link TikTok
+vanno subito all'API del player senza provare yt-dlp.
 
 | Variabile | Default | Descrizione |
 |---|---|---|
