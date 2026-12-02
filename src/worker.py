@@ -9,8 +9,8 @@ The ``requests`` table IS the queue (there is no in-memory copy of it):
   ``not_before`` when deferred) — and stores one row for it. Refusals never
   consume quota and never block the chat for other links.
 * Every link gets a visible sign on its message, in every chat type: the
-  claim sets 👀 (then 🏆/🍌), a link deferred by the rate limits gets 👀 at
-  once, refusals get 😴 (rate limit, too many links pending) or 👌 (already
+  claim sets 👀 (then 🏆/🍌), a link deferred by the rate limits or queued
+  while every slot is busy gets 👀 at once, refusals get 😴 (rate limit, too many links pending) or 👌 (already
   shared). Text notices stay private-only and throttled.
 * The dispatcher claims due rows atomically (``db.claim_next_request``) up to
   ``WORKERS`` at a time. It wakes on :meth:`WorkerPool.wake`, when a job ends,
@@ -776,7 +776,8 @@ class WorkerPool:
         for an edited message, the epoch date of the original message; edits
         of messages older than the duplicate window are ignored (their rows
         may have been pruned). Deferred and refused links get a reaction in
-        every chat type (👀, 😴, 👌; see :data:`_SUBMIT_REACTIONS`); private
+        every chat type (👀, 😴, 👌; see :data:`_SUBMIT_REACTIONS`), and so
+        do queued links while every worker slot is busy (👀); private
         chats also get a short Italian notice (throttled), groups and channels
         never do.
         """
@@ -953,6 +954,10 @@ class WorkerPool:
         if self._closing:
             return
         emoji = _SUBMIT_REACTIONS.get(status)
+        if status is SubmitStatus.QUEUED and len(self._jobs) >= self.workers:
+            # Every slot is busy: the claim (and its 👀) may be minutes away,
+            # so the user sees now that the link was read.
+            emoji = pipeline.REACTION_WORKING
         if emoji is not None and message_id is not None and result.request_id:
             # Every chat type, even when the text notice below is throttled
             # (or, in groups, never sent): the user sees the link was read.

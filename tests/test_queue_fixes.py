@@ -223,6 +223,36 @@ def test_deferred_link_shows_the_eyes_at_once(env, monkeypatch, chat_type):
     assert env.tg.texts() == (expected if chat_type == "private" else [])
 
 
+@pytest.mark.parametrize("chat_type", ["private", "supergroup"])
+def test_link_queued_behind_busy_slots_shows_the_eyes_at_once(
+    env, monkeypatch, chat_type
+):
+    monkeypatch.setattr(config, "RATE_LIMITS", ())
+    chat_id = 42 if chat_type == "private" else GROUP
+
+    async def scenario():
+        pool = worker.WorkerPool(TOKEN)
+        # every slot runs a job: the claim of a new link may be minutes away
+        pool._jobs = {900 + n: object() for n in range(pool.workers)}
+        kwargs = {"chat_type": chat_type}
+        # one message with two links: the bot's single reaction is set once
+        first = await pool.submit(
+            chat_id, URL, provider=match(), original_message_id=1, **kwargs
+        )
+        second = await pool.submit(
+            chat_id, URL2, provider=match(URL2), original_message_id=1, **kwargs
+        )
+        await asyncio.sleep(0.05)  # the reactions are spawned
+        pool._jobs = {}
+        await pool.stop()
+        return first, second
+
+    first, second = run(scenario())
+    assert (first.status, second.status) == ("queued", "queued")
+    assert reactions_on(env, chat_id, 1) == [pipeline.REACTION_WORKING]
+    assert env.tg.texts() == []
+
+
 def test_refused_link_next_to_an_accepted_one_leaves_the_reaction_alone(
     env, monkeypatch
 ):
