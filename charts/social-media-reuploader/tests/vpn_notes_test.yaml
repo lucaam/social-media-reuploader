@@ -1,0 +1,58 @@
+suite: VPN in NOTES.txt and the GUI
+templates:
+  - templates/NOTES.txt
+  - templates/gui-deployment.yaml
+release:
+  name: smr
+  namespace: bots
+set:
+  secret.name: smr-bot
+tests:
+  - it: says nothing about a VPN by default
+    template: templates/NOTES.txt
+    asserts:
+      - notMatchRegexRaw:
+          pattern: VPN
+  - it: describes the proxy mode
+    template: templates/NOTES.txt
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+    asserts:
+      - matchRegexRaw:
+          pattern: VPN \(proxy mode, native sidecar "vpn" in the bot pod\)
+      - matchRegexRaw:
+          pattern: YTDLP_PROXY=http://127\.0\.0\.1:8888, Telegram stays direct
+      - notMatchRegexRaw:
+          pattern: privileged
+  - it: says the full mode needs Pod Security "privileged"
+    template: templates/NOTES.txt
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.nativeSidecar: false
+      vpn.full.existingSecret: smr-vpn
+    asserts:
+      - matchRegexRaw:
+          pattern: VPN \(full mode, classic sidecar
+      - matchRegexRaw:
+          pattern: The namespace needs Pod Security "privileged"
+      - matchRegexRaw:
+          pattern: kubectl label namespace bots pod-security\.kubernetes\.io/enforce=privileged
+  - it: leaves the GUI without a VPN
+    template: templates/gui-deployment.yaml
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+      - notExists:
+          path: spec.template.spec.initContainers
+      - notExists:
+          path: spec.template.spec.dnsPolicy
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true

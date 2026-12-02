@@ -28,6 +28,9 @@
 {{- if $useCookies -}}
 {{- $skip = append $skip "YTDLP_COOKIES_PATH" -}}
 {{- end -}}
+{{- /* --- VPN (vpn.*, docs/vpn.md): "", "proxy" or "full"; validates the settings --- */ -}}
+{{- $vpnMode := include "social-media-reuploader.vpnMode" . -}}
+{{- /* --- end VPN --- */ -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,6 +61,11 @@ spec:
       annotations:
         # Restart the bot when the token Secret settings change.
         checksum/secret: {{ list .Values.secret (get $env "BOT_TOKEN") (get $env "WEBHOOK_SECRET") | toJson | sha256sum }}
+        {{- /* --- VPN --- */}}
+        {{- with include "social-media-reuploader.vpnPodAnnotations" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- /* --- end VPN --- */}}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -69,7 +77,8 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- /* VPN full mode: runAsNonRoot moves to the bot container */}}
+        {{- include "social-media-reuploader.podSecurityContext" . | nindent 8 }}
       terminationGracePeriodSeconds: {{ $grace }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -83,7 +92,19 @@ spec:
       affinity:
         {{- . | nindent 8 }}
       {{- end }}
+      {{- /* --- VPN: pod DNS, init containers and native sidecar, classic sidecar --- */}}
+      {{- with include "social-media-reuploader.vpnPodDNS" . }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with include "social-media-reuploader.vpnInitContainers" . }}
+      initContainers:
+        {{- . | nindent 8 }}
+      {{- end }}
       containers:
+        {{- with include "social-media-reuploader.vpnClassicSidecar" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- /* --- end VPN --- */}}
         - name: social-media-reuploader
           image: {{ include "social-media-reuploader.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
@@ -116,6 +137,11 @@ spec:
             - name: YTDLP_COOKIES_PATH
               value: {{ $cookiesPath | quote }}
             {{- end }}
+            {{- /* --- VPN: YTDLP_PROXY in proxy mode --- */}}
+            {{- with include "social-media-reuploader.vpnBotEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- /* --- end VPN --- */}}
             {{- with include "social-media-reuploader.renderEnv" (dict "values" $env "source" "env" "target" "bot" "skip" $skip) }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -127,7 +153,8 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
+            {{- /* VPN full mode: also runAsNonRoot of podSecurityContext */}}
+            {{- include "social-media-reuploader.botSecurityContext" . | nindent 12 }}
           startupProbe:
             httpGet:
               path: /health
@@ -196,3 +223,8 @@ spec:
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- /* --- VPN --- */}}
+        {{- with include "social-media-reuploader.vpnVolumes" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- /* --- end VPN --- */}}

@@ -262,3 +262,348 @@ podAffinity:
       topologyKey: kubernetes.io/hostname
 {{- end -}}
 {{- end -}}
+
+{{/* ===========================================================================
+VPN egress of the bot (vpn.*, docs/vpn.md): used by deployment.yaml,
+vpn-proxy-configmap.yaml and NOTES.txt.
+=========================================================================== */}}
+
+{{/*
+VPN mode of the bot: "" (vpn.enabled false), "proxy" or "full". It validates
+the vpn settings and fails the template on errors: include it before using
+them.
+*/}}
+{{- define "social-media-reuploader.vpnMode" -}}
+{{- $vpn := .Values.vpn | default dict -}}
+{{- if $vpn.enabled -}}
+{{- $mode := toString ($vpn.mode | default "proxy") -}}
+{{- $botPort := .Values.containerPort | int -}}
+{{- if eq $mode "proxy" -}}
+{{- $proxy := $vpn.proxy | default dict -}}
+{{- if not $proxy.existingSecret -}}
+{{- fail "vpn.mode=proxy needs vpn.proxy.existingSecret: a Secret with the WireGuard configuration file under vpn.proxy.key, e.g. kubectl create secret generic smr-vpn --from-file=wg0.conf=./proton.conf (docs/vpn.md)" -}}
+{{- end -}}
+{{- $env := .Values.env | default dict -}}
+{{- if include "social-media-reuploader.envString" (get $env "YTDLP_PROXY") -}}
+{{- fail (printf "env.YTDLP_PROXY is set, but vpn.mode=proxy points YTDLP_PROXY at the wireproxy sidecar (%s): remove env.YTDLP_PROXY, or use vpn.mode=full to keep your own proxy" (include "social-media-reuploader.vpnProxyUrl" .)) -}}
+{{- end -}}
+{{- range .Values.extraEnv -}}
+{{- if eq (toString .name) "YTDLP_PROXY" -}}
+{{- fail "extraEnv sets YTDLP_PROXY, but vpn.mode=proxy points it at the wireproxy sidecar: remove it from extraEnv" -}}
+{{- end -}}
+{{- end -}}
+{{- $port := $proxy.port | int -}}
+{{- $health := $proxy.healthPort | int -}}
+{{- if or (lt $port 1) (gt $port 65535) (lt $health 1) (gt $health 65535) -}}
+{{- fail (printf "vpn.proxy.port (%d) and vpn.proxy.healthPort (%d) must be TCP ports (1-65535)" $port $health) -}}
+{{- end -}}
+{{- if or (eq $port $health) (eq $port $botPort) (eq $health $botPort) -}}
+{{- fail (printf "vpn.proxy.port (%d), vpn.proxy.healthPort (%d) and containerPort (%d) must differ: the containers of the pod share its network" $port $health $botPort) -}}
+{{- end -}}
+{{- if and $proxy.checkAlive (lt ($proxy.checkAliveInterval | int) 1) -}}
+{{- fail "vpn.proxy.checkAliveInterval must be at least 1 (seconds)" -}}
+{{- end -}}
+{{- else if eq $mode "full" -}}
+{{- $full := $vpn.full | default dict -}}
+{{- if not $full.existingSecret -}}
+{{- fail "vpn.mode=full needs vpn.full.existingSecret: a Secret with gluetun's credentials as environment variables (VPN_SERVICE_PROVIDER, VPN_TYPE, WIREGUARD_PRIVATE_KEY, ...; docs/vpn.md)" -}}
+{{- end -}}
+{{- $dns := toString ($full.dns | default "gluetun") -}}
+{{- if not (has $dns (list "gluetun" "cluster")) -}}
+{{- fail (printf "vpn.full.dns must be gluetun or cluster (got %q)" $dns) -}}
+{{- end -}}
+{{- if and (eq $dns "cluster") (not $full.outboundSubnets) -}}
+{{- fail "vpn.full.dns=cluster needs the address of the cluster DNS Service (or the Service CIDR) in vpn.full.outboundSubnets: gluetun's firewall blocks it otherwise" -}}
+{{- end -}}
+{{- if has $botPort (list 53 8000 9999) -}}
+{{- fail (printf "containerPort %d is taken by gluetun in the pod (53 DNS, 8000 control server, 9999 health server): choose another one" $botPort) -}}
+{{- end -}}
+{{- $managed := dict "FIREWALL_INPUT_PORTS" "vpn.full.inputPorts" "FIREWALL_OUTBOUND_SUBNETS" "vpn.full.outboundSubnets" "DNS_KEEP_NAMESERVER" "vpn.full.dns" "HTTP_CONTROL_SERVER_ADDRESS" "nothing (the chart binds it to 127.0.0.1:8000)" -}}
+{{- range $key, $value := ($full.env | default dict) -}}
+{{- if not (kindIs "invalid" $value) -}}
+{{- if hasKey $managed $key -}}
+{{- fail (printf "vpn.full.env.%s is set by the chart: use %s" $key (get $managed $key)) -}}
+{{- else if regexMatch "PASSWORD|PASSPHRASE|PRIVATE_KEY|PRESHARED_KEY|TOKEN|^OPENVPN_(USER|KEY|CERT|ENCRYPTED_KEY)$" $key -}}
+{{- fail (printf "vpn.full.env.%s would put a secret in plain text into the pod spec: put it in the Secret vpn.full.existingSecret" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "vpn.mode must be proxy or full (got %q)" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Image reference "repository:tag@digest" of a vpn.*.image map. */}}
+{{- define "social-media-reuploader.vpnImage" -}}
+{{- $ref := .repository -}}
+{{- with .tag }}{{ $ref = printf "%s:%s" $ref (toString .) }}{{ end -}}
+{{- with .digest }}{{ $ref = printf "%s@%s" $ref . }}{{ end -}}
+{{- $ref -}}
+{{- end -}}
+
+{{/* YTDLP_PROXY of the bot in VPN proxy mode. */}}
+{{- define "social-media-reuploader.vpnProxyUrl" -}}
+{{- printf "http://127.0.0.1:%d" (.Values.vpn.proxy.port | int) -}}
+{{- end -}}
+
+{{/* ConfigMap with the wireproxy configuration (proxy mode). */}}
+{{- define "social-media-reuploader.vpnConfigName" -}}
+{{- printf "%s-vpn" (include "social-media-reuploader.fullname" . | trunc 59 | trimSuffix "-") -}}
+{{- end -}}
+
+{{/*
+Pod securityContext of the bot. In VPN full mode runAsNonRoot moves to the
+bot container (botSecurityContext): gluetun runs as root.
+*/}}
+{{- define "social-media-reuploader.podSecurityContext" -}}
+{{- $context := deepCopy (.Values.podSecurityContext | default dict) -}}
+{{- if eq (include "social-media-reuploader.vpnMode" .) "full" -}}
+{{- $context = omit $context "runAsNonRoot" -}}
+{{- end -}}
+{{- toYaml $context -}}
+{{- end -}}
+
+{{/* securityContext of the bot container (see podSecurityContext). */}}
+{{- define "social-media-reuploader.botSecurityContext" -}}
+{{- $context := deepCopy (.Values.securityContext | default dict) -}}
+{{- $pod := .Values.podSecurityContext | default dict -}}
+{{- if and (eq (include "social-media-reuploader.vpnMode" .) "full") (hasKey $pod "runAsNonRoot") (not (hasKey $context "runAsNonRoot")) -}}
+{{- $_ := set $context "runAsNonRoot" $pod.runAsNonRoot -}}
+{{- end -}}
+{{- toYaml $context -}}
+{{- end -}}
+
+{{/* Bot pod annotations of the VPN (no leading newline). */}}
+{{- define "social-media-reuploader.vpnPodAnnotations" -}}
+{{- if include "social-media-reuploader.vpnMode" . -}}
+# kubectl logs/exec pick the bot, not the VPN sidecar.
+kubectl.kubernetes.io/default-container: social-media-reuploader
+checksum/vpn: {{ list .Values.vpn .Values.containerPort | toJson | sha256sum }}
+{{- end -}}
+{{- end -}}
+
+{{/* Pod DNS settings in VPN full mode with vpn.full.dns=gluetun. */}}
+{{- define "social-media-reuploader.vpnPodDNS" -}}
+{{- if and (eq (include "social-media-reuploader.vpnMode" .) "full") (eq (toString (.Values.vpn.full.dns | default "gluetun")) "gluetun") -}}
+# Every lookup goes to gluetun's DNS server, upstream through the tunnel.
+dnsPolicy: None
+dnsConfig:
+  nameservers:
+    - 127.0.0.1
+{{- end -}}
+{{- end -}}
+
+{{/*
+startupProbe, livenessProbe and readinessProbe of a VPN sidecar as YAML:
+(list handler probes), handler a dict (httpGet or exec), probes the
+vpn.*.probes map.
+*/}}
+{{- define "social-media-reuploader.vpnProbes" -}}
+{{- $handler := index . 0 -}}
+{{- $probes := index . 1 | default dict -}}
+{{- $out := dict -}}
+{{- range $name := list "startup" "liveness" "readiness" -}}
+{{- $_ := set $out (printf "%sProbe" $name) (merge (deepCopy $handler) (get $probes $name | default dict)) -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
+{{/*
+The VPN sidecar container "vpn", one list entry (no leading newline). With
+vpn.nativeSidecar it is an init container with restartPolicy: Always.
+*/}}
+{{- define "social-media-reuploader.vpnSidecar" -}}
+{{- $mode := include "social-media-reuploader.vpnMode" . -}}
+{{- $native := .Values.vpn.nativeSidecar -}}
+{{- if eq $mode "proxy" -}}
+{{- $proxy := .Values.vpn.proxy -}}
+- name: vpn
+  image: {{ include "social-media-reuploader.vpnImage" $proxy.image | quote }}
+  imagePullPolicy: {{ $proxy.image.pullPolicy | default "IfNotPresent" }}
+  {{- if $native }}
+  restartPolicy: Always
+  {{- end }}
+  args:
+    - --config
+    - /etc/wireproxy/wireproxy.conf
+    - --info
+    - {{ printf ":%d" ($proxy.healthPort | int) | quote }}
+  ports:
+    - name: vpn-health
+      containerPort: {{ $proxy.healthPort | int }}
+      protocol: TCP
+  securityContext:
+    {{- toYaml .Values.securityContext | nindent 4 }}
+  {{- include "social-media-reuploader.vpnProbes" (list (dict "httpGet" (dict "path" "/readyz" "port" "vpn-health")) $proxy.probes) | nindent 2 }}
+  {{- with $proxy.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  volumeMounts:
+    - name: vpn-config
+      mountPath: /etc/wireproxy
+      readOnly: true
+    - name: vpn-run
+      mountPath: /run/wireproxy
+      readOnly: true
+{{- else if eq $mode "full" -}}
+{{- $full := .Values.vpn.full -}}
+{{- $ports := prepend ($full.inputPorts | default list) .Values.containerPort -}}
+{{- $cleanup := "(ip rule del table 51820; ip -6 rule del table 51820) || true" -}}
+- name: vpn
+  image: {{ include "social-media-reuploader.vpnImage" $full.image | quote }}
+  imagePullPolicy: {{ $full.image.pullPolicy | default "IfNotPresent" }}
+  {{- if $native }}
+  restartPolicy: Always
+  {{- end }}
+  envFrom:
+    - secretRef:
+        name: {{ $full.existingSecret }}
+  env:
+    # Inbound connections allowed on eth0: probes, metrics and webhook.
+    - name: FIREWALL_INPUT_PORTS
+      value: {{ include "social-media-reuploader.envString" $ports | quote }}
+    {{- with $full.outboundSubnets }}
+    - name: FIREWALL_OUTBOUND_SUBNETS
+      value: {{ include "social-media-reuploader.envString" . | quote }}
+    {{- end }}
+    # The control server is not exposed outside the pod.
+    - name: HTTP_CONTROL_SERVER_ADDRESS
+      value: "127.0.0.1:8000"
+    {{- if eq (toString ($full.dns | default "gluetun")) "cluster" }}
+    - name: DNS_KEEP_NAMESERVER
+      value: "on"
+    {{- end }}
+    {{- range $key, $value := ($full.env | default dict) }}
+    {{- if not (kindIs "invalid" $value) }}
+    - name: {{ $key }}
+      value: {{ include "social-media-reuploader.envString" $value | quote }}
+    {{- end }}
+    {{- end }}
+  securityContext:
+    {{- toYaml $full.securityContext | nindent 4 }}
+  lifecycle:
+    # gluetun wiki "Kubernetes": a restarted gluetun finds the routing rule of
+    # the previous one in the pod network ("file exists") unless it is removed.
+    postStart:
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          {{- if $native }}
+          - {{ $cleanup | quote }}
+          {{- else }}
+          # Classic sidecar: hold the start of the bot until the VPN is healthy.
+          - {{ printf "%s; i=0; until /gluetun-entrypoint healthcheck >/dev/null 2>&1; do i=$((i+1)); [ \"$i\" -ge %d ] && exit 0; sleep 1; done" $cleanup ($full.classicStartTimeoutSeconds | default 120 | int) | quote }}
+          {{- end }}
+  {{- include "social-media-reuploader.vpnProbes" (list (dict "exec" (dict "command" (list "/gluetun-entrypoint" "healthcheck"))) $full.probes) | nindent 2 }}
+  {{- with $full.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if $full.tunDevice }}
+  volumeMounts:
+    - name: vpn-tun
+      mountPath: /dev/net/tun
+  {{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Init container that writes the WireGuard file read by wireproxy: the file of
+the Secret plus CheckAlive (render.sh of the vpn ConfigMap).
+*/}}
+{{- define "social-media-reuploader.vpnConfigInit" -}}
+{{- $proxy := .Values.vpn.proxy -}}
+- name: vpn-config
+  image: {{ include "social-media-reuploader.image" . | quote }}
+  imagePullPolicy: {{ .Values.image.pullPolicy }}
+  command:
+    - /bin/sh
+    - /etc/wireproxy/render.sh
+  env:
+    - name: CHECK_ALIVE
+      value: {{ include "social-media-reuploader.envString" ($proxy.checkAlive | default list) | quote }}
+    - name: CHECK_ALIVE_INTERVAL
+      value: {{ $proxy.checkAliveInterval | default 10 | int | toString | quote }}
+  securityContext:
+    {{- toYaml .Values.securityContext | nindent 4 }}
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+  volumeMounts:
+    - name: vpn-config
+      mountPath: /etc/wireproxy
+      readOnly: true
+    - name: vpn-wireguard
+      mountPath: /etc/wireguard
+      readOnly: true
+    - name: vpn-run
+      mountPath: /run/wireproxy
+{{- end -}}
+
+{{/*
+Init containers of the bot pod for the VPN (no leading newline): in proxy
+mode vpn-config, then the sidecar when it is native.
+*/}}
+{{- define "social-media-reuploader.vpnInitContainers" -}}
+{{- $mode := include "social-media-reuploader.vpnMode" . -}}
+{{- $entries := list -}}
+{{- if eq $mode "proxy" -}}
+{{- $entries = append $entries (include "social-media-reuploader.vpnConfigInit" .) -}}
+{{- end -}}
+{{- if and $mode .Values.vpn.nativeSidecar -}}
+{{- $entries = append $entries (include "social-media-reuploader.vpnSidecar" .) -}}
+{{- end -}}
+{{- join "\n" $entries -}}
+{{- end -}}
+
+{{/* Classic VPN sidecar, listed before the bot container (no leading newline). */}}
+{{- define "social-media-reuploader.vpnClassicSidecar" -}}
+{{- if and (include "social-media-reuploader.vpnMode" .) (not .Values.vpn.nativeSidecar) -}}
+{{- include "social-media-reuploader.vpnSidecar" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Environment of the bot container for the VPN (no leading newline). */}}
+{{- define "social-media-reuploader.vpnBotEnv" -}}
+{{- if eq (include "social-media-reuploader.vpnMode" .) "proxy" -}}
+# yt-dlp, the fallback and the share-link resolver use the wireproxy sidecar.
+- name: YTDLP_PROXY
+  value: {{ include "social-media-reuploader.vpnProxyUrl" . | quote }}
+{{- end -}}
+{{- end -}}
+
+{{/* Volumes of the VPN (no leading newline). */}}
+{{- define "social-media-reuploader.vpnVolumes" -}}
+{{- $mode := include "social-media-reuploader.vpnMode" . -}}
+{{- if eq $mode "proxy" -}}
+- name: vpn-config
+  configMap:
+    name: {{ include "social-media-reuploader.vpnConfigName" . }}
+    defaultMode: 0444
+- name: vpn-wireguard
+  secret:
+    secretName: {{ .Values.vpn.proxy.existingSecret }}
+    defaultMode: 0440
+    items:
+      - key: {{ .Values.vpn.proxy.key | default "wg0.conf" }}
+        path: wg0.conf
+# The WireGuard file of wireproxy (private key), kept in memory.
+- name: vpn-run
+  emptyDir:
+    medium: Memory
+    sizeLimit: 1Mi
+{{- else if and (eq $mode "full") .Values.vpn.full.tunDevice -}}
+- name: vpn-tun
+  hostPath:
+    path: /dev/net/tun
+    type: CharDevice
+{{- end -}}
+{{- end -}}

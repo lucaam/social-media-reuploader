@@ -49,3 +49,25 @@ Admin GUI:
 
 Exposed through {{ if .Values.ingress.enabled }}Ingress{{ end }}{{ if and .Values.ingress.enabled .Values.gatewayApi.enabled }} and {{ end }}{{ if .Values.gatewayApi.enabled }}HTTPRoute{{ end }}.
 {{- end }}
+{{- /* --- VPN (docs/vpn.md) --- */}}
+{{- $vpnMode := include "social-media-reuploader.vpnMode" . }}
+{{- if $vpnMode }}
+
+VPN ({{ $vpnMode }} mode, {{ if .Values.vpn.nativeSidecar }}native sidecar{{ else }}classic sidecar{{ end }} "vpn" in the bot pod):
+{{- if eq $vpnMode "proxy" }}
+  wireproxy with the WireGuard file of Secret "{{ .Values.vpn.proxy.existingSecret }}" (key {{ .Values.vpn.proxy.key }});
+  the bot downloads through YTDLP_PROXY={{ include "social-media-reuploader.vpnProxyUrl" . }}, Telegram stays direct.
+  egress IP through the VPN:
+    kubectl -n {{ .Release.Namespace }} exec deploy/{{ $fullname }} -c social-media-reuploader -- python -c "import urllib.request as u; print(u.build_opener(u.ProxyHandler({'https': '{{ include "social-media-reuploader.vpnProxyUrl" . }}'})).open('https://api.ipify.org').read().decode())"
+{{- else }}
+  gluetun with the credentials of Secret "{{ .Values.vpn.full.existingSecret }}": the whole pod egress goes
+  through the VPN and gluetun's firewall blocks everything else.
+  The namespace needs Pod Security "privileged" (root, NET_ADMIN, hostPath /dev/net/tun):
+    kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged --overwrite
+  egress IP of the bot:
+    kubectl -n {{ .Release.Namespace }} exec deploy/{{ $fullname }} -c social-media-reuploader -- python -c "import urllib.request as u; print(u.urlopen('https://api.ipify.org').read().decode())"
+{{- end }}
+  VPN logs: kubectl -n {{ .Release.Namespace }} logs deploy/{{ $fullname }} -c vpn
+  After changing the VPN Secret: kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ $fullname }}
+{{- end }}
+{{- /* --- end VPN --- */}}
