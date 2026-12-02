@@ -2,11 +2,11 @@
 {{- $proxy := .Values.vpn.proxy -}}
 # wireproxy configuration of the VPN proxy mode (docs/vpn.md). No secrets: the
 # WireGuard file stays in the Secret vpn.proxy.existingSecret; the vpn-config
-# init container copies it into a memory volume adding CheckAlive.
+# init container checks it and copies it into a memory volume adding CheckAlive.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "social-media-reuploader.vpnConfigName" . }}
+  name: {{ include "social-media-reuploader.vpnConfigName" . | quote }}
   labels:
     {{- include "social-media-reuploader.labels" . | nindent 4 }}
     app.kubernetes.io/component: bot
@@ -19,45 +19,7 @@ data:
     # interface of the pod, not on its address.
     [http]
     BindAddress = 127.0.0.1:{{ $proxy.port | int }}
+  # files/vpn-render.sh, also the check of docker-compose.vpn-proxy.yml.
   render.sh: |
-    #!/bin/sh
-    # Writes /run/wireproxy/wg0.conf: the WireGuard file of the Secret
-    # (/etc/wireguard/wg0.conf), with "CheckAlive = $CHECK_ALIVE" and
-    # "CheckAliveInterval = $CHECK_ALIVE_INTERVAL" added to its [Interface]
-    # section unless CHECK_ALIVE is empty or the file has its own CheckAlive.
-    set -eu
-    umask 077
-    src=/etc/wireguard/wg0.conf
-    dst=/run/wireproxy/wg0.conf
-    fail() {
-      echo "vpn-config: $*" >&2
-      exit 1
-    }
-    # 0 when the file has a line matching the (lowercase, no blanks) pattern.
-    has() {
-      tr -d ' \t\r' < "$src" | tr '[:upper:]' '[:lower:]' | grep -q "$1"
-    }
-    [ -s "$src" ] || fail "$src is missing or empty: check the key vpn.proxy.key of the Secret"
-    [ -r "$src" ] || fail "$src is not readable by uid $(id -u)"
-    has '^\[interface\]$' || fail "the WireGuard file has no [Interface] section"
-    has '^\[peer\]$' || fail "the WireGuard file has no [Peer] section"
-    has '^privatekey=.' || fail "the WireGuard file has no PrivateKey"
-    has '^endpoint=.' || fail "the WireGuard file has no Endpoint in [Peer]"
-    has '^dns=.' || fail "the WireGuard file has no DNS line: wireproxy resolves names through the tunnel with it"
-    if has '^checkalive='; then
-      cat "$src" > "$dst"
-      check="the CheckAlive of the file"
-    elif [ -n "${CHECK_ALIVE:-}" ]; then
-      while IFS= read -r line || [ -n "$line" ]; do
-        printf '%s\n' "$line"
-        if [ "$(printf '%s' "$line" | tr -d ' \t\r' | tr '[:upper:]' '[:lower:]')" = "[interface]" ]; then
-          printf 'CheckAlive = %s\nCheckAliveInterval = %s\n' "$CHECK_ALIVE" "${CHECK_ALIVE_INTERVAL:-10}"
-        fi
-      done < "$src" > "$dst"
-      check="CheckAlive = $CHECK_ALIVE"
-    else
-      cat "$src" > "$dst"
-      check="no CheckAlive"
-    fi
-    echo "vpn-config: wireproxy configuration ready ($check)"
+    {{- .Files.Get "files/vpn-render.sh" | trim | nindent 4 }}
 {{- end }}

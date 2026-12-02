@@ -283,6 +283,11 @@ them.
 {{- if not $proxy.existingSecret -}}
 {{- fail "vpn.mode=proxy needs vpn.proxy.existingSecret: a Secret with the WireGuard configuration file under vpn.proxy.key, e.g. kubectl create secret generic smr-vpn --from-file=wg0.conf=./proton.conf (docs/vpn.md)" -}}
 {{- end -}}
+{{- include "social-media-reuploader.vpnCheckSecretName" (list "vpn.proxy.existingSecret" $proxy.existingSecret) -}}
+{{- $key := include "social-media-reuploader.envString" ($proxy.key | default "wg0.conf") -}}
+{{- if or (gt (len $key) 253) (not (regexMatch "^[-._a-zA-Z0-9]+$" $key)) -}}
+{{- fail (printf "vpn.proxy.key must be a key of the Secret: letters, digits, '-', '_' and '.', at most 253 characters (got %q)" $key) -}}
+{{- end -}}
 {{- $env := .Values.env | default dict -}}
 {{- if include "social-media-reuploader.envString" (get $env "YTDLP_PROXY") -}}
 {{- fail (printf "env.YTDLP_PROXY is set, but vpn.mode=proxy points YTDLP_PROXY at the wireproxy sidecar (%s): remove env.YTDLP_PROXY, or use vpn.mode=full to keep your own proxy" (include "social-media-reuploader.vpnProxyUrl" .)) -}}
@@ -292,11 +297,8 @@ them.
 {{- fail "extraEnv sets YTDLP_PROXY, but vpn.mode=proxy points it at the wireproxy sidecar: remove it from extraEnv" -}}
 {{- end -}}
 {{- end -}}
-{{- $port := $proxy.port | int -}}
-{{- $health := $proxy.healthPort | int -}}
-{{- if or (lt $port 1) (gt $port 65535) (lt $health 1) (gt $health 65535) -}}
-{{- fail (printf "vpn.proxy.port (%d) and vpn.proxy.healthPort (%d) must be TCP ports (1-65535)" $port $health) -}}
-{{- end -}}
+{{- $port := include "social-media-reuploader.vpnPort" (list "vpn.proxy.port" $proxy.port) | int -}}
+{{- $health := include "social-media-reuploader.vpnPort" (list "vpn.proxy.healthPort" $proxy.healthPort) | int -}}
 {{- if or (eq $port $health) (eq $port $botPort) (eq $health $botPort) -}}
 {{- fail (printf "vpn.proxy.port (%d), vpn.proxy.healthPort (%d) and containerPort (%d) must differ: the containers of the pod share its network" $port $health $botPort) -}}
 {{- end -}}
@@ -304,26 +306,65 @@ them.
 {{- fail "vpn.proxy.checkAliveInterval must be at least 1 (seconds)" -}}
 {{- end -}}
 {{- else if eq $mode "full" -}}
+{{- if not $vpn.nativeSidecar -}}
+{{- fail "vpn.mode=full needs vpn.nativeSidecar=true (native sidecars, Kubernetes 1.29 or later): as a plain container gluetun cannot hold the bot back, which would start and reach the network before gluetun's firewall (kill switch) is up, or with no firewall at all when gluetun fails to start" -}}
+{{- end -}}
 {{- $full := $vpn.full | default dict -}}
 {{- if not $full.existingSecret -}}
 {{- fail "vpn.mode=full needs vpn.full.existingSecret: a Secret with gluetun's credentials as environment variables (VPN_SERVICE_PROVIDER, VPN_TYPE, WIREGUARD_PRIVATE_KEY, ...; docs/vpn.md)" -}}
 {{- end -}}
+{{- include "social-media-reuploader.vpnCheckSecretName" (list "vpn.full.existingSecret" $full.existingSecret) -}}
 {{- $dns := toString ($full.dns | default "gluetun") -}}
 {{- if not (has $dns (list "gluetun" "cluster")) -}}
 {{- fail (printf "vpn.full.dns must be gluetun or cluster (got %q)" $dns) -}}
 {{- end -}}
-{{- if and (eq $dns "cluster") (not $full.outboundSubnets) -}}
+{{- $subnets := $full.outboundSubnets | default list -}}
+{{- if not (kindIs "slice" $subnets) -}}
+{{- fail "vpn.full.outboundSubnets must be a list of CIDRs, e.g. [10.96.0.0/12, 10.244.0.0/16]" -}}
+{{- end -}}
+{{- range $subnets -}}
+{{- if not (include "social-media-reuploader.vpnIsCIDR" .) -}}
+{{- fail (printf "vpn.full.outboundSubnets: %q is not a CIDR (address/prefix length, e.g. 10.96.0.10/32 or 10.96.0.0/12)" (include "social-media-reuploader.envString" .)) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $dns "cluster") (not $subnets) -}}
 {{- fail "vpn.full.dns=cluster needs the address of the cluster DNS Service (or the Service CIDR) in vpn.full.outboundSubnets: gluetun's firewall blocks it otherwise" -}}
+{{- end -}}
+{{- $inputPorts := $full.inputPorts | default list -}}
+{{- if not (kindIs "slice" $inputPorts) -}}
+{{- fail "vpn.full.inputPorts must be a list of ports, e.g. [9100]" -}}
+{{- end -}}
+{{- range $inputPorts -}}
+{{- $_ := include "social-media-reuploader.vpnPort" (list "vpn.full.inputPorts" .) -}}
 {{- end -}}
 {{- if has $botPort (list 53 8000 9999) -}}
 {{- fail (printf "containerPort %d is taken by gluetun in the pod (53 DNS, 8000 control server, 9999 health server): choose another one" $botPort) -}}
 {{- end -}}
-{{- $managed := dict "FIREWALL_INPUT_PORTS" "vpn.full.inputPorts" "FIREWALL_OUTBOUND_SUBNETS" "vpn.full.outboundSubnets" "DNS_KEEP_NAMESERVER" "vpn.full.dns" "HTTP_CONTROL_SERVER_ADDRESS" "nothing (the chart binds it to 127.0.0.1:8000)" -}}
-{{- range $key, $value := ($full.env | default dict) -}}
+{{- /* Keys of vpn.full.env the chart sets (gluetun settings that keep the
+kill switch and the managed settings in place): key -> what instead. */ -}}
+{{- $managed := dict -}}
+{{- $_ := set $managed "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT" "gluetun's firewall (the kill switch) is always on" -}}
+{{- $_ := set $managed "FIREWALL_INPUT_PORTS" "use vpn.full.inputPorts" -}}
+{{- $_ := set $managed "FIREWALL_OUTBOUND_SUBNETS" "use vpn.full.outboundSubnets" -}}
+{{- $_ := set $managed "EXTRA_SUBNETS" "use vpn.full.outboundSubnets" -}}
+{{- $_ := set $managed "FIREWALL_VPN_INPUT_PORTS" "no port of the pod is open to the VPN side" -}}
+{{- $_ := set $managed "DNS_KEEP_NAMESERVER" "use vpn.full.dns" -}}
+{{- $_ := set $managed "HEALTH_SERVER_ADDRESS" "the probes use gluetun's health server on 127.0.0.1:9999" -}}
+{{- $_ := set $managed "HTTP_CONTROL_SERVER_ADDRESS" "the control server stays on 127.0.0.1:8000, inside the pod" -}}
+{{- $_ := set $managed "HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE" "every route of the control server needs a random key nobody knows" -}}
+{{- $_ := set $managed "HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH" "the control server has no other roles" -}}
+{{- $userEnv := $full.env | default dict -}}
+{{- if not (kindIs "map" $userEnv) -}}
+{{- fail "vpn.full.env must be a map of gluetun settings, e.g. {SERVER_COUNTRIES: Netherlands}" -}}
+{{- end -}}
+{{- range $key, $value := $userEnv -}}
+{{- if not (regexMatch "^[A-Z][A-Z0-9_]*$" $key) -}}
+{{- fail (printf "vpn.full.env: %q is not a gluetun setting name (upper case letters, digits and _, starting with a letter)" $key) -}}
+{{- end -}}
 {{- if not (kindIs "invalid" $value) -}}
 {{- if hasKey $managed $key -}}
-{{- fail (printf "vpn.full.env.%s is set by the chart: use %s" $key (get $managed $key)) -}}
-{{- else if regexMatch "PASSWORD|PASSPHRASE|PRIVATE_KEY|PRESHARED_KEY|TOKEN|^OPENVPN_(USER|KEY|CERT|ENCRYPTED_KEY)$" $key -}}
+{{- fail (printf "vpn.full.env.%s is set by the chart: %s" $key (get $managed $key)) -}}
+{{- else if regexMatch "PASSWORD|PASSPHRASE|PRIVATE_KEY|PRESHARED_KEY|TOKEN|SECRET|API_?KEY|^OPENVPN_(USER|KEY|CERT|ENCRYPTED_KEY)$" $key -}}
 {{- fail (printf "vpn.full.env.%s would put a secret in plain text into the pod spec: put it in the Secret vpn.full.existingSecret" $key) -}}
 {{- end -}}
 {{- end -}}
@@ -331,8 +372,100 @@ them.
 {{- else -}}
 {{- fail (printf "vpn.mode must be proxy or full (got %q)" $mode) -}}
 {{- end -}}
+{{- include "social-media-reuploader.vpnCheckNetworkPolicy" (list . $mode) -}}
 {{- $mode -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Fails unless the value is a Secret name (a DNS subdomain): (list "setting" value).
+*/}}
+{{- define "social-media-reuploader.vpnCheckSecretName" -}}
+{{- $name := include "social-media-reuploader.envString" (index . 1) -}}
+{{- if or (gt (len $name) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $name)) -}}
+{{- fail (printf "%s must be the name of a Secret: lower case letters, digits, '-' and '.', at most 253 characters (got %q)" (index . 0) $name) -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+A port (1-65535), given as a number or as a string of digits: (list "setting"
+value). Prints the port; fails on anything else.
+*/}}
+{{- define "social-media-reuploader.vpnPort" -}}
+{{- $value := index . 1 -}}
+{{- $string := "" -}}
+{{- if not (or (kindIs "map" $value) (kindIs "slice" $value)) -}}
+{{- $string = include "social-media-reuploader.envString" $value -}}
+{{- end -}}
+{{- if not (and (regexMatch "^[0-9]{1,5}$" $string) (ge (atoi $string) 1) (le (atoi $string) 65535)) -}}
+{{- fail (printf "%s: %q is not a port (1-65535)" (index . 0) (toString $value)) -}}
+{{- end -}}
+{{- atoi $string -}}
+{{- end -}}
+
+{{/* "true" when the value is an IPv4 or IPv6 CIDR (address/prefix length). */}}
+{{- define "social-media-reuploader.vpnIsCIDR" -}}
+{{- if kindIs "string" . -}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" -}}
+{{- $v4 := printf "^(%s\\.){3}%s/(3[0-2]|[12]?[0-9])$" $octet $octet -}}
+{{- $v6 := "^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}/(12[0-8]|1[01][0-9]|[1-9]?[0-9])$" -}}
+{{- if regexMatch $v4 . -}}
+true
+{{- else if and (regexMatch $v6 .) (contains ":" .) (not (contains ":::" .)) (le (len (regexFindAll "::" . -1)) 1) -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validates vpn.networkPolicy: (list $ mode). The egress policy is for the full
+mode only (in proxy mode the bot reaches Telegram directly).
+*/}}
+{{- define "social-media-reuploader.vpnCheckNetworkPolicy" -}}
+{{- $root := index . 0 -}}
+{{- $mode := index . 1 -}}
+{{- $policy := $root.Values.vpn.networkPolicy | default dict -}}
+{{- $ingress := $policy.ingress | default dict -}}
+{{- $egress := $policy.egress | default dict -}}
+{{- if and $ingress.enabled (not (kindIs "slice" ($ingress.from | default list))) -}}
+{{- fail "vpn.networkPolicy.ingress.from must be a list of NetworkPolicy peers ([] = any source)" -}}
+{{- end -}}
+{{- if $egress.enabled -}}
+{{- if ne $mode "full" -}}
+{{- fail "vpn.networkPolicy.egress is for vpn.mode=full only: in proxy mode the bot reaches the Telegram API directly" -}}
+{{- end -}}
+{{- $vpnPorts := $egress.vpnPorts | default list -}}
+{{- if or (not (kindIs "slice" $vpnPorts)) (not $vpnPorts) -}}
+{{- fail "vpn.networkPolicy.egress.vpnPorts must list the ports of the VPN servers, e.g. [{protocol: UDP, port: 51820}] for WireGuard: gluetun cannot connect otherwise" -}}
+{{- end -}}
+{{- range $vpnPorts -}}
+{{- if not (kindIs "map" .) -}}
+{{- fail "vpn.networkPolicy.egress.vpnPorts entries are maps: {protocol: UDP, port: 51820}" -}}
+{{- end -}}
+{{- if not (has (toString (.protocol | default "UDP") | upper) (list "UDP" "TCP" "SCTP")) -}}
+{{- fail (printf "vpn.networkPolicy.egress.vpnPorts: protocol must be UDP, TCP or SCTP (got %q)" (toString .protocol)) -}}
+{{- end -}}
+{{- $_ := include "social-media-reuploader.vpnPort" (list "vpn.networkPolicy.egress.vpnPorts" .port) -}}
+{{- end -}}
+{{- $servers := $egress.vpnServers | default list -}}
+{{- if not (kindIs "slice" $servers) -}}
+{{- fail "vpn.networkPolicy.egress.vpnServers must be a list of CIDRs ([] = any address)" -}}
+{{- end -}}
+{{- range $servers -}}
+{{- if not (include "social-media-reuploader.vpnIsCIDR" .) -}}
+{{- fail (printf "vpn.networkPolicy.egress.vpnServers: %q is not a CIDR (address/prefix length, e.g. 203.0.113.7/32)" (include "social-media-reuploader.envString" .)) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (kindIs "slice" ($egress.extraRules | default list)) -}}
+{{- fail "vpn.networkPolicy.egress.extraRules must be a list of NetworkPolicy egress rules" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Name of a VPN object of the bot: (list $ "suffix"), at most 63 characters. */}}
+{{- define "social-media-reuploader.vpnObjectName" -}}
+{{- $suffix := index . 1 -}}
+{{- printf "%s-%s" (include "social-media-reuploader.fullname" (index . 0) | trunc (int (sub 62 (len $suffix))) | trimSuffix "-") $suffix -}}
 {{- end -}}
 
 {{/* Image reference "repository:tag@digest" of a vpn.*.image map. */}}
@@ -380,7 +513,7 @@ bot container (botSecurityContext): gluetun runs as root.
 {{- if include "social-media-reuploader.vpnMode" . -}}
 # kubectl logs/exec pick the bot, not the VPN sidecar.
 kubectl.kubernetes.io/default-container: social-media-reuploader
-checksum/vpn: {{ list .Values.vpn .Values.containerPort | toJson | sha256sum }}
+checksum/vpn: {{ list .Values.vpn .Values.containerPort (.Files.Get "files/vpn-render.sh") | toJson | sha256sum }}
 {{- end -}}
 {{- end -}}
 
@@ -412,7 +545,8 @@ vpn.*.probes map.
 
 {{/*
 The VPN sidecar container "vpn", one list entry (no leading newline). With
-vpn.nativeSidecar it is an init container with restartPolicy: Always.
+vpn.nativeSidecar (always in full mode) it is an init container with
+restartPolicy: Always.
 */}}
 {{- define "social-media-reuploader.vpnSidecar" -}}
 {{- $mode := include "social-media-reuploader.vpnMode" . -}}
@@ -450,54 +584,58 @@ vpn.nativeSidecar it is an init container with restartPolicy: Always.
       readOnly: true
 {{- else if eq $mode "full" -}}
 {{- $full := .Values.vpn.full -}}
-{{- $ports := prepend ($full.inputPorts | default list) .Values.containerPort -}}
-{{- $cleanup := "(ip rule del table 51820; ip -6 rule del table 51820) || true" -}}
+{{- $ports := list (.Values.containerPort | int) -}}
+{{- range ($full.inputPorts | default list) -}}
+{{- $ports = append $ports (include "social-media-reuploader.vpnPort" (list "vpn.full.inputPorts" .) | int) -}}
+{{- end -}}
+{{- /* vpnMode refuses vpn.nativeSidecar=false in full mode. */ -}}
 - name: vpn
   image: {{ include "social-media-reuploader.vpnImage" $full.image | quote }}
   imagePullPolicy: {{ $full.image.pullPolicy | default "IfNotPresent" }}
-  {{- if $native }}
   restartPolicy: Always
-  {{- end }}
+  # files/vpn-gluetun-start.sh: removes the routing rules of a previous gluetun
+  # of the pod before gluetun starts, locks the control server with a random
+  # key, then runs gluetun.
+  command:
+    - /bin/sh
+    - -c
+    - |
+      {{- .Files.Get "files/vpn-gluetun-start.sh" | trim | nindent 6 }}
   envFrom:
     - secretRef:
-        name: {{ $full.existingSecret }}
+        name: {{ $full.existingSecret | quote }}
+  # Variables set here win over the same keys of the Secret: the kill switch
+  # and the settings of the chart hold whatever the Secret contains.
   env:
+    # gluetun's firewall (kill switch): nothing leaves the pod outside the tunnel.
+    - name: FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT
+      value: "on"
     # Inbound connections allowed on eth0: probes, metrics and webhook.
     - name: FIREWALL_INPUT_PORTS
-      value: {{ include "social-media-reuploader.envString" $ports | quote }}
-    {{- with $full.outboundSubnets }}
+      value: {{ include "social-media-reuploader.envString" (uniq $ports) | quote }}
+    # Networks reached outside the tunnel ("" = none; EXTRA_SUBNETS is its old name).
     - name: FIREWALL_OUTBOUND_SUBNETS
-      value: {{ include "social-media-reuploader.envString" . | quote }}
-    {{- end }}
-    # The control server is not exposed outside the pod.
+      value: {{ include "social-media-reuploader.envString" ($full.outboundSubnets | default list) | quote }}
+    - name: EXTRA_SUBNETS
+      value: ""
+    # No port open to connections coming from the VPN side.
+    - name: FIREWALL_VPN_INPUT_PORTS
+      value: ""
+    - name: DNS_KEEP_NAMESERVER
+      value: {{ ternary "on" "off" (eq (toString ($full.dns | default "gluetun")) "cluster") | quote }}
+    # Health server (probes) and control server: inside the pod only.
+    - name: HEALTH_SERVER_ADDRESS
+      value: "127.0.0.1:9999"
     - name: HTTP_CONTROL_SERVER_ADDRESS
       value: "127.0.0.1:8000"
-    {{- if eq (toString ($full.dns | default "gluetun")) "cluster" }}
-    - name: DNS_KEEP_NAMESERVER
-      value: "on"
-    {{- end }}
     {{- range $key, $value := ($full.env | default dict) }}
     {{- if not (kindIs "invalid" $value) }}
-    - name: {{ $key }}
+    - name: {{ $key | quote }}
       value: {{ include "social-media-reuploader.envString" $value | quote }}
     {{- end }}
     {{- end }}
   securityContext:
     {{- toYaml $full.securityContext | nindent 4 }}
-  lifecycle:
-    # gluetun wiki "Kubernetes": a restarted gluetun finds the routing rule of
-    # the previous one in the pod network ("file exists") unless it is removed.
-    postStart:
-      exec:
-        command:
-          - /bin/sh
-          - -c
-          {{- if $native }}
-          - {{ $cleanup | quote }}
-          {{- else }}
-          # Classic sidecar: hold the start of the bot until the VPN is healthy.
-          - {{ printf "%s; i=0; until /gluetun-entrypoint healthcheck >/dev/null 2>&1; do i=$((i+1)); [ \"$i\" -ge %d ] && exit 0; sleep 1; done" $cleanup ($full.classicStartTimeoutSeconds | default 120 | int) | quote }}
-          {{- end }}
   {{- include "social-media-reuploader.vpnProbes" (list (dict "exec" (dict "command" (list "/gluetun-entrypoint" "healthcheck"))) $full.probes) | nindent 2 }}
   {{- with $full.resources }}
   resources:
@@ -586,14 +724,14 @@ mode vpn-config, then the sidecar when it is native.
 {{- if eq $mode "proxy" -}}
 - name: vpn-config
   configMap:
-    name: {{ include "social-media-reuploader.vpnConfigName" . }}
+    name: {{ include "social-media-reuploader.vpnConfigName" . | quote }}
     defaultMode: 0444
 - name: vpn-wireguard
   secret:
-    secretName: {{ .Values.vpn.proxy.existingSecret }}
+    secretName: {{ .Values.vpn.proxy.existingSecret | quote }}
     defaultMode: 0440
     items:
-      - key: {{ .Values.vpn.proxy.key | default "wg0.conf" }}
+      - key: {{ include "social-media-reuploader.envString" (.Values.vpn.proxy.key | default "wg0.conf") | quote }}
         path: wg0.conf
 # The WireGuard file of wireproxy (private key), kept in memory.
 - name: vpn-run

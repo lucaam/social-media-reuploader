@@ -47,10 +47,17 @@ tests:
     asserts:
       - matchRegex:
           path: data["render.sh"]
-          pattern: (?m)^src=/etc/wireguard/wg0.conf$
+          pattern: (?m)^src=\$\{VPN_WIREGUARD_FILE:-/etc/wireguard/wg0.conf\}$
       - matchRegex:
           path: data["render.sh"]
-          pattern: (?m)^dst=/run/wireproxy/wg0.conf$
+          pattern: (?m)^dst=\$\{VPN_WIREPROXY_FILE:-/run/wireproxy/wg0.conf\}$
+      # files/vpn-render.sh, shared with the vpn-check of Compose
+      - matchRegex:
+          path: data["render.sh"]
+          pattern: (?m)^if \[ "\$\{1:-\}" = "--check" \]; then$
+      - matchRegex:
+          path: data["render.sh"]
+          pattern: ^#!/bin/sh\n
       - matchRegex:
           path: data["render.sh"]
           pattern: "printf 'CheckAlive = %s\\\\nCheckAliveInterval = %s\\\\n'"

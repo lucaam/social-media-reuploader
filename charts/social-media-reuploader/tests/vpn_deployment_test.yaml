@@ -371,19 +371,142 @@ tests:
       - notExists:
           path: spec.template.spec.initContainers[0].ports
 
-  - it: leaves FIREWALL_OUTBOUND_SUBNETS out by default
+  - it: sets the kill switch and every managed setting, so the Secret cannot change them
     set:
       vpn.enabled: true
       vpn.mode: full
       vpn.full.existingSecret: smr-vpn
     asserts:
+      # env wins over envFrom: these hold whatever keys the Secret has
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT")].value
+          value: "on"
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_INPUT_PORTS")].value
+          value: "8080"
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_OUTBOUND_SUBNETS")].value
+          value: ""
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "EXTRA_SUBNETS")].value
+          value: ""
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_VPN_INPUT_PORTS")].value
+          value: ""
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "DNS_KEEP_NAMESERVER")].value
+          value: "off"
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "HEALTH_SERVER_ADDRESS")].value
+          value: 127.0.0.1:9999
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "HTTP_CONTROL_SERVER_ADDRESS")].value
+          value: 127.0.0.1:8000
+      # the key of the control server is never in the pod spec
       - notExists:
-          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_OUTBOUND_SUBNETS")]
-      - contains:
-          path: spec.template.spec.initContainers[0].env
-          content:
-            name: FIREWALL_INPUT_PORTS
-            value: "8080"
+          path: spec.template.spec.initContainers[0].env[?(@.name == "HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE")]
+
+  - it: validates vpn.full.inputPorts and drops duplicates of the bot port
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.inputPorts: ["9100", 8080, 9200]
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_INPUT_PORTS")].value
+          value: "8080,9100,9200"
+
+  - it: refuses an input port that is not a number
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.inputPorts: [abc]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.inputPorts: "abc" is not a port \(1-65535\)'
+
+  - it: refuses an input port out of range
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.inputPorts: [70000]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.inputPorts: "70000" is not a port \(1-65535\)'
+
+  - it: refuses port 0
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.inputPorts: [0]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.inputPorts: "0" is not a port'
+
+  - it: accepts IPv4 and IPv6 CIDRs in vpn.full.outboundSubnets
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.outboundSubnets: [10.96.0.10/32, 192.168.0.0/16, "fd00:10:96::/112", "::1/128"]
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "FIREWALL_OUTBOUND_SUBNETS")].value
+          value: 10.96.0.10/32,192.168.0.0/16,fd00:10:96::/112,::1/128
+
+  - it: refuses an outbound subnet without a prefix length
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.outboundSubnets: [10.96.0.10]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.outboundSubnets: "10.96.0.10" is not a CIDR'
+
+  - it: refuses an outbound subnet that is not an address
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.outboundSubnets: [abc]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.outboundSubnets: "abc" is not a CIDR'
+
+  - it: refuses an outbound subnet with a bad address or prefix
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.outboundSubnets: [10.96.0.0/12, 10.256.0.0/16]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.outboundSubnets: "10.256.0.0/16" is not a CIDR'
+
+  - it: refuses an IPv4 prefix longer than 32
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.outboundSubnets: [10.0.0.0/33]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.outboundSubnets: "10.0.0.0/33" is not a CIDR'
+
+  - it: refuses outbound subnets given as one string
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.outboundSubnets: 10.96.0.0/12,10.244.0.0/16
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.outboundSubnets must be a list of CIDRs"
 
   - it: gives gluetun root, NET_ADMIN and the node TUN device, and keeps runAsNonRoot on the bot
     set:
@@ -447,18 +570,25 @@ tests:
       - notExists:
           path: spec.template.spec.initContainers[0].volumeMounts
 
-  - it: removes the routing rule of a previous gluetun and probes its health
+  - it: removes the routing rules of a previous gluetun before gluetun starts, and probes its health
     set:
       vpn.enabled: true
       vpn.mode: full
       vpn.full.existingSecret: smr-vpn
     asserts:
+      # no postStart hook racing with gluetun: the cleanup runs first, then
+      # the start script execs gluetun (files/vpn-gluetun-start.sh)
+      - notExists:
+          path: spec.template.spec.initContainers[0].lifecycle
       - equal:
-          path: spec.template.spec.initContainers[0].lifecycle.postStart.exec.command
-          value:
-            - /bin/sh
-            - -c
-            - (ip rule del table 51820; ip -6 rule del table 51820) || true
+          path: spec.template.spec.initContainers[0].command[0]
+          value: /bin/sh
+      - equal:
+          path: spec.template.spec.initContainers[0].command[1]
+          value: -c
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: (?s)\nwhile ip rule del table 51820 2>/dev/null; do :; done\nwhile ip -6 rule del table 51820 2>/dev/null; do :; done\n.*\nexec /gluetun-entrypoint "\$@"\n?$
       - equal:
           path: spec.template.spec.initContainers[0].startupProbe.exec.command
           value: ["/gluetun-entrypoint", "healthcheck"]
@@ -471,6 +601,27 @@ tests:
       - equal:
           path: spec.template.spec.initContainers[0].startupProbe.failureThreshold
           value: 36
+
+  - it: locks the control server with a random key that only the gluetun process gets
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: (?m)^key=\$\(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom \| head -c 32\)$
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: (?m)^HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE=\$\(printf '\{"auth":"apikey","apikey":"%s"\}' "\$key"\)\nexport HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE\nunset key$
+      # never printed nor stored
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: (?m)^\s*(echo|printf|cat)\b[^\n]*\$\{?key
+      - notExists:
+          path: spec.template.spec.initContainers[0].env[?(@.name == "HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE")]
+      - notExists:
+          path: spec.template.spec.initContainers[0].ports
 
   - it: sends the DNS of the pod to gluetun by default
     set:
@@ -486,8 +637,11 @@ tests:
           value:
             nameservers:
               - 127.0.0.1
-      - notExists:
-          path: spec.template.spec.initContainers[0].env[?(@.name == "DNS_KEEP_NAMESERVER")]
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: DNS_KEEP_NAMESERVER
+            value: "off"
 
   - it: can keep the cluster DNS (reachable through outboundSubnets)
     set:
@@ -547,34 +701,197 @@ tests:
       - failedTemplate:
           errorPattern: "containerPort 8000 is taken by gluetun"
 
-  - it: runs gluetun before the bot and holds the bot until healthy without native sidecars
+  - it: refuses the full mode without native sidecars (the bot would start before the kill switch)
     set:
       vpn.enabled: true
       vpn.mode: full
       vpn.nativeSidecar: false
       vpn.full.existingSecret: smr-vpn
-      vpn.full.classicStartTimeoutSeconds: 90
     asserts:
-      - notExists:
-          path: spec.template.spec.initContainers
-      - lengthEqual:
-          path: spec.template.spec.containers
-          count: 2
-      - equal:
-          path: spec.template.spec.containers[0].name
-          value: vpn
-      - notExists:
-          path: spec.template.spec.containers[0].restartPolicy
-      - matchRegex:
-          path: spec.template.spec.containers[0].lifecycle.postStart.exec.command[2]
-          pattern: ^\(ip rule del table 51820; ip -6 rule del table 51820\) \|\| true; i=0; until /gluetun-entrypoint healthcheck .*-ge 90 \] && exit 0; sleep 1; done$
-      - equal:
-          path: spec.template.spec.containers[1].name
-          value: social-media-reuploader
-      - isSubset:
-          path: spec.template.metadata.annotations
+      - failedTemplate:
+          errorPattern: "vpn.mode=full needs vpn.nativeSidecar=true .*before gluetun's firewall \\(kill switch\\) is up"
+
+  # --- validation and quoting of names --------------------------------------------
+  - it: refuses vpn.full.env keys that are not upper case variable names
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env:
+        server_countries: Netherlands
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.env: "server_countries" is not a gluetun setting name'
+
+  - it: refuses vpn.full.env keys with other characters, even when null
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env:
+        "SERVER-COUNTRIES": null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.env: "SERVER-COUNTRIES" is not a gluetun setting name'
+
+  - it: refuses to disable the kill switch in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: "off"
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT is set by the chart: gluetun's firewall \\(the kill switch\\) is always on"
+
+  - it: refuses EXTRA_SUBNETS (old name of FIREWALL_OUTBOUND_SUBNETS) in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.EXTRA_SUBNETS: 0.0.0.0/0
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.EXTRA_SUBNETS is set by the chart: use vpn.full.outboundSubnets"
+
+  - it: refuses ports open on the VPN side in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.FIREWALL_VPN_INPUT_PORTS: "8080"
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.FIREWALL_VPN_INPUT_PORTS is set by the chart"
+
+  - it: refuses to move gluetun's health server in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.HEALTH_SERVER_ADDRESS: ":9999"
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.HEALTH_SERVER_ADDRESS is set by the chart"
+
+  - it: refuses a control server role in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE: '{"auth":"none"}'
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE is set by the chart"
+
+  - it: refuses another control server roles file in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /tmp/roles.toml
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH is set by the chart"
+
+  - it: refuses to expose the control server in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.HTTP_CONTROL_SERVER_ADDRESS: ":8000"
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.HTTP_CONTROL_SERVER_ADDRESS is set by the chart"
+
+  - it: refuses passwords and API keys in vpn.full.env
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: smr-vpn
+      vpn.full.env.HTTPPROXY_PASSWORD: hunter2
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.full.env.HTTPPROXY_PASSWORD would put a secret in plain text"
+
+  - it: quotes the names of the gluetun settings and of the Secret
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: "123"
+      vpn.full.env:
+        "ON": "yes"
+    asserts:
+      # unquoted, YAML would read them as the boolean true and the number 123
+      - contains:
+          path: spec.template.spec.initContainers[0].env
           content:
-            kubectl.kubernetes.io/default-container: social-media-reuploader
+            name: "ON"
+            value: "yes"
+      - equal:
+          path: spec.template.spec.initContainers[0].envFrom[0].secretRef.name
+          value: "123"
+
+  - it: quotes the Secret name and key of the WireGuard file
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: "123"
+      vpn.proxy.key: "true"
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: vpn-wireguard
+            secret:
+              secretName: "123"
+              defaultMode: 0440
+              items:
+                - key: "true"
+                  path: wg0.conf
+
+  - it: refuses a Secret name that is not a DNS subdomain (full mode)
+    set:
+      vpn.enabled: true
+      vpn.mode: full
+      vpn.full.existingSecret: Smr_VPN
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.full.existingSecret must be the name of a Secret: .*\(got "Smr_VPN"\)'
+
+  - it: refuses a Secret name that is not a DNS subdomain (proxy mode)
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: "smr-vpn\nfoo: bar"
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.proxy.existingSecret must be the name of a Secret"
+
+  - it: refuses a key of the Secret with a path in it
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      vpn.proxy.key: ../wg0.conf/x
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.proxy.key must be a key of the Secret: .*\(got "\.\./wg0\.conf/x"\)'
+
+  - it: refuses a key of the Secret with blanks
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      vpn.proxy.key: "wg0.conf\n  - key: other"
+    asserts:
+      - failedTemplate:
+          errorPattern: "vpn.proxy.key must be a key of the Secret"
+
+  - it: refuses a proxy port that is not a number
+    set:
+      vpn.enabled: true
+      vpn.proxy.existingSecret: smr-vpn
+      vpn.proxy.port: abc
+    asserts:
+      - failedTemplate:
+          errorPattern: 'vpn.proxy.port: "abc" is not a port \(1-65535\)'
 
   - it: restarts the pod when the VPN settings change
     set:

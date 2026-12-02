@@ -61,12 +61,19 @@ VPN ({{ $vpnMode }} mode, {{ if .Values.vpn.nativeSidecar }}native sidecar{{ els
     kubectl -n {{ .Release.Namespace }} exec deploy/{{ $fullname }} -c social-media-reuploader -- python -c "import urllib.request as u; print(u.build_opener(u.ProxyHandler({'https': '{{ include "social-media-reuploader.vpnProxyUrl" . }}'})).open('https://api.ipify.org').read().decode())"
 {{- else }}
   gluetun with the credentials of Secret "{{ .Values.vpn.full.existingSecret }}": the whole pod egress goes
-  through the VPN and gluetun's firewall blocks everything else.
-  The namespace needs Pod Security "privileged" (root, NET_ADMIN, hostPath /dev/net/tun):
-    kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged --overwrite
+  through the VPN and gluetun's firewall blocks everything else; the bot starts only once gluetun is healthy.
+  The credentials go into the Secret from an env file with mode 600, never on the command line:
+    kubectl -n {{ .Release.Namespace }} create secret generic {{ .Values.vpn.full.existingSecret }} --from-env-file=./vpn-full.env
+  The namespace needs Pod Security "privileged" (root, NET_ADMIN, hostPath /dev/net/tun). That level admits
+  ANY pod of the namespace, privileged ones included: keep this release in a namespace of its own, and keep
+  the "restricted" warnings and audit for everything else that lands there:
+    kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=privileged pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted --overwrite
   egress IP of the bot:
     kubectl -n {{ .Release.Namespace }} exec deploy/{{ $fullname }} -c social-media-reuploader -- python -c "import urllib.request as u; print(u.urlopen('https://api.ipify.org').read().decode())"
 {{- end }}
+{{- $vpnPolicy := .Values.vpn.networkPolicy | default dict }}
+  NetworkPolicies (vpn.networkPolicy): ingress {{ ternary "on, only the bot port" "off" (($vpnPolicy.ingress | default dict).enabled | default false) }}
+  {{- if eq $vpnMode "full" }}, egress {{ ternary "on, only the VPN transport and outboundSubnets" "off" (($vpnPolicy.egress | default dict).enabled | default false) }}{{ end }}.
   VPN logs: kubectl -n {{ .Release.Namespace }} logs deploy/{{ $fullname }} -c vpn
   After changing the VPN Secret: kubectl -n {{ .Release.Namespace }} rollout restart deploy/{{ $fullname }}
 {{- end }}
