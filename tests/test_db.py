@@ -932,6 +932,22 @@ def test_hot_queries_use_indexes(db_file, monkeypatch):
             db.claim_next_request,
             ["USING INDEX idx_requests_status_not_before (status=?"],
         ),
+        "claim without the suspects": (
+            lambda: db.claim_next_request(exclude=[1, 2, 3]),
+            ["USING INDEX idx_requests_status_not_before (status=?"],
+        ),
+        "claim a suspect": (
+            lambda: db.claim_next_request(only=[1, 2, 3]),
+            ["USING INTEGER PRIMARY KEY (rowid=?)"],
+        ),
+        "message reaction": (
+            lambda: db.message_siblings(1, 7),
+            ["idx_requests_chat_message (chat_id=? AND original_message_id=?)"],
+        ),
+        "cancellations": (
+            lambda: db.unprocessed_endings_after(0),
+            ["USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"],
+        ),
         "requeue": (
             lambda: db.requeue_requests([refused]),
             [
@@ -1291,6 +1307,73 @@ def test_recover_interrupted_without_rehydrate_aborts_queued_work(db_file):
     assert counts == {"requeued": 0, "failed": 0, "failed_sending": 0, "aborted": 3}
     assert {status_of(i) for i in (queued, deferred, interrupted)} == {"aborted"}
     assert db.claim_next_request(now_iso=ago(-3600)) is None
+    assert counts.aborted_ids == [interrupted, queued, deferred]  # processing first
+    assert counts.requeued_ids == counts.failed_ids == []
+
+
+def test_recover_interrupted_requeues_with_a_backoff_and_returns_the_ids(db_file):
+    waiting = make(url="https://a.b/q")
+    first_try = processing(url="https://a.b/p1")
+    second_try = processing(url="https://a.b/p2")
+    force(second_try, attempts=2)
+    exhausted = processing(url="https://a.b/p3")
+    force(exhausted, attempts=3)
+    sending = processing(url="https://a.b/s")
+    db.mark_sending(sending)
+    delays = []
+
+    def retry_delay(attempts):
+        delays.append(attempts)
+        return 30.0 * attempts
+
+    started = time.time()
+    result = db.recover_interrupted(
+        rehydrate=True, max_attempts=3, retry_delay=retry_delay
+    )
+    assert isinstance(result, db.Recovery) and isinstance(result, dict)
+    assert dict(result) == {
+        "requeued": 2,
+        "failed": 1,
+        "failed_sending": 1,
+        "aborted": 0,
+    }
+    assert result.requeued_ids == [first_try, second_try]
+    assert result.failed_ids == [exhausted, sending]
+    assert result.aborted_ids == []
+    assert delays == [1, 2]
+    for request_id, delay in ((first_try, 30), (second_try, 60)):
+        not_before = db.ts_from_iso(db.get_request(request_id)["not_before"])
+        assert started + delay - 1 < not_before < time.time() + delay + 1
+    # the rest of the queue goes first: the requeued rows wait for their backoff
+    assert db.claim_next_request()["id"] == waiting
+    assert db.claim_next_request() is None
+    assert db.claim_next_request(now_iso=ago(-45))["id"] == first_try
+
+
+def test_claim_next_request_only_and_exclude(db_file):
+    first = make(url="https://a.b/1")
+    second = make(url="https://a.b/2")
+    third = make(url="https://a.b/3")
+    assert db.claim_next_request(only=()) is None  # nothing allowed
+    assert db.claim_next_request(only=[third, 999])["id"] == third
+    assert db.claim_next_request(exclude={first})["id"] == second
+    assert db.claim_next_request(exclude=[first, second, third]) is None
+    assert db.claim_next_request(exclude=())["id"] == first
+    assert db.claim_next_request(only=[first]) is None  # no longer queued
+
+
+def test_message_siblings(db_file):
+    a = make(5, "https://a.b/1", original_message_id=10)
+    b = make(5, "https://a.b/2", original_message_id=10, not_before=ago(-60))
+    make(5, "https://a.b/3", original_message_id=11)
+    make(6, "https://a.b/1", original_message_id=10)  # another chat
+    force(a, status="done")
+    siblings = db.message_siblings(5, 10)
+    assert [(s["id"], s["status"]) for s in siblings] == [(a, "done"), (b, "queued")]
+    assert siblings[1]["not_before"] == db.get_request(b)["not_before"]
+    assert [s["id"] for s in db.message_siblings(5, 10, exclude=a)] == [b]
+    assert db.message_siblings(5, None) == []
+    assert db.message_siblings(5, 99) == []
 
 
 def test_cancel_queued_is_one_quick_transaction_with_events(db_file):
