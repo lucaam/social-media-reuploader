@@ -1951,7 +1951,7 @@ DB_LOCKED_HINT = (
 )
 
 
-def _database_startup_error(exc: sqlite3.OperationalError) -> GuiStartupError:
+def _database_startup_error(exc: sqlite3.Error | OSError) -> GuiStartupError:
     path = db._db_path()
     code = getattr(exc, "sqlite_errorcode", None)
     if code is not None:
@@ -2018,7 +2018,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     try:
         await db.aio(db.init_db)
-    except sqlite3.OperationalError as exc:
+    except (sqlite3.OperationalError, OSError) as exc:  # OSError: makedirs
         raise _fail_startup(state, _database_startup_error(exc)) from None
     await state.tailer.start()
     # The site of requests recorded by older versions, in the background:

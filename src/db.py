@@ -2597,7 +2597,8 @@ def reset_chat_limit(chat_id: int, *, actor: str | None = None) -> None:
 
 def reset_all_chat_limits(*, actor: str | None = None) -> int:
     """:func:`reset_chat_limit` for every chat with accepted requests or a
-    limit row, in one transaction; returns the number of chats reset."""
+    limit row, in one transaction; returns the number of chats reset. The
+    event also records how many of them were blocked (``unblocked``)."""
     now = _utc_now()
     with write() as conn:
         conn.execute(
@@ -2608,6 +2609,9 @@ def reset_all_chat_limits(*, actor: str | None = None) -> int:
                 ON CONFLICT(chat_id) DO NOTHING""",
             (now, *ACCEPTED_STATUSES),
         )
+        unblocked = conn.execute(
+            "SELECT COUNT(*) FROM chat_limits WHERE blocked_until > ?", (now,)
+        ).fetchone()[0]
         count = conn.execute(
             "UPDATE chat_limits SET reset_at = ?, blocked_until = NULL, updated_at = ?",
             (now, now),
@@ -2615,7 +2619,12 @@ def reset_all_chat_limits(*, actor: str | None = None) -> int:
         _append_event(
             conn,
             EventType.CHAT_UNLIMITED_ALL,
-            {"count": count, "actor": actor, "reset_at": now},
+            {
+                "count": count,
+                "unblocked": int(unblocked),
+                "actor": actor,
+                "reset_at": now,
+            },
             now,
         )
     return int(count)

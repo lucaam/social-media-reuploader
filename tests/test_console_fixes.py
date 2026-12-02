@@ -961,6 +961,31 @@ def test_an_unwritable_database_directory_fails_the_startup_with_a_hint(
 
 
 @needs_permissions
+def test_a_database_directory_that_cannot_be_created_fails_with_a_hint(
+    tmp_path, monkeypatch, caplog
+):
+    locked = tmp_path / "readonly"
+    locked.mkdir()
+    locked.chmod(0o555)
+    path = locked / "missing" / "requests.db"  # makedirs raises PermissionError
+    try:
+        monkeypatch.setenv("REQUESTS_DB", str(path))
+        app = make_app()
+        with (
+            caplog.at_level(logging.ERROR, logger="src.gui"),
+            pytest.raises(gui.GuiStartupError) as raised,
+            TestClient(app),
+        ):
+            pass
+    finally:
+        locked.chmod(0o755)
+    message = str(raised.value)
+    assert str(path) in message and "uid 1000" in message
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == [message]
+
+
+@needs_permissions
 def test_uvicorn_prints_one_line_and_no_traceback(tmp_path):
     locked = tmp_path / "readonly"
     locked.mkdir()

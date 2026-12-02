@@ -1758,6 +1758,7 @@ def test_reset_all_chat_limits(db_file):
     assert db.get_chat_limit(12) is None
     (event,) = events("chat_unlimited_all")
     assert event["count"] == 3 and event["actor"] == "admin"
+    assert event["unblocked"] == 1  # only chat 13 was blocked
     assert db.accepted_times(10, ago(60)) == []
 
 

@@ -236,8 +236,10 @@ export function eventSentence (event) {
         : { main: ['Chat ', chat(e.chat_id), ' sbloccata'], extra: [], chat: true }
       break
     case 'chat_unlimited_all': {
-      // count = the chats whose limits were reset (not only the blocked ones)
-      const what = 'tutte le chat (limiti azzerati per ' + count(e.count, 'chat', 'chat') + ')'
+      // count = the chats whose limits were reset (not only the blocked ones);
+      // unblocked = how many of them were blocked (recorded since v0.10)
+      const blocked = has(e.unblocked) ? ', ' + count(e.unblocked, 'bloccata', 'bloccate') : ''
+      const what = 'tutte le chat (limiti azzerati per ' + count(e.count, 'chat', 'chat') + blocked + ')'
       result = has(e.actor) ? { main: [actorEl(e.actor), ' ha sbloccato ' + what], extra: [] } : { main: ['Sbloccate ' + what], extra: [] }
       break
     }
