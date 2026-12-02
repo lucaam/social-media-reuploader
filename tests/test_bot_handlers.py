@@ -82,10 +82,13 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ())
     monkeypatch.setattr(config, "BLOCKED_PROVIDERS", ())
     monkeypatch.setattr(config, "ALLOW_COLLECTION_LINKS", False)
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", True)
     monkeypatch.setattr(providers, "supported_sites_text", lambda: SITES)
     providers._reset_for_tests()
+    handlers._reset_for_tests()
     yield
     providers._reset_for_tests()
+    handlers._reset_for_tests()
 
 
 @pytest.fixture(autouse=True)
@@ -321,12 +324,18 @@ def test_scheme_less_url_entity_gets_https():
 
 
 def test_caption_and_caption_entities_of_media_messages():
-    caption = f"{CLAPPER} {VIMEO}"
+    caption = f"{CLAPPER} guarda {VIMEO}"
     raw = update(caption=caption, caption_entities=[entity(caption, VIMEO)])
     pool = feed(raw)
 
     assert [c["url"] for c in pool.calls] == [VIMEO]
-    assert pool.calls[0]["description"] == CLAPPER
+    assert pool.calls[0]["description"] == f"{CLAPPER} guarda"
+
+
+def test_a_caption_without_words_is_no_description():
+    caption = f"{CLAPPER} {VIMEO}"
+    raw = update(caption=caption, caption_entities=[entity(caption, VIMEO)])
+    assert feed(raw).calls[0]["description"] is None
 
 
 def test_text_link_entity_uses_its_target():
@@ -393,7 +402,10 @@ def test_unsupported_links_get_one_reply_and_a_reaction_in_private(telegram):
     assert telegram["messages"] == [
         {
             "chat_id": 111,
-            "text": f"Link non supportato. Supporto {SITES}.",
+            "text": (
+                "example.com e github.com: questo sito non è supportato. "
+                f"Posso scaricare da {SITES}."
+            ),
             "reply_to": 7,
         }
     ]
@@ -444,7 +456,7 @@ def test_unsupported_link_reply_policy(
             "https://www.cbssports.com/college-football/video/cover-3-stanford-spring-gleaning/",
             "temporaneamente fuori servizio",
         ),
-        (f"https://www.youtube.com/watch?v={YT_ID[:3]}", "Link non valido"),
+        (f"https://www.youtube.com/watch?v={YT_ID[:3]}", "link non valido"),
         ("https://www.tiktok.com/@user/video/7234567890123456789", "disattivati"),
     ],
 )
@@ -490,8 +502,10 @@ def test_different_reasons_share_one_reply(telegram):
     assert len(telegram["messages"]) == 1
     lines = telegram["messages"][0]["text"].splitlines()
     assert len(lines) == 2
-    assert "playlist" in lines[0]
-    assert lines[1] == f"Link non supportato. Supporto {SITES}."
+    assert lines[0].startswith("youtube.com: questo è il link di un profilo")
+    assert lines[1] == (
+        f"example.com: questo sito non è supportato. Posso scaricare da {SITES}."
+    )
 
 
 def test_mixed_message_submits_and_replies_without_reaction(telegram):
@@ -550,8 +564,10 @@ def test_share_link_that_cannot_be_opened_is_not_called_unsupported(
 
     assert pool.calls == []
     (reply,) = telegram["messages"]
-    assert reply["text"].startswith("Non riesco ad aprire questo link di condivisione")
-    assert SITES not in reply["text"]  # no "Link non supportato. Supporto ..."
+    assert reply["text"].startswith(
+        "fb.watch: non riesco ad aprire questo link di condivisione"
+    )
+    assert SITES not in reply["text"]  # not "Questo sito non è supportato ..."
     assert telegram["reactions"] == [(111, 7, handlers.REJECT_REACTION)]
 
 
@@ -625,11 +641,27 @@ def test_without_duplicate_window_edits_have_no_age_limit(monkeypatch):
 # ---------------------------------------------------------------------------
 # Privacy of logs
 # ---------------------------------------------------------------------------
-def test_messages_without_links_do_nothing_and_are_not_logged(caplog, telegram):
+@pytest.mark.parametrize("chat_type", ["group", "supergroup", "channel"])
+def test_messages_without_links_do_nothing_and_are_not_logged(
+    caplog, telegram, chat_type
+):
+    kind = "channel_post" if chat_type == "channel" else "message"
+    text = "ciao a tutti, il codice segreto è 1234"
     with caplog.at_level(logging.DEBUG):
-        pool = feed(update(text="ciao a tutti, il codice segreto è 1234"))
+        pool = feed(update(kind, text=text, chat_type=chat_type, chat_id=-5))
 
     assert pool.calls == [] and telegram["messages"] == []
+    assert "segreto" not in caplog.text
+    assert not [r for r in caplog.records if r.name.startswith("src.")]
+
+
+def test_private_messages_without_links_get_a_hint_without_logging(caplog, telegram):
+    with caplog.at_level(logging.DEBUG):
+        pool = feed(update(text="ciao, il codice segreto è 1234"))
+
+    assert pool.calls == []
+    (hint,) = telegram["messages"]
+    assert hint["text"].startswith("Mandami un link a un video o a un post")
     assert "segreto" not in caplog.text
     assert not [r for r in caplog.records if r.name.startswith("src.")]
 
@@ -677,8 +709,11 @@ def test_a_failing_link_check_does_not_drop_the_other_links(
     assert "Could not check a link of chat=111 message=7: ValueError" in caplog.text
     assert "Error while handling update" not in caplog.text
     # The failed link is answered like an unsupported one (no reaction: the
-    # worker uses it for the accepted link).
-    assert telegram["messages"][0]["text"] == f"Link non supportato. Supporto {SITES}."
+    # worker uses it for the accepted link); Facebook is not called unsupported.
+    (reply,) = telegram["messages"]
+    assert reply["text"].startswith("fb.watch: questo link non è")
+    assert "Di Facebook posso scaricare solo" in reply["text"]
+    assert SITES not in reply["text"]
     assert telegram["reactions"] == []
 
 
@@ -779,7 +814,7 @@ def test_unsupported_reply_text_orders_and_dedupes_reasons():
     lines = handlers.unsupported_reply_text(reasons, "X").splitlines()
     assert lines == [
         "Link non valido: controlla di averlo copiato per intero.",
-        "Link non supportato. Supporto X.",
+        "Questo sito non è supportato. Posso scaricare da X.",
     ]
 
 
@@ -871,3 +906,504 @@ def test_updates_of_a_chat_are_handled_in_arrival_order(monkeypatch):
     assert same_chat == [101, 102, 103]
     # another chat is not held up by the slow one
     assert other_chat_done == [1] or other_chat_done[0] < 4
+
+
+# ---------------------------------------------------------------------------
+# Round 2 intake: refusal texts, captions, commands, replies, hints, metrics
+# ---------------------------------------------------------------------------
+BOT_INFO = {
+    "id": 123456789,
+    "is_bot": True,
+    "username": "t_bot",
+    "can_read_all_group_messages": False,
+}
+SHORTS = "https://www.youtube.com/shorts/BGQWPY4IigY"
+
+
+def group_text_update(text, *urls, chat_type="supergroup", **kwargs):
+    return text_update(text, *urls, chat_id=-100, chat_type=chat_type, **kwargs)
+
+
+def with_entities(raw, text, *parts):
+    """Add ``(part, type)`` entities to a raw update's message."""
+    msg = raw.get("message") or raw.get("channel_post")
+    msg.setdefault("entities", [])
+    msg["entities"] += [entity(text, part, etype) for part, etype in parts]
+    return raw
+
+
+def reply_update(text, target, *parts, chat_type="supergroup", **kwargs):
+    """``text`` (with ``parts`` entities) sent as a reply to ``target``."""
+    raw = update(text=text, chat_id=-100, chat_type=chat_type, message_id=50, **kwargs)
+    with_entities(raw, text, *parts)
+    raw["message"]["reply_to_message"] = target
+    return raw
+
+
+def link_message(text, *urls, message_id=40, user_id=77, chat_type="supergroup"):
+    msg = message(
+        text=text,
+        entities=[entity(text, url) for url in urls] or None,
+        chat_id=-100,
+        chat_type=chat_type,
+        message_id=message_id,
+        user_id=user_id,
+    )
+    return msg
+
+
+@pytest.mark.parametrize(
+    ("url", "line"),
+    [
+        (
+            "https://x.com/elonmusk",
+            (
+                "x.com: questo link non è un post. Di X (Twitter) posso scaricare "
+                "solo i singoli post."
+            ),
+        ),
+        (
+            "https://www.reddit.com/r/videos/",
+            (
+                "reddit.com: questo link non è un post. Di Reddit posso scaricare "
+                "solo i singoli post."
+            ),
+        ),
+        (
+            "https://www.instagram.com/stories/natgeo/3412345678901234567/",
+            "instagram.com: le storie di Instagram non sono supportate.",
+        ),
+        (
+            "https://www.facebook.com/stories/123456/",
+            "facebook.com: le storie di Facebook non sono supportate.",
+        ),
+        (
+            "https://www.facebook.com/photo/?fbid=123",
+            (
+                "facebook.com: questo link non è un singolo video o post. Di "
+                "Facebook posso scaricare solo i singoli video e post."
+            ),
+        ),
+    ],
+)
+def test_refused_pages_of_supported_sites_name_the_site(telegram, url, line):
+    pool = feed(text_update(url, url))
+
+    assert pool.calls == []
+    (reply,) = telegram["messages"]
+    assert reply["text"] == line
+    assert SITES not in reply["text"]  # never "this site is not supported"
+    assert telegram["reactions"] == [(111, 7, handlers.REJECT_REACTION)]
+
+
+def test_tiktok_photo_posts_without_the_fallback(monkeypatch, telegram):
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", False)
+    url = "https://www.tiktok.com/@user/photo/7300000000000000000"
+    pool = feed(text_update(url, url))
+
+    assert pool.calls == []
+    (reply,) = telegram["messages"]
+    assert reply["text"] == (
+        "tiktok.com: i post di foto di TikTok non sono supportati: posso inviare "
+        "solo video."
+    )
+
+
+def test_tiktok_photo_posts_are_submitted_with_the_fallback(telegram):
+    url = "https://www.tiktok.com/@user/photo/7300000000000000000"
+    pool = feed(text_update(url, url))
+
+    (call,) = pool.calls
+    assert (call["provider"].key, call["provider"].site) == ("TikTok", "tiktok")
+    assert call["provider"].normalized_url == (
+        "https://tiktok.com/video/7300000000000000000"
+    )
+    assert telegram["messages"] == []
+
+
+def test_unsupported_site_reply_lists_the_supported_sites(telegram):
+    url = "https://www.example.com/article"
+    feed(text_update(url, url))
+    assert telegram["messages"][0]["text"] == (
+        f"example.com: questo sito non è supportato. Posso scaricare da {SITES}."
+    )
+
+
+def test_refused_links_are_named_and_grouped(telegram):
+    same_video = f"https://www.youtube.com/watch?v={YT_ID}"
+    news = "https://www.example.com/news"
+    channel = "https://www.youtube.com/@MrBeast"
+    profiles = ("https://x.com/elonmusk", "https://x.com/someone")
+    urls = (YT, same_video, news, channel, *profiles)
+    text = f"{YT} {same_video} {news} {channel} {profiles[0]} e {profiles[1]}"
+    pool = feed(text_update(text, *urls))
+
+    assert [c["url"] for c in pool.calls] == [YT]  # same video once
+    (reply,) = telegram["messages"]
+    assert reply["text"].splitlines() == [
+        (
+            "youtube.com: questo è il link di un profilo, di un canale o di una "
+            "playlist: mandami il link di un singolo video o post."
+        ),
+        f"example.com: questo sito non è supportato. Posso scaricare da {SITES}.",
+        (
+            "x.com: questo link non è un post. Di X (Twitter) posso scaricare solo "
+            "i singoli post."
+        ),
+    ]
+    assert telegram["reactions"] == []  # the worker reacts for the accepted link
+
+
+def test_dead_tiktok_share_link_is_refused_not_accepted(
+    monkeypatch, telegram, no_http_session
+):
+    async def home(session, url, timeout, rule):
+        return 302, "https://www.tiktok.com/?_r=1"
+
+    monkeypatch.setattr(providers, "_fetch_location", home)
+    url = "https://vm.tiktok.com/ZMMLe39er/"
+    pool = feed(text_update(url, url))
+
+    assert pool.calls == []  # never 👀 then "non supportato"
+    (reply,) = telegram["messages"]
+    assert reply["text"] == (
+        "tiktok.com: questo link di condivisione non porta a nessun contenuto: "
+        "forse è scaduto o il contenuto è stato rimosso."
+    )
+    assert telegram["reactions"] == [(111, 7, handlers.REJECT_REACTION)]
+
+
+def test_tiktok_share_link_is_submitted_as_the_full_link(
+    monkeypatch, telegram, no_http_session
+):
+    video = "https://www.tiktok.com/@bostonalexandra/video/7662834246607785230"
+
+    async def redirect(session, url, timeout, rule):
+        return 301, f"{video}?_r=1&_t=ZS"
+
+    monkeypatch.setattr(providers, "_fetch_location", redirect)
+    share = "https://vt.tiktok.com/ZSbrDNf8r/"
+    pool = feed(text_update(f"{share} {video}", share, video))
+
+    # Both links are one video: the worker's dedupe sees the same key.
+    keys = {c["provider"].normalized_url for c in pool.calls}
+    assert keys == {"https://tiktok.com/video/7662834246607785230"}
+    assert pool.calls[0]["url"] == video
+
+
+# -- captions ---------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("text", "parts", "description"),
+    [
+        ("@t_bot https://x.com/a/status/1", [("@t_bot", "mention")], None),
+        (
+            "/scarica@t_bot https://x.com/a/status/1",
+            [("/scarica@t_bot", "bot_command")],
+            None,
+        ),
+        ("@t_bot guarda https://x.com/a/status/1", [("@t_bot", "mention")], "guarda"),
+        ("https://x.com/a/status/1 e poi https://x.com/a/status/2 e", [], None),
+        (
+            "guarda che video https://x.com/a/status/1",
+            [],
+            "guarda che video",
+        ),
+    ],
+)
+def test_bot_mentions_commands_and_connectives_are_not_captions(
+    text, parts, description
+):
+    urls = [word for word in text.split() if word.startswith("https://")]
+    raw = group_text_update(text, *urls)
+    with_entities(raw, text, *parts)
+    pool = feed(raw, bot_info=BOT_INFO)
+
+    assert pool.calls, "the links are submitted"
+    assert {c["description"] for c in pool.calls} == {description}
+
+
+# -- automatic forwards ---------------------------------------------------------
+def test_automatic_forwards_of_the_linked_channel_are_ignored(telegram, caplog):
+    raw = group_text_update(YT, YT)
+    msg = raw["message"]
+    msg["is_automatic_forward"] = True
+    msg["from"] = {"id": 777000, "is_bot": False, "first_name": "Telegram"}
+    msg["sender_chat"] = {"id": -200, "type": "channel", "title": "Canale"}
+    with caplog.at_level(logging.DEBUG, logger="src.handlers"):
+        pool = feed(raw)
+
+    assert pool.calls == [] and telegram["messages"] == []
+    assert "Ignoring an automatic forward chat=-100" in caplog.text
+    # The channel post itself is processed in the channel.
+    post = text_update(YT, YT, kind="channel_post", chat_type="channel", chat_id=-200)
+    assert [c["chat_id"] for c in feed(post).calls] == [-200]
+
+
+# -- /help and /start in groups -------------------------------------------------
+@pytest.mark.parametrize("command", ["/help@t_bot", "/start@t_bot", "/HELP@T_BOT"])
+def test_help_addressed_to_the_bot_in_groups(telegram, command):
+    raw = group_text_update(command)
+    with_entities(raw, command, (command, "bot_command"))
+    pool = feed(raw, bot_info=BOT_INFO)
+
+    assert pool.calls == []
+    (sent,) = telegram["messages"]
+    assert sent["chat_id"] == -100 and sent["reply_to"] == 7
+    assert "/scarica@t_bot" in sent["text"]
+    assert "scrivimi /help in privato" in sent["text"].lower()
+    assert "amministratore" in sent["text"]  # privacy mode on
+
+
+def test_group_help_when_the_bot_sees_every_message(telegram):
+    raw = group_text_update("/help@t_bot")
+    info = {**BOT_INFO, "can_read_all_group_messages": True}
+    feed(raw, bot_info=info)
+    (sent,) = telegram["messages"]
+    assert "amministratore" not in sent["text"]
+
+
+@pytest.mark.parametrize("command", ["/help@other_bot", "/help", "/start"])
+def test_group_commands_for_other_bots_are_ignored(telegram, command):
+    feed(group_text_update(command), bot_info=BOT_INFO)
+    assert telegram["messages"] == []
+
+
+def test_commands_for_other_bots_are_ignored_even_with_links(telegram):
+    text = f"/dl@other_bot {YT}"
+    pool = feed(group_text_update(text, YT), bot_info=BOT_INFO)
+    assert pool.calls == [] and telegram["messages"] == []
+
+
+def test_help_with_the_bot_name_in_private(telegram):
+    feed(update(text="/help@t_bot"), bot_info=BOT_INFO)
+    (sent,) = telegram["messages"]
+    assert "Siti supportati" in sent["text"]
+
+
+@pytest.mark.parametrize(
+    ("reads_all", "expected", "absent"),
+    [
+        (False, "solo se sono amministratore", "vedo tutti i link"),
+        (True, "vedo tutti i link", "solo se sono amministratore"),
+    ],
+)
+def test_private_help_groups_paragraph_follows_the_privacy_mode(
+    telegram, reads_all, expected, absent
+):
+    info = {**BOT_INFO, "can_read_all_group_messages": reads_all}
+    feed(update(text="/help"), bot_info=info)
+    groups = telegram["messages"][0]["text"].split("Gruppi\n", 1)[1]
+    groups = groups.split("\n\n", 1)[0]
+    assert expected in groups and absent not in groups
+    assert "/scarica@t_bot" in groups
+
+
+# -- /scarica and mentions as replies --------------------------------------------
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("/scarica@t_bot", [("/scarica@t_bot", "bot_command")]),
+        ("/scarica", [("/scarica", "bot_command")]),
+        ("@t_bot scarica questo", [("@t_bot", "mention")]),
+    ],
+)
+def test_a_reply_asks_for_the_links_of_the_replied_message(telegram, text, parts):
+    original = link_message(f"guarda {SHORTS} che ridere", SHORTS)
+    pool = feed(reply_update(text, original, *parts), bot_info=BOT_INFO)
+
+    (call,) = pool.calls
+    assert call["url"] == SHORTS
+    assert call["chat_id"] == -100
+    # dedupe, reactions and replies target the original link message
+    assert call["original_message_id"] == 40
+    assert call["user_id"] == 77
+    assert call["description"] == "guarda che ridere"
+    assert telegram["messages"] == []
+
+
+def test_a_reply_with_its_own_links_uses_them(telegram):
+    original = link_message(SHORTS, SHORTS)
+    text = f"/scarica@t_bot {YT}"
+    raw = reply_update(text, original, ("/scarica@t_bot", "bot_command"), (YT, "url"))
+    pool = feed(raw, bot_info=BOT_INFO)
+    assert [(c["url"], c["original_message_id"]) for c in pool.calls] == [(YT, 50)]
+
+
+def test_a_reply_to_an_unsupported_link_is_answered_in_groups(telegram):
+    url = "https://www.example.com/article"
+    original = link_message(url, url)
+    raw = reply_update("/scarica@t_bot", original, ("/scarica@t_bot", "bot_command"))
+    pool = feed(raw, bot_info=BOT_INFO)
+
+    assert pool.calls == []
+    (reply,) = telegram["messages"]
+    assert reply["reply_to"] == 40
+    assert reply["text"].startswith("example.com: questo sito non è supportato")
+    assert telegram["reactions"] == [(-100, 40, handlers.REJECT_REACTION)]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "etype"), [("@t_bot", "mention"), ("/scarica@t_bot", "bot_command")]
+)
+def test_links_sent_to_the_bot_in_groups_get_their_refusal(telegram, prefix, etype):
+    url = "https://www.example.com/article"
+    text = f"{prefix} {url}"
+    raw = with_entities(group_text_update(text, url), text, (prefix, etype))
+    feed(raw, bot_info=BOT_INFO)
+    (reply,) = telegram["messages"]
+    assert (reply["chat_id"], reply["reply_to"]) == (-100, 7)
+    assert reply["text"].startswith("example.com: questo sito non è supportato")
+
+
+def test_mentions_in_channels_do_not_post_refusals(telegram):
+    url = "https://www.example.com/article"
+    text = f"@t_bot {url}"
+    raw = text_update(text, url, kind="channel_post", chat_type="channel")
+    feed(with_entities(raw, text, ("@t_bot", "mention")), bot_info=BOT_INFO)
+    assert telegram["messages"] == []
+
+
+def test_the_never_policy_also_covers_replies(monkeypatch, telegram):
+    monkeypatch.setattr(config, "UNSUPPORTED_LINK_REPLY", "never")
+    url = "https://www.example.com/article"
+    raw = reply_update("/scarica@t_bot", link_message(url, url))
+    feed(raw, bot_info=BOT_INFO)
+    assert telegram["messages"] == [] and telegram["reactions"] == []
+
+
+def test_scarica_without_a_reply_explains_how_to_use_it(telegram):
+    raw = group_text_update("/scarica@t_bot")
+    feed(raw, bot_info=BOT_INFO)
+    (sent,) = telegram["messages"]
+    assert sent["reply_to"] == 7
+    assert sent["text"].startswith("Rispondi con /scarica@t_bot a un messaggio")
+
+
+def test_scarica_in_reply_to_a_message_without_links(telegram):
+    original = link_message("ciao a tutti")
+    pool = feed(reply_update("/scarica@t_bot", original), bot_info=BOT_INFO)
+    assert pool.calls == []
+    (sent,) = telegram["messages"]
+    assert (sent["text"], sent["reply_to"]) == (
+        "Il messaggio a cui hai risposto non contiene link.",
+        50,
+    )
+
+
+def test_replies_that_do_not_ask_the_bot_are_ignored(telegram):
+    original = link_message(SHORTS, SHORTS)
+    pool = feed(reply_update("bellissimo", original), bot_info=BOT_INFO)
+    assert pool.calls == [] and telegram["messages"] == []
+    # A mention without a reply does nothing either.
+    raw = group_text_update("@t_bot ciao")
+    with_entities(raw, "@t_bot ciao", ("@t_bot", "mention"))
+    assert feed(raw, bot_info=BOT_INFO).calls == []
+    assert telegram["messages"] == []
+
+
+def test_replies_to_the_bot_and_to_a_forum_topic_are_not_targets(telegram):
+    own = link_message(SHORTS, SHORTS)
+    own["from"] = {"id": BOT_INFO["id"], "is_bot": True, "first_name": "Bot"}
+    raw = reply_update("@t_bot grazie", own, ("@t_bot", "mention"))
+    assert feed(raw, bot_info=BOT_INFO).calls == []
+
+    topic = message(chat_id=-100, chat_type="supergroup", message_id=3)
+    topic["forum_topic_created"] = {"name": "Video", "icon_color": 7322096}
+    raw = reply_update("@t_bot ciao", topic, ("@t_bot", "mention"))
+    assert feed(raw, bot_info=BOT_INFO).calls == []
+    assert telegram["messages"] == []
+
+
+def test_edited_replies_are_not_processed(telegram):
+    original = link_message(SHORTS, SHORTS)
+    raw = reply_update("/scarica@t_bot", original)
+    raw = {"update_id": 3, "edited_message": raw["message"]}
+    raw["edited_message"]["edit_date"] = int(time.time())
+    assert feed(raw, bot_info=BOT_INFO).calls == []
+
+
+# -- private hint -----------------------------------------------------------------
+def test_private_hint_is_sent_once_per_chat_in_ten_minutes(monkeypatch, telegram):
+    feed(
+        update(text="ciao", update_id=1, message_id=1),
+        update(text="come stai?", update_id=2, message_id=2),
+        update(text="ciao", update_id=3, message_id=3, chat_id=222),
+    )
+    hints = telegram["messages"]
+    assert [m["chat_id"] for m in hints] == [111, 222]
+    assert hints[0]["text"] == (
+        "Mandami un link a un video o a un post (YouTube, TikTok, Instagram, …) "
+        "e te lo rimando qui. /help per i dettagli."
+    )
+    assert handlers.HINT_INTERVAL_SECONDS == 600
+    monkeypatch.setattr(handlers, "HINT_INTERVAL_SECONDS", 0)
+    feed(update(text="ciao", update_id=4, message_id=4))
+    assert len(telegram["messages"]) == 3
+
+
+def test_private_hint_names_only_allowed_sites(monkeypatch, telegram):
+    monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ("vimeo",))
+    feed(update(text="ciao"))
+    assert "(Vimeo, …)" in telegram["messages"][0]["text"]
+    assert "YouTube" not in telegram["messages"][0]["text"]
+
+
+def _photo_update():
+    raw = update()
+    raw["message"]["photo"] = [
+        {"file_id": "f", "file_unique_id": "u", "width": 90, "height": 90}
+    ]
+    return raw
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        update(text="/foo"),
+        update(kind="edited_message", text="ciao"),
+        _photo_update(),  # a photo without caption
+    ],
+)
+def test_no_hint_for_commands_edits_and_media(telegram, raw):
+    feed(raw)
+    assert telegram["messages"] == []
+
+
+# -- metrics and logs of refused links --------------------------------------------
+def _sample(name, **labels):
+    from prometheus_client import REGISTRY
+
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def test_refused_links_are_counted_and_logged_by_reason_and_site(caplog, telegram):
+    received = "telegram_downloader_links_received_total"
+    refused = "telegram_downloader_links_refused_total"
+    before = {
+        "received": _sample(received),
+        "unsupported": _sample(refused, reason="unsupported"),
+        "collection": _sample(refused, reason="collection"),
+    }
+    secret_path = "/video/segreto-1234"
+    unsupported = f"https://www.example.com{secret_path}"
+    collection = "https://www.youtube.com/@MrBeast"
+    telegram_link = "https://t.me/somechannel/1"
+    text = f"{unsupported} {collection} {telegram_link}"
+    raw = group_text_update(text, unsupported, collection, telegram_link)
+    with caplog.at_level(logging.INFO, logger="src.handlers"):
+        pool = feed(raw)
+
+    assert pool.calls == []
+    assert _sample(received) == before["received"] + 2  # not the Telegram link
+    assert _sample(refused, reason="unsupported") == before["unsupported"] + 1
+    assert _sample(refused, reason="collection") == before["collection"] + 1
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert (
+        "Refused link chat=-100 message=7: reason=unsupported site=example.com "
+        "host=example.com"
+    ) in lines
+    assert (
+        "Refused link chat=-100 message=7: reason=collection site=youtube "
+        "host=youtube.com"
+    ) in lines
+    assert secret_path not in caplog.text  # only the host, never the URL
