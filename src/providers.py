@@ -710,13 +710,16 @@ _SITE_TRACKING = (
         _words("si feature pp ab_channel source_ve_path"),
         ("embeds_",),
     ),
+    # TikTok's share links (and the vm./vt. redirects) name the sharer: _d is
+    # a signed share token, sec_user_id / sec_uid / user_id their account.
     _SiteParams(
         ("tiktok.com",),
         _words(
-            "_r _t is_from_webapp sender_device sender_web_id web_id is_copy_url"
-            " share_app_id share_item_id share_link_id social_sharing u_code"
-            " timestamp tt_from checksum"
+            "_r _t _d _svg is_from_webapp web_id is_copy_url social_sharing u_code"
+            " timestamp tt_from checksum sec_user_id sec_uid user_id source"
+            " refer enter_from"
         ),
+        ("share_", "sender_"),
     ),
     _SiteParams(
         ("facebook.com", "fb.watch"),

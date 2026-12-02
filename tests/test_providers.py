@@ -1875,6 +1875,25 @@ def test_tiktok_share_link_deduplicates_with_the_full_link(fake_session):
     assert "Mozilla" in _agents(session)[0]
 
 
+# SEC-4, F3: the sharer's token and account never reach requests.url.
+SHARER = (
+    "_d=secCgYIASAHKAESPgo8YBOnQNnk&sec_user_id=MS4wSECRET"
+    "&user_id=6812345678901234567&sec_uid=MS4wOTHER&share_author_id=1"
+    "&sender_device=pc&share_app_id=1233&source=h5_m&_svg=1&_r=1&_t=ZS-9A6"
+)
+
+
+def test_tiktok_sharer_identifiers_are_stripped(fake_session):
+    direct = providers.check_link(f"{TIKTOK_VIDEO}?{SHARER}")
+    assert direct.url == TIKTOK_VIDEO
+    assert direct.match.url == TIKTOK_VIDEO
+    photo = f"https://www.tiktok.com/@/photo/{TIKTOK_ID}"
+    fake_session({VT: FakeResponse(301, f"{photo}?{SHARER}")})
+    check = asyncio.run(providers.check_link_async(VT))
+    assert check.match.url == photo
+    assert "SECRET" not in check.url and "_d=" not in check.url
+
+
 @pytest.mark.parametrize(
     "share",
     [
