@@ -1748,9 +1748,13 @@ async def fetch_info(
     if platform is not None and not fallback.enabled(platform):
         platform = None  # TIKTOK_FALLBACK / INSTAGRAM_FALLBACK off: yt-dlp only
     cookies = cookies_configured() if platform is not None else False
+    # The fallback runs at most once per link: when it went first (breaker)
+    # and could not serve the link, yt-dlp's outcome is final.
+    tried = False
     if platform is not None and fallback.prefer_fallback(
         platform, cookies_configured=cookies
     ):
+        tried = True
         media = await _fallback_media(url, platform, workdir)
         if media is not None:
             return media
@@ -1760,7 +1764,7 @@ async def fetch_info(
         if platform is None:
             raise
         fallback.note_ytdlp_failure(platform, err)
-        if not fallback.should_try(platform, err, cookies_configured=cookies):
+        if tried or not fallback.should_try(platform, err, cookies_configured=cookies):
             raise
         alternative = await _fallback_media(url, platform, workdir)
         if alternative is None:
@@ -1768,6 +1772,7 @@ async def fetch_info(
         return alternative
     if (
         platform == "tiktok"
+        and not tried
         and _audio_only_slideshow(media)
         and fallback.should_try(
             platform, None, cookies_configured=cookies, slideshow=True
