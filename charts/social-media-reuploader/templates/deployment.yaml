@@ -20,7 +20,11 @@
 {{- /* Helm drops null keys, so a missing key means "not set". */ -}}
 {{- $shutdown := include "social-media-reuploader.envString" (get $env "WORKER_SHUTDOWN_TIMEOUT") -}}
 {{- if not $shutdown -}}
-{{- $shutdown = max 0 (sub $grace 15) | toString -}}
+{{- /* After WORKER_SHUTDOWN_TIMEOUT the bot still stops receiving updates
+     (polling: up to 15 s), drains the update handlers (10 s), gives cancelled
+     jobs 15 s to put their rows back, sends notices (2 s) and stops background
+     tasks: 45 s, like the Docker stop timeout rule of docs/deploy.md. */ -}}
+{{- $shutdown = max 0 (sub $grace 45) | toString -}}
 {{- end -}}
 {{- $useCookies := .Values.ytdlpCookies.existingSecret -}}
 {{- $cookiesPath := printf "%s/%s" (.Values.ytdlpCookies.mountPath | trimSuffix "/") .Values.ytdlpCookies.key -}}

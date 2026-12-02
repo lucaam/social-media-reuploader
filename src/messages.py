@@ -196,6 +196,24 @@ def _cut(text: str, limit: int) -> str:
     return "".join(out).rstrip() + "…"
 
 
+def partial_note(sent: int, total: int) -> str | None:
+    """``"Inviati 10 di 12 elementi"`` when a post was only partly delivered.
+
+    ``total`` is how many items the post has, ``sent`` how many are posted;
+    ``None`` when nothing is missing.
+    """
+    if total <= sent or sent <= 0:
+        return None
+    verb = "Inviato" if sent == 1 else "Inviati"
+    return f"{verb} {sent} di {total} elementi"
+
+
+def join_notes(*notes: str | None) -> str | None:
+    """The non-empty ``notes``, one per line (``None`` when there are none)."""
+    lines = [note for note in notes if note]
+    return "\n".join(lines) if lines else None
+
+
 def caption(description: str | None, note: str | None = None) -> str | None:
     """Caption of the posted media: the user's text, then the optional note.
 
@@ -239,7 +257,21 @@ _FAILURES: Mapping[str, str] = {
     "blocked": "Questo sito è stato disattivato dall'amministratore del bot.",
     "timeout": "Il download ha impiegato troppo tempo. Riprova più tardi.",
     "failed": "Non sono riuscito a scaricare questo contenuto. Riprova più tardi.",
+    # Written by the worker: the bot restarted during every attempt
+    # (recover_interrupted), or the administrator cancelled the request.
+    "interrupted": (
+        "Non sono riuscito a elaborare questo contenuto: il bot si è riavviato "
+        "più volte durante il lavoro. Riprova più tardi."
+    ),
+    "cancelled": "Richiesta annullata dall'amministratore del bot.",
 }
+# auth_required when the bot has no cookies: the site refuses anonymous
+# downloads (often from server IPs), the content itself may well be public.
+_NO_ACCOUNT = (
+    "{site} richiede l'accesso con un account per scaricare questo contenuto "
+    "e il bot non ne ha uno configurato."
+)
+_UNKNOWN_SITE = "Questo sito"
 # Texts naming the media: {noun} and {of_noun} come from _nouns(kind).
 _MEDIA_FAILURES: Mapping[str, str] = {
     "conversion_failed": (
@@ -260,9 +292,11 @@ _TOO_LARGE: Mapping[str, str] = {
     ),
     "send": "{subject} è troppo grande per Telegram.",
 }
+# A TikTok photo slideshow whose photos could not be fetched (the cookie-less
+# fallback is off or failed): yt-dlp only sees the background music.
 _SLIDESHOW = (
-    "Questo post TikTok è una presentazione di foto: posso inviare solo video, "
-    "non le immagini con la musica di sottofondo."
+    "Questo post TikTok è una presentazione di foto e non sono riuscito a "
+    "scaricarne le immagini: ho trovato solo la musica di sottofondo."
 )
 
 
@@ -292,6 +326,8 @@ def failure(
     slideshow: bool = False,
     kind: str | None = None,
     step: str | None = None,
+    site: str | None = None,
+    cookies_configured: bool = True,
 ) -> str:
     """The message explaining why a link could not be delivered.
 
@@ -299,7 +335,13 @@ def failure(
     ``send_failed``); unknown codes get the generic ``failed`` text. ``kind``
     names the media (see :func:`_nouns`); ``step`` says where a ``too_large``
     refusal happened: "download", "convert" or "send" (Telegram refused it).
+    ``auth_required`` without ``cookies_configured`` says that ``site`` (its
+    display name, "Questo sito" when unknown) wants an account the bot does
+    not have, instead of calling the content private.
     """
+    if code == "auth_required" and not cookies_configured:
+        name = (site or "").strip() or _UNKNOWN_SITE
+        return _NO_ACCOUNT.format(site=name)
     if code == "too_large":
         return too_large(url, kind=kind, step=step)
     if code == "too_long":

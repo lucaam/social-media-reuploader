@@ -21,6 +21,10 @@ Every attempt ends with exactly one outcome (:class:`Outcome`):
   which carries the original link, or when the chat refuses the 🍌).
 * ``skipped``: ``mark_sending`` refused (the row was cancelled, deleted or
   already handled): nothing is sent.
+
+With several links in one message the final reaction belongs to the message:
+it is set by the last of its requests to end (🏆 when at least one link was
+delivered, 🍌 only when none was); until then the 👀 stays.
 * interrupted (the task is cancelled by a shutdown): the row goes back to the
   queue (also when its upload was claimed but nothing was sent), or to
   ``failed``/``interrupted_while_sending`` when an upload may already have
@@ -195,6 +199,7 @@ class Request:
     description: str | None
     provider: str | None
     attempts: int
+    site: str | None = None  # providers.site_of() of the link ("tiktok", ...)
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> Request:
@@ -212,6 +217,7 @@ class Request:
             description=row.get("description"),
             provider=row.get("provider"),
             attempts=int(row.get("attempts") or 0),
+            site=row.get("site") or None,
         )
 
     @property
@@ -411,6 +417,32 @@ def _first_message_id(result: Mapping[str, Any]) -> int | None:
         if isinstance(message_id, int):
             return message_id
     return None
+
+
+# Where Telegram puts a sent file (sendVideo may turn a video into an
+# animation or a document).
+_SENT_FILE_FIELDS = ("video", "animation", "document", "audio")
+
+
+def _sent_file_size(result: Mapping[str, Any]) -> int | None:
+    """``file_size`` of the file Telegram stored for a send, None if unknown."""
+    for message in _messages_of(result):
+        for name in _SENT_FILE_FIELDS:
+            sent = message.get(name)
+            if isinstance(sent, Mapping):
+                size = sent.get("file_size")
+                if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                    return size
+    return None
+
+
+def _post_size(info: MediaInfo | None) -> int:
+    """How many items the post has: what the site reported, or at least what
+    was extracted plus what was skipped while extracting."""
+    if info is None:
+        return 0
+    extracted = len(info.items) + len(getattr(info, "skipped", {}) or {})
+    return max(int(getattr(info, "entry_count", 1) or 1), extracted)
 
 
 # Providers already told about (once per process) in the cookies hint below.
@@ -640,6 +672,36 @@ class Feedback:
             )
 
 
+# Requests of one message that are still on their way / that ended. The
+# refused ones (rate limited, duplicates, unsupported...), the cancelled and
+# the aborted ones never get a reaction of their own and do not count.
+_ACTIVE_STATUSES = ("queued", "processing", "sending")
+_ENDED_STATUSES = ("done", "failed")
+
+
+def _siblings(request: Request) -> tuple[bool, bool]:
+    """``(another request of the message is active, another one was done)``.
+
+    The other requests of ``request``'s message: same chat and
+    ``original_message_id``. A read-only query; ``(False, False)`` when the
+    message is unknown.
+    """
+    if request.original_message_id is None:
+        return False, False
+    statuses = _ACTIVE_STATUSES + _ENDED_STATUSES
+    marks = ", ".join("?" for _ in statuses)
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) FROM requests WHERE chat_id = ?"
+            " AND original_message_id = ? AND id != ?"
+            f" AND status IN ({marks}) GROUP BY status",
+            (request.chat_id, request.original_message_id, request.id, *statuses),
+        ).fetchall()
+    counts = {str(row[0]): int(row[1]) for row in rows}
+    active = any(counts.get(status) for status in _ACTIVE_STATUSES)
+    return active, bool(counts.get("done"))
+
+
 # ---------------------------------------------------------------------------
 # The processor
 # ---------------------------------------------------------------------------
@@ -683,6 +745,9 @@ class RequestProcessor:
         self._method = "local"  # how the media reaches Telegram
         # "video"/"audio"/"image"/"photo" (None: not known yet, or mixed)
         self._kind: str | None = None
+        self._info: MediaInfo | None = None
+        # "Inviati N di M elementi" when items of the post are missing
+        self._partial: str | None = None
 
     @property
     def maybe_posted(self) -> bool:
@@ -734,11 +799,15 @@ class RequestProcessor:
     async def _process(self) -> JobResult:
         workdir = await self._workdir()
         self._stage(Stage.EXTRACTING)
+        # The URL tells the fallback which platform it is (stored links are
+        # canonical: mirrors and wrappers are unwrapped when they arrive).
         info = await downloader.fetch_info(
             self.request.url,
             workdir,
             images=downloader.images_supported(self.request.provider),
         )
+        self._info = info
+        await self._record_backend(info)
         if not await asyncio.to_thread(
             providers.extractor_allowed, info.extractor_key, self.request.url
         ):
@@ -746,7 +815,11 @@ class RequestProcessor:
                 f"yt-dlp used the {info.extractor_key} extractor, which the"
                 " provider policy refuses"
             )
-        if is_tiktok_slideshow(info, self.request.provider):
+        if info.backend == downloader.YTDLP_BACKEND and is_tiktok_slideshow(
+            info, self.request.provider
+        ):
+            # Only the music: the cookie-less fallback is off or could not get
+            # the photos (it posts them as albums, then the music).
             raise SlideshowNotSupported(
                 "TikTok photo slideshow: only the background music is downloadable"
             )
@@ -760,6 +833,7 @@ class RequestProcessor:
         files = await downloader.download(info, workdir)
         self._stage(Stage.CONVERTING)
         items = await self._prepare_all(files, workdir)
+        self._partial = messages.partial_note(len(items), _post_size(info))
         self._kind = common_kind(ready.kind for ready in items)
         # Its thread commits even if the job is cancelled meanwhile.
         self._claim_started = True
@@ -782,6 +856,19 @@ class RequestProcessor:
             ) from exc
         self.state.workdir = path
         return path
+
+    async def _record_backend(self, info: MediaInfo) -> None:
+        """``requests.backend`` of this attempt (the claim cleared it)."""
+        backend = getattr(info, "backend", None) or downloader.YTDLP_BACKEND
+        try:
+            await db.aio(db.set_backend, self.request.id, str(backend))
+        except sqlite3.Error:
+            logger.warning(
+                "Request %s: cannot record the backend %s",
+                self.request.id,
+                backend,
+                exc_info=True,
+            )
 
     # -- Telegram server-side URL fetch ---------------------------------------
     def _server_fetch_item(self, info: MediaInfo) -> MediaItem | None:
@@ -815,7 +902,8 @@ class RequestProcessor:
         self._sending = True
         self._stage(Stage.SERVER_FETCH)
         self._method = "server_fetch"
-        caption = messages.caption(self.request.description)
+        partial = messages.partial_note(1, _post_size(self._info))
+        caption = messages.caption(self.request.description, partial)
         # Cleared only when Telegram answered: if the send is cancelled or
         # raises, the post may exist and the request must not be retried.
         self._send_in_flight = True
@@ -832,12 +920,13 @@ class RequestProcessor:
         self._send_in_flight = False
         if result.get("ok"):
             self._delivered = True
-            size = int(item.filesize or 0)
+            # What Telegram stored, not yt-dlp's estimate (often far off).
+            size = _sent_file_size(result)
             delivery = Delivery(
                 message_id=_first_message_id(result),
                 media_type="video",
                 sent={"video": 1},
-                bytes_sent=size,
+                bytes_sent=size or 0,
                 original_size=size,
                 final_size=size,
                 compressed=False,
@@ -930,7 +1019,9 @@ class RequestProcessor:
                 kind=common_kind(item.kind for item in compressed),
                 count=len(compressed),
             )
-        return messages.caption(self.request.description, note)
+        return messages.caption(
+            self.request.description, messages.join_notes(self._partial, note)
+        )
 
     async def _deliver(self, items: Sequence[PreparedItem]) -> Delivery:
         caption = self._caption(items)
@@ -1103,7 +1194,7 @@ class RequestProcessor:
                 "Request %s: delivered, but the row was no longer active",
                 self.request.id,
             )
-        await self.feedback.finish(REACTION_DONE)
+        await self._final_reaction(delivered=True)
         await self.feedback.clear_status()
         logger.info(
             "Request %s: delivered %s (%s, %s, message %s)",
@@ -1187,7 +1278,11 @@ class RequestProcessor:
                     settlement=_settlement(request.id, "deferred", write, deferred),
                 )
         logger.warning(
-            "Request %s failed: [%s] %s", request.id, err.code, err.detail or err.code
+            "Request %s failed: [%s] %s (version %s)",
+            request.id,
+            err.code,
+            err.detail or err.code,
+            db.code_version(),
         )
         if err.code == downloader.AuthRequired.code:
             _hint_cookies(request.provider)
@@ -1231,11 +1326,42 @@ class RequestProcessor:
             return db.release_sending
         return None
 
+    async def _final_reaction(self, *, delivered: bool) -> bool:
+        """🏆/🍌 for the whole message, not just this link.
+
+        With several links in one message, the reaction is decided by the
+        last of its requests to end: while another one is still queued or
+        running the 👀 stays; then 🏆 when at least one was delivered, 🍌
+        only when none was. Returns False when the chat refused the emoji
+        (the 👀 is then removed, see :meth:`Feedback.finish`).
+        """
+        try:
+            active, any_done = await db.aio(_siblings, self.request)
+        except sqlite3.Error:
+            logger.warning(
+                "Request %s: cannot read the other links of the message",
+                self.request.id,
+                exc_info=True,
+            )
+            active, any_done = False, False
+        if active:
+            return True  # a later request of the message decides
+        done = delivered or any_done
+        return await self.feedback.finish(REACTION_DONE if done else REACTION_FAILED)
+
     async def _report_failure(self, err: DownloadError) -> None:
         """🍌, plus the explanation in private chats (groups: too_large only,
         or when the chat refuses the 🍌)."""
         if isinstance(err, SendForbidden):
             return  # the bot cannot post in this chat at all
+        cookies, site = True, None
+        if err.code == downloader.AuthRequired.code:
+            # Without cookies the site wants an account the bot does not have
+            # (the content is often public): say so, naming the site.
+            cookies = await asyncio.to_thread(downloader.cookies_configured)
+            site = await asyncio.to_thread(
+                providers.site_display_name, self.request.site
+            )
         text = messages.failure(
             err.code,
             url=self.request.url,
@@ -1243,8 +1369,10 @@ class RequestProcessor:
             slideshow=bool(getattr(err, "slideshow", False)),
             kind=self._kind,
             step=_FAILURE_STEPS.get(self.state.stage, "download"),
+            site=site,
+            cookies_configured=cookies,
         )
-        reacted = await self.feedback.finish(REACTION_FAILED)
+        reacted = await self._final_reaction(delivered=False)
         explain = self.request.is_private or err.code == downloader.TooLarge.code
         if explain or not reacted:
             # Without the 🍌 (reactions refused, or restricted to a set
@@ -1277,7 +1405,7 @@ class RequestProcessor:
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(CANCEL_CLEANUP_SECONDS):
                 if self._delivered:
-                    await self.feedback.finish(REACTION_DONE)
+                    await self._final_reaction(delivered=True)
                 elif over and outcome == UPLOAD_OUTCOME_UNKNOWN:
                     # Never resent (the post may exist), but never silent
                     # either: 🤷, and in private chats how to get it anyway.
