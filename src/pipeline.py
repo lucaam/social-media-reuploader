@@ -801,13 +801,20 @@ class RequestProcessor:
         self._stage(Stage.EXTRACTING)
         # The URL tells the fallback which platform it is (stored links are
         # canonical: mirrors and wrappers are unwrapped when they arrive).
-        info = await downloader.fetch_info(
-            self.request.url,
-            workdir,
-            images=downloader.images_supported(self.request.provider),
-        )
+        try:
+            info = await downloader.fetch_info(
+                self.request.url,
+                workdir,
+                images=downloader.images_supported(self.request.provider),
+            )
+        except DownloadError as err:
+            # The failure counts for the method that decided it (console:
+            # "Servita da", the per-backend failures).
+            if err.backend:
+                await self._record_backend(err.backend)
+            raise
         self._info = info
-        await self._record_backend(info)
+        await self._record_backend(getattr(info, "backend", None))
         if not await asyncio.to_thread(
             providers.extractor_allowed, info.extractor_key, self.request.url
         ):
@@ -857,9 +864,9 @@ class RequestProcessor:
         self.state.workdir = path
         return path
 
-    async def _record_backend(self, info: MediaInfo) -> None:
+    async def _record_backend(self, backend: str | None) -> None:
         """``requests.backend`` of this attempt (the claim cleared it)."""
-        backend = getattr(info, "backend", None) or downloader.YTDLP_BACKEND
+        backend = backend or downloader.YTDLP_BACKEND
         try:
             await db.aio(db.set_backend, self.request.id, str(backend))
         except sqlite3.Error:

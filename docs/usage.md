@@ -246,7 +246,9 @@ registrato". Il dettaglio di una richiesta mostra anche l'estrattore usato e
 chi ha servito il contenuto ("Servita da": yt-dlp oppure uno dei fallback senza
 cookie di TikTok e Instagram); Richieste ha un filtro per backend e
 Panoramica mostra richieste ed errori del periodo per backend, così un metodo
-che smette di funzionare si vede subito.
+che smette di funzionare si vede subito. Anche un errore di estrazione conta per
+il metodo che l'ha deciso: yt-dlp, oppure il fallback quando è lui a dire che il
+post è stato rimosso (se il fallback non riesce resta l'errore di yt-dlp).
 
 **Versioni.** Ogni richiesta registra la versione del bot che l'ha ricevuta e
 quella che l'ha elaborata (l'ultimo tentativo: un nuovo tentativo con una

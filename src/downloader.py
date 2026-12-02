@@ -108,6 +108,9 @@ class DownloadError(Exception):
     default_retryable: ClassVar[bool] = False
     #: Minimum seconds before a retry (the pipeline's backoff is at least this).
     retry_after: float | None = None
+    #: What decided an extraction failure (:func:`fetch_info`): "yt-dlp" or a
+    #: src.fallback backend name; None for failures after the extraction.
+    backend: str | None = None
 
     def __init__(
         self,
@@ -1761,6 +1764,7 @@ async def fetch_info(
     try:
         media = await _ytdlp_media(url, workdir, timeout=timeout, images=images)
     except DownloadError as err:
+        err.backend = err.backend or YTDLP_BACKEND
         if platform is None:
             raise
         fallback.note_ytdlp_failure(platform, err)
@@ -1801,7 +1805,8 @@ async def _fallback_media(url: str, platform: str, workdir: str) -> MediaInfo | 
         await asyncio.to_thread(os.makedirs, directory, mode=0o700, exist_ok=True)
         async with asyncio.timeout(limit + FALLBACK_GRACE_SECONDS):
             data = await fallback.extract(url, platform, directory, timeout=limit)
-    except DownloadError:
+    except DownloadError as err:  # the fallback decided: deleted or private
+        err.backend = err.backend or fallback.PLATFORM_BACKENDS[platform][0]
         raise
     except TimeoutError:
         logger.warning("Fallback for %s did not answer in %.0fs", redact(url), limit)
@@ -1825,6 +1830,7 @@ async def _fallback_media(url: str, platform: str, workdir: str) -> MediaInfo | 
         if type(problem) is NoMedia:
             logger.info("Fallback for %s found no media", redact(url))
             return None
+        problem.backend = media.backend
         raise problem
     if media.skipped:
         logger.info("Skipped items of %s: %s", redact(url), media.skipped)

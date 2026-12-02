@@ -2497,3 +2497,33 @@ def test_fallback_that_went_first_is_not_tried_again_after_ytdlp(
         run(downloader.fetch_info(SLIDESHOW_URL, str(tmp_path / "work")))
     assert calls == [SLIDESHOW_URL]
     assert [platform for platform, _ in noted] == ["tiktok"]
+
+
+def test_extraction_failures_name_the_backend_that_decided_them(
+    monkeypatch, tmp_path
+):
+    from src import fallback
+
+    async def ytdlp_fails(url, workdir, *, timeout, images):
+        raise AuthRequired("TikTok is requiring login for access to this content")
+
+    async def deleted(url, platform, workdir, *, timeout):
+        raise downloader.ContentUnavailable("TikTok reports the post as deleted")
+
+    async def nothing(url, platform, workdir, *, timeout):
+        return None
+
+    monkeypatch.setattr(downloader, "_ytdlp_media", ytdlp_fails)
+    monkeypatch.setattr(fallback, "prefer_fallback", lambda *a, **k: False)
+    monkeypatch.setattr(fallback, "should_try", lambda *a, **k: True)
+    monkeypatch.setattr(fallback, "note_ytdlp_failure", lambda *a: None)
+    monkeypatch.setattr(config, "TIKTOK_FALLBACK", True, raising=False)
+    monkeypatch.setattr(fallback, "extract", deleted)
+    with pytest.raises(downloader.ContentUnavailable) as raised:
+        run(downloader.fetch_info(SLIDESHOW_URL, str(tmp_path / "a")))
+    assert raised.value.backend == "tiktok_player"
+    # the fallback could not serve it: yt-dlp's own failure stands
+    monkeypatch.setattr(fallback, "extract", nothing)
+    with pytest.raises(AuthRequired) as raised:
+        run(downloader.fetch_info(SLIDESHOW_URL, str(tmp_path / "b")))
+    assert raised.value.backend == downloader.YTDLP_BACKEND

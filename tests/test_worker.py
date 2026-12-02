@@ -919,6 +919,15 @@ def test_failures_are_explained_per_code_and_chat_type(
     assert env.tg.uploads() == []
 
 
+def test_extraction_failure_records_the_backend_that_decided_it(env):
+    error = downloader.ContentUnavailable("TikTok reports the post as deleted")
+    error.backend = "tiktok_player"
+    env.site.fetch_errors.append(error)
+    _, row = process_new()
+    assert (row["status"], row["error_code"]) == ("failed", "unavailable")
+    assert row["backend"] == "tiktok_player"
+
+
 def test_too_large_in_a_group_replies_with_the_original_link(env):
     env.site.download_errors.append(downloader.TooLarge("about 900 MiB"))
     _, row = process_new(chat_id=-100777, chat_type="supergroup")
