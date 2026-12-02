@@ -69,6 +69,33 @@
   margin-top: .75rem;
 }
 
+/* "Elaborata con la versione X (ora Y)": an older version decided it */
+.smr-vr .smr-rd-outdated {
+  display: flex;
+  align-items: flex-start;
+  gap: .6rem;
+  margin: 0 0 .75rem;
+  padding: .75rem .875rem;
+  border: 1px solid var(--bs-border-color);
+  border-radius: var(--bs-border-radius);
+  background: var(--bs-body-bg);
+}
+
+.smr-vr .smr-rd-outdated-icon {
+  font-size: 1.1rem;
+  line-height: 1.3;
+}
+
+.smr-vr .smr-rd-outdated-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.smr-vr .smr-rd-outdated-text {
+  margin: .15rem 0 .5rem;
+  font-size: .875rem;
+}
+
 /* Riepilogo */
 .smr-vr .smr-rd-summary {
   margin: 0;
@@ -180,7 +207,8 @@
   gap: .25rem .75rem;
 }
 
-.smr-vr .smr-tl-actor {
+.smr-vr .smr-tl-actor,
+.smr-vr .smr-tl-version {
   font-family: var(--bs-font-monospace);
 }
 

@@ -177,7 +177,7 @@ export default function createView (ctx) {
   const typeSummary = h('summary', { class: 'form-select form-select-sm smr-activity-types-summary', aria: { labelledby: typeLabelId + ' ' + typeValueId } }, typeValue)
   const typeChecks = new Map()
   const groups = CATEGORIES.map(([category, label]) => {
-    const types = Object.keys(EVENT).filter((type) => EVENT[type].category === category)
+    const types = Object.keys(EVENT).filter((type) => EVENT[type].category === category && !EVENT[type].legacy)
     if (!types.length) return null
     return h('fieldset', { class: 'smr-activity-types-group' },
       h('legend', { text: label }),

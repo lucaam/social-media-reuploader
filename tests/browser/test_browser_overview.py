@@ -104,8 +104,13 @@ def test_overview_renders_the_seed(themed_console, api):
     rate = data["success_rate"]
     expect(view.locator("[data-kpi=done] .smr-kpi-sub")).to_contain_text("successo ")
     assert rate is not None
+    # the refusal reasons: the rate limit, the pending cap and the duplicates
+    reasons = {item["reason"]: item["count"] for item in data["refusal_reasons"]}
+    pending = reasons.get("pending_cap", 0)
+    assert pending == 1  # rate_limited_4
     expect(view.locator("[data-kpi=refused] .smr-kpi-sub")).to_have_text(
-        f"limite {data['totals']['rate_limited']}"
+        f"limite {data['totals']['rate_limited'] - pending}"
+        f" · troppe in attesa {pending}"
         f" · duplicati {data['totals']['duplicate']}"
     )
     expect(view.locator("[data-kpi=duration] .smr-kpi-sub")).to_contain_text("p95 ")
@@ -477,7 +482,8 @@ def test_overview_startup_fetches_the_dashboard_once(console):
     page.wait_for_timeout(700)
     dashboards = [url for url in seen if "/api/dashboard" in url]
     assert len(dashboards) == 1, dashboards
-    assert dashboards[0].endswith("api/dashboard?hours=24&top=10")
+    # with the browser's time zone (the daily buckets of 7 and 30 days)
+    assert dashboards[0].endswith("api/dashboard?hours=24&top=10&tz=Europe%2FRome")
     assert not [url for url in seen if url.split("?")[0].endswith("/api/config")][1:]
 
 

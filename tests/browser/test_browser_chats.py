@@ -271,8 +271,9 @@ def test_unblock_every_chat(console, api):
     assert blocked(api, seed.chats["group"]) is True
     button.click()
     dialog.get_by_role("button", name="Solo sblocca").click()
+    # one chat was blocked (CONSOLE-8): the limits of all three were reset
     expect(page.locator("#toasts .smr-toast")).to_have_text(
-        re.compile(r"^\d+ chat sbloccate$")
+        "1 chat sbloccata, limiti azzerati per 3"
     )
     assert blocked(api, seed.chats["group"]) is False
     expect(button).to_be_disabled()

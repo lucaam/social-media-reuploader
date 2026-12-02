@@ -15,7 +15,7 @@ import { chatLabel, errorBadge, mediaLabel, requestLink, statusBadge } from '../
 import { confirmDialog } from '../core/dialog.js'
 import { announce, h, icon, loadStylesheet } from '../core/dom.js'
 import { fmtNumber, fmtSeconds } from '../core/format.js'
-import { REQUEUEABLE, mediaMeta, statusMeta } from '../core/labels.js'
+import { REQUEUEABLE, mediaMeta, statusMeta, versionLabel } from '../core/labels.js'
 import { bindMenu } from '../core/menu.js'
 import { pageSizeSelect, pager } from '../core/pager.js'
 import { setQuery } from '../core/router.js'
@@ -146,7 +146,7 @@ export default function createView (ctx) {
           return label
         }
       },
-      { key: 'status', label: 'Stato', render: (row) => statusBadge(row.status, { deferred: row.deferred, notBefore: row.not_before }) },
+      { key: 'status', label: 'Stato', render: statusCell },
       { key: 'size', label: 'Dimensioni', sort: 'final_size', align: 'end', class: 'smr-col-size', render: (row) => sizeText(row) },
       {
         key: 'duration',
@@ -170,6 +170,20 @@ export default function createView (ctx) {
     empty
   })
   table.el.classList.add('smr-requests-table')
+
+  // an outdated failure or refusal: a compact chip with the version that decided it
+  function statusCell (row) {
+    const badge = statusBadge(row.status, { deferred: row.deferred, notBefore: row.not_before })
+    if (!row.outdated) return badge
+    const version = versionLabel(row.processed_version || row.created_version)
+    const now = versionLabel(row.current_version)
+    const chip = h('span', {
+      class: 'smr-version-chip',
+      title: (version ? 'Versione ' + version : 'Versione non registrata') + (now ? ', ora ' + now : '') + ': le versioni più recenti potrebbero riuscirci',
+      data: { outdated: 'true' }
+    }, icon('clock-history'), h('span', { text: version || 'versione precedente' }))
+    return h('div', { class: 'smr-status-cell' }, badge, chip)
+  }
 
   function rowActions (row) {
     return h('div', { class: 'smr-row-actions' },
@@ -276,7 +290,8 @@ export default function createView (ctx) {
   }
 
   function createdMatches (event) {
-    if (state.status.length && !state.status.includes(event.status)) return false
+    const deferred = event.status === 'queued' && Boolean(event.not_before)
+    if (state.status.length && !state.status.includes(event.status) && !(deferred && state.status.includes('deferred'))) return false
     if (state.chat_id && String(event.chat_id) !== state.chat_id) return false
     return true
   }
@@ -357,9 +372,11 @@ export default function createView (ctx) {
     if (!ok) return
     const params = filterParams(state)
     const body = { status }
-    for (const name of ['q', 'site', 'media_type', 'error_code', 'created_from', 'created_to']) {
+    for (const name of ['q', 'site', 'media_type', 'error_code', 'processed_version', 'backend', 'created_from', 'created_to']) {
       if (params[name]) body[name] = params[name]
     }
+    if (params.outdated) body.outdated = params.outdated === 'true'
+
     if (params.chat_id) body.chat_id = Number(params.chat_id)
     const result = await runAction(requeueAllBtn, () => post('api/requests/requeue', body), { success: requeueSummary, busyText: 'Rimessa in coda in corso' })
     if (result !== undefined) list.load({ force: true })

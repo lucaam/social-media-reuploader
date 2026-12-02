@@ -39,6 +39,9 @@ EXPORT_COLUMNS = [
     "processing_duration_seconds",
     "not_before",
     "sent_message_id",
+    "created_version",
+    "processed_version",
+    "backend",
 ]
 
 
@@ -273,13 +276,14 @@ def test_quick_filters(console, api):
     expect(quick.get_by_role("button", name="Rifiutate")).to_have_attribute(
         "aria-pressed", "true"
     )
+    # the pseudo-status "deferred": queued with a future not_before only
     quick.get_by_role("button", name="Differite").click()
     assert route_query(page) == {
-        "status": "queued",
+        "status": "deferred",
         "sort": "not_before",
         "order": "asc",
     }
-    assert_rows(page, api_ids(api, status="queued", sort="not_before", order="asc"))
+    assert_rows(page, api_ids(api, status="deferred", sort="not_before", order="asc"))
     quick.get_by_role("button", name="Differite").click()  # toggles off
     assert route_query(page) == {}
     quick.get_by_role("button", name="Fallite oggi").click()

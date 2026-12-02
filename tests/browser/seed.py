@@ -62,6 +62,13 @@ by ``db.backfill_sites`` (what the bot and the console do at startup), so
 ``done_9`` and ``failed_invalid_request`` are "not recognised" ("") and the
 others get the site of their URL (``Seed.backfilled`` rows in total).
 
+Backends (``db.set_backend``, the method that served the request): the done
+rows with a provider get ``SITE_BACKENDS`` of their site in turn (TikTok
+alternates tiktok_player / yt-dlp, Instagram yt-dlp / instagram_page, the
+others yt-dlp), ``failed_geo_blocked`` (Instagram) instagram_embed; the legacy
+rows and the other failures have none. Every request was created and
+processed by this version (``created_version`` / ``processed_version``).
+
 Every transition left its ``request_events`` history; ``done_0`` also has
 an extra ``request_events`` row ``note``.
 
@@ -112,6 +119,11 @@ LEGACY_URLS = (
     "https://fb.watch/seed{n}/",
 )
 MEDIA_TYPES = ("video", "audio", "photo", "album", None)
+# backends of the done rows, by site, in turn (fallback contract)
+SITE_BACKENDS: dict[str, tuple[str, ...]] = {
+    "tiktok": ("tiktok_player", "yt-dlp"),
+    "instagram": ("yt-dlp", "instagram_page"),
+}
 FAILED_CODES = (
     "failed",
     "unsupported",
@@ -268,6 +280,9 @@ def seed_database(now: datetime | None = None) -> Seed:
             final_size=final,
             compressed=final < original,
         )
+        if provider is not None:
+            backends = SITE_BACKENDS.get(_site(provider, url) or "", ("yt-dlp",))
+            assert db.set_backend(request_id, backends[(n // 5) % len(backends)])
         hours = 1 + n * 2 if n < 10 else 24 + (n - 9) * 10
         duration = (3, 6, 9, 14, 20, 28, 41, 65, 130, 420)[n % 10]
         _place(request_id, current - timedelta(hours=hours), duration=duration)
@@ -297,6 +312,8 @@ def seed_database(now: datetime | None = None) -> Seed:
             error_code=code,
             error_message=f"ERROR: [{(provider or 'generic').lower()}] {code}: dettagli tecnici",
         )
+        if code == "geo_blocked":  # an Instagram failure
+            assert db.set_backend(request_id, "instagram_embed")
         if code == "timeout":  # requeued by an admin, then failed again
             assert db.requeue_requests([request_id], actor="gui:token") == [request_id]
             assert db.claim_request(request_id)
