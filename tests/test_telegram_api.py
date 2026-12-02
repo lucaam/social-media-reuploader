@@ -895,6 +895,35 @@ def test_set_webhook_minimal_call_and_delete_webhook(session):
     assert fake.calls[2]["json"] == {"drop_pending_updates": True}
 
 
+def test_set_my_commands_payload(session):
+    fake = session(ok(True))
+    commands = [
+        {"command": "scarica", "description": "Scarica il link"},
+        {"command": "help", "description": "Guida"},
+    ]
+    result = run(
+        telegram_api.set_my_commands(
+            TOKEN, commands, scope={"type": "all_group_chats"}, language_code="it"
+        )
+    )
+    assert result["ok"] is True
+    assert fake.methods == ["setMyCommands"]
+    assert fake.calls[0]["json"] == {
+        "commands": commands,
+        "scope": {"type": "all_group_chats"},
+        "language_code": "it",
+    }
+    run(telegram_api.set_my_commands(TOKEN, commands[:1]))
+    assert fake.calls[1]["json"] == {"commands": commands[:1]}  # default scope
+
+
+def test_set_my_commands_is_retried_after_ambiguous_failures(session, sleeps):
+    fake = session(FakeResponse(502, {"ok": False}), ok(True))
+    commands = [{"command": "help", "description": "Guida"}]
+    assert run(telegram_api.set_my_commands(TOKEN, commands))["ok"] is True
+    assert fake.methods == ["setMyCommands", "setMyCommands"]
+
+
 # ---------------------------------------------------------------------------
 # http_client / telegram_client
 # ---------------------------------------------------------------------------

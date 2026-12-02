@@ -207,6 +207,8 @@ def telegram(monkeypatch, events):
         "delete_webhook": {"ok": True, "result": True},
         "set_webhook": {"ok": True, "result": True},
         "set_webhook_calls": [],
+        "set_my_commands": {"ok": True, "result": True},
+        "set_my_commands_calls": [],
     }
 
     async def get_me(token):
@@ -226,10 +228,16 @@ def telegram(monkeypatch, events):
         )
         return answers["set_webhook"]
 
+    async def set_my_commands(token, commands, *, scope=None, language_code=None):
+        assert token == TOKEN
+        answers["set_my_commands_calls"].append({"commands": commands, "scope": scope})
+        return answers["set_my_commands"]
+
     async def send_message(*args, **kwargs):
         return {"ok": True}
 
     monkeypatch.setattr(telegram_api, "get_me", get_me)
+    monkeypatch.setattr(telegram_api, "set_my_commands", set_my_commands)
     monkeypatch.setattr(telegram_api, "delete_webhook", delete_webhook)
     monkeypatch.setattr(telegram_api, "set_webhook", set_webhook)
     monkeypatch.setattr(telegram_api, "send_message", send_message)
@@ -846,3 +854,146 @@ def test_main_without_token_returns_2(monkeypatch, restore_logging):
     monkeypatch.setattr(config, "BOT_TOKEN", None)
     monkeypatch.setattr(config, "LOG_TO_FILE", False)
     assert bot_module.main() == bot_module.EXIT_CONFIG
+
+
+# ---------------------------------------------------------------------------
+# getMe result for the worker, command menus, unwritable data directory
+# ---------------------------------------------------------------------------
+class InfoPool(FakePool):
+    """Records the bot_info attribute the bot sets before start()."""
+
+    bot_info = None
+
+    async def start(self):
+        self.events.append(("pool.bot_info", self.bot_info))
+        await super().start()
+
+
+def test_the_worker_pool_gets_the_bot_info_before_it_starts(events, telegram):
+    app, _, _ = make_app(events, pool=InfoPool(events))
+
+    async def scenario():
+        task = asyncio.create_task(app.run())
+        await wait_for(lambda: "getUpdates" in events)
+        app.request_stop()
+        return await task
+
+    assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    (info,) = [event[1] for event in events if isinstance(event, tuple)]
+    assert info == telegram["get_me"]["result"]
+    assert info["can_read_all_group_messages"] is False
+    assert app.dispatcher["bot_info"] is info
+
+
+def test_command_menus_are_registered_at_startup(events, telegram, caplog):
+    app, _, _ = make_app(events)
+
+    async def scenario():
+        task = asyncio.create_task(app.run())
+        await wait_for(lambda: len(telegram["set_my_commands_calls"]) == 2)
+        app.request_stop()
+        return await task
+
+    with caplog.at_level(logging.INFO, logger="src.bot"):
+        assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    private, groups = telegram["set_my_commands_calls"]
+    assert private["scope"] == {"type": "all_private_chats"}
+    assert [c["command"] for c in private["commands"]] == ["start", "help"]
+    assert groups["scope"] == {"type": "all_group_chats"}
+    assert [c["command"] for c in groups["commands"]] == ["scarica", "help"]
+    assert all(c["description"] for c in private["commands"] + groups["commands"])
+    assert "Bot commands registered" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["answer", "exception"])
+def test_command_menus_are_best_effort(events, telegram, monkeypatch, caplog, failure):
+    if failure == "answer":
+        telegram["set_my_commands"] = {
+            "ok": False,
+            "error_code": 400,
+            "description": f"Bad Request {TOKEN}",
+        }
+    else:
+
+        async def broken(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(telegram_api, "set_my_commands", broken)
+    app, _, _ = make_app(events)
+
+    async def scenario():
+        task = asyncio.create_task(app.run())
+        await wait_for(lambda: "getUpdates" in events)
+        await wait_for(lambda: app._commands_task.done())
+        app.request_stop()
+        return await task
+
+    with caplog.at_level(logging.WARNING, logger="src.bot"):
+        assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    assert "Could not register the bot commands" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_a_hung_command_registration_does_not_block_the_shutdown(events, monkeypatch):
+    monkeypatch.setattr(bot_module, "COMMANDS_STOP_SECONDS", 0.05)
+    cancelled = []
+
+    async def hung(*args, **kwargs):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(telegram_api, "set_my_commands", hung)
+    app, _, _ = make_app(events)
+
+    async def scenario():
+        task = asyncio.create_task(app.run())
+        await wait_for(lambda: "getUpdates" in events)
+        app.request_stop()
+        return await asyncio.wait_for(task, 10)
+
+    assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    assert cancelled == [True]
+    assert events[-len(SHUTDOWN_TAIL) :] == SHUTDOWN_TAIL
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write a read-only directory")
+@pytest.mark.parametrize("missing", [False, True])
+def test_an_unwritable_data_directory_is_one_error_line(
+    events, monkeypatch, tmp_path, caplog, missing
+):
+    data = tmp_path / "data"
+    data.mkdir()
+    path = data / "sub" / "requests.db" if missing else data / "requests.db"
+    monkeypatch.setenv("REQUESTS_DB", str(path))
+    data.chmod(0o555)
+    try:
+        app, _, _ = make_app(events)
+        with caplog.at_level(logging.DEBUG):
+            assert asyncio.run(app.run()) == bot_module.EXIT_FAILURE
+    finally:
+        data.chmod(0o755)
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1, [r.getMessage() for r in errors]
+    (error,) = errors
+    assert error.exc_info is None and "Traceback" not in caplog.text
+    message = error.getMessage()
+    assert "\n" not in message
+    assert message.startswith(f"Cannot open the database {path} (REQUESTS_DB): ")
+    assert "must be writable by uid 1000" in message
+    assert "SQLITE_JOURNAL_MODE=delete" in message
+    assert "pool.start" not in events and "get_me" not in events
+
+
+def test_a_locked_database_gets_no_permission_hint(events, monkeypatch, caplog):
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "init_db", locked)
+    app, _, _ = make_app(events)
+    with caplog.at_level(logging.ERROR, logger="src.bot"):
+        assert asyncio.run(app.run()) == bot_module.EXIT_FAILURE
+    assert "database is locked" in caplog.text
+    assert "uid 1000" not in caplog.text
