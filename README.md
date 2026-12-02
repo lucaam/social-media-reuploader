@@ -37,29 +37,44 @@ Documentazione completa: <https://lucaam.github.io/social-media-reuploader/>
 1. Il bot legge testo e didascalie dei messaggi (anche link "nascosti" nel
    testo, link senza `https://` e link seguiti da punteggiatura) e scarta i
    duplicati nello stesso messaggio.
-2. Per ogni link trova l'estrattore yt-dlp che lo gestisce. I link brevi di
-   condivisione (`fb.watch`, `v.redd.it`, `pin.it`, `/share/` di Facebook e
-   Instagram, `snapchat.com/t/`, shortener come `bit.ly`, ...) vengono risolti;
-   i link "incartati" (risultati di Google, link di Messenger, Instagram e
-   Threads, Outlook, ...) e i mirror per le anteprime (`fxtwitter.com`,
+2. Per ogni link trova l'estrattore yt-dlp che lo gestisce. I link di TikTok e
+   Instagram valgono anche senza `www.` o con `m.`. I link brevi di
+   condivisione (`vm.tiktok.com`, `vt.tiktok.com`, `tiktok.com/t/`,
+   `fb.watch`, `v.redd.it`, `pin.it`, `/share/` di Facebook e Instagram,
+   `snapchat.com/t/`, shortener come `bit.ly`, ...) vengono risolti, e uno che
+   non porta a nessun contenuto (scaduto o rimosso) viene rifiutato; i link
+   "incartati" (risultati di Google, link di Messenger, Instagram e Threads,
+   Outlook, ...) e i mirror per le anteprime (`fxtwitter.com`,
    `kkinstagram.com`, Nitter, ...) riportati al link originale; i link a
    Telegram vengono ignorati; profili, canali e playlist sono rifiutati (si
    accetta il link al singolo post) a meno di `ALLOW_COLLECTION_LINKS=true`.
 3. La richiesta entra nella coda (salvata nel database SQLite): il bot mette la
    reazione 👀 sul messaggio, estrae i metadati, scarica, converte se serve e
    invia il media in risposta al messaggio originale. Al termine la reazione
-   diventa 🏆 (fatto) o 🍌 (errore).
+   diventa 🏆 (fatto) o 🍌 (errore); con più link nello stesso messaggio, 🏆 se
+   almeno uno è stato inviato e 🍌 solo se nessuno. Se di un post arriva solo
+   una parte degli elementi, la didascalia lo dice ("Inviati N di M
+   elementi").
 4. I file piccoli e progressivi possono essere scaricati direttamente dai server
    di Telegram (`TELEGRAM_SERVER_FETCH`), senza passare dal bot.
 
 ### Chat private e gruppi
 
+Ogni link riceve una reazione, in qualsiasi chat: 👀 accettato (in lavorazione,
+oppure differito dal rate limit: la riceve subito), 😴 rifiutato per il rate
+limit o perché la chat ha troppi link in coda, 👌 già condiviso di recente (non
+viene ripubblicato), 🏆 inviato, 🍌 errore, 🤷 riavvio durante l'invio (non
+viene reinviato). Un link rifiutato non cambia la reazione se un altro link
+dello stesso messaggio è in coda, in lavorazione o inviato.
+
 | | Chat privata | Gruppo / supergruppo / canale |
 |---|---|---|
 | Link non supportato | risposta con l'elenco dei siti supportati (`UNSUPPORTED_LINK_REPLY=private`, default) | nessuna risposta (salvo `UNSUPPORTED_LINK_REPLY=always`) |
-| Link rifiutato (rate limit, troppi link in coda, duplicato) | messaggio con il motivo e quando riprovare (avvisi limitati da `NOTIFY_*_THROTTLE_SECONDS`) | nessun messaggio |
-| Errore (contenuto privato, rimosso, troppo lungo, live, ...) | messaggio con il motivo | solo la reazione 🍌 |
+| Link differito dal rate limit | 👀 e tra quanto verrà elaborato | solo 👀 |
+| Link rifiutato (rate limit, troppi link in coda, duplicato) | 😴 o 👌 e un messaggio con il motivo e quando riprovare (avvisi limitati da `NOTIFY_*_THROTTLE_SECONDS`: la reazione resta anche quando l'avviso viene saltato) | solo 😴 o 👌, nessun messaggio |
+| Errore (contenuto privato, rimosso, troppo lungo, live, troppi riavvii del bot durante il lavoro, ...) | 🍌 e un messaggio con il motivo | solo la reazione 🍌 |
 | Errore "troppo grande" (vedi [Limiti](#limiti)) | messaggio con il motivo e il link originale | uguale |
+| Richiesta annullata dalla GUI (o rimasta in coda a un riavvio con `WORKER_REHYDRATE_ON_START=false`) | reazione tolta e "Richiesta annullata dall'amministratore del bot." | reazione tolta |
 | Successo | media in risposta al messaggio, reazione 🏆 | uguale |
 
 Se Telegram rifiuta le reazioni (reazioni disattivate o limitate nella chat,
@@ -68,8 +83,16 @@ messaggio originale già cancellato), il bot risponde al link con "In lavorazion
 diventa la spiegazione dell'errore se la richiesta fallisce. Dopo un rifiuto il
 bot non riprova le reazioni in quella chat per `REACTION_DISABLE_SECONDS`.
 
+Se il bot si riavvia (o va in crash) mentre lavora a un link, la richiesta
+torna in coda dopo un'attesa e viene ripresa da sola, senza altre in parallelo:
+se è quel contenuto a far cadere il bot, consuma solo i propri tentativi
+(`WORKER_MAX_ATTEMPTS`), poi fallisce con 🍌.
+
 I testi per gli utenti sono in italiano. Se un messaggio viene modificato,
-vengono elaborati solo i link nuovi.
+vengono elaborati solo i link nuovi. Nei gruppi `/help@nomebot` risponde con le
+istruzioni per i gruppi e `/scarica` (o una menzione del bot) inviato in
+risposta a un messaggio con un link scarica quel link; in privato un messaggio
+senza link riceve un breve suggerimento.
 
 **Gruppi e privacy mode**: con le impostazioni predefinite di BotFather un bot
 non riceve i normali messaggi dei gruppi. Disattiva la privacy mode
@@ -102,17 +125,29 @@ gruppi esistenti) oppure rendi il bot amministratore del gruppo.
   `watch?v=ID` sono lo stesso video) nella stessa chat entro
   `DUPLICATE_WINDOW_SECONDS` (90 minuti) non viene ripubblicato.
 - I link rifiutati non consumano quota e non bloccano gli altri link della chat.
-  Dalla GUI si possono azzerare i limiti di una chat e rimettere in coda o
-  annullare le richieste, una alla volta o in blocco.
+  Non consumano quota nemmeno i fallimenti che l'utente non può evitare: il
+  sito chiede un account (`auth_required`), il bot si è riavviato
+  (`interrupted`, `interrupted_while_sending`), conversione o invio a Telegram
+  non riusciti (`conversion_failed`, `conversion_timeout`, `send_failed`),
+  download scaduto (`timeout`) o errore generico (`failed`). Contano i link
+  accettati e i fallimenti che dipendono dal link (non supportato, troppo
+  lungo o grande, diretta, nessun media, rimosso, bloccato). Dalla GUI si
+  possono azzerare i limiti di una chat e rimettere in coda o annullare le
+  richieste, una alla volta o in blocco.
 - Contenuti che richiedono il login funzionano solo con un file di cookie
   (`YTDLP_COOKIES_PATH`, vedi [Deploy](docs/deploy.md#cookie-per-i-siti-con-login)).
   Instagram scarica i post pubblici anche senza, ma non quelli visibili solo da
-  loggati; **TikTok** da molti IP di server rifiuta ogni accesso anonimo
-  ("TikTok is requiring login"), quindi di fatto serve il file. Esporta il
-  `cookies.txt` (formato Netscape) da un browser loggato con un account
-  secondario: i cookie danno accesso all'account e i siti possono limitare gli
-  account usati da script. Senza cookie il bot risponde che il contenuto
-  richiede l'accesso e lo segnala nei log una volta per sito.
+  loggati; **Reddit** e **TikTok** (e spesso Facebook) da molti IP di server
+  rifiutano i download anonimi ("TikTok is requiring login"). Per TikTok e
+  Instagram, quando yt-dlp senza cookie non riesce, il bot prova da solo le
+  pagine pubbliche del sito (vedi
+  [Fallback senza cookie](#fallback-senza-cookie-tiktok-e-instagram));
+  per gli altri siti serve il file. Esporta il `cookies.txt` (formato
+  Netscape) da un browser loggato con un account secondario: i cookie danno
+  accesso all'account e i siti possono limitare gli account usati da script.
+  Senza cookie, quando il sito chiede l'accesso, il bot risponde che quel sito
+  richiede un account e che il bot non ne ha uno configurato, e lo segnala nei
+  log una volta per sito.
 
 ## Avvio rapido
 
@@ -174,6 +209,13 @@ provenienza ([come verificarli](docs/ghcr.md)). L'immagine riceve la versione
 in fase di build (`SMR_VERSION`): compare nei log di avvio e in `/health`
 con `HEALTH_DEBUG=true`; un'immagine costruita in locale riporta
 `0.0.0-dev`. Dettagli in [RELEASE.md](RELEASE.md).
+
+Ogni richiesta registra la versione che l'ha ricevuta e quella che l'ha
+elaborata (l'ultimo tentativo), e anche la riga di log di una richiesta fallita
+riporta la versione: nella console gli errori delle versioni precedenti sono
+segnalati a parte, perché una versione più recente può supportare quel
+contenuto (conviene riprovare). Le richieste registrate prima di questa
+funzione non hanno versione.
 
 ## Configurazione
 
@@ -240,7 +282,9 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 
 Quando yt-dlp senza cookie non riesce (muro di login, nessun media) il bot prova da solo le pagine pubbliche del
 sito: per TikTok l'API del player, per Instagram la pagina del post e poi la pagina embed. Il fallback non invia mai
-cookie e non salva gli URL firmati dei media.
+cookie e non salva gli URL firmati dei media. Gli slideshow di TikTok passano sempre dal fallback (yt-dlp non li
+scarica). Il dettaglio di una richiesta nella console dice chi l'ha servita ("Servita da") e la metrica
+`telegram_downloader_fallback_attempts_total` conta i tentativi per piattaforma, metodo ed esito.
 
 | Variabile | Default | Descrizione |
 |---|---|---|
@@ -281,11 +325,11 @@ cookie e non salva gli URL firmati dei media.
 | `DUPLICATE_WINDOW_SECONDS` | `5400` (90 min) | Lo stesso link (normalizzato) nella stessa chat entro questa finestra è un duplicato. |
 | `NOTIFY_RATE_THROTTLE_SECONDS` | `60` | Intervallo minimo tra due avvisi di rate limit alla stessa chat. |
 | `NOTIFY_DUPLICATE_THROTTLE_SECONDS` | `600` | Intervallo minimo tra due avvisi di duplicato alla stessa chat. |
-| `WORKER_REHYDRATE_ON_START` | `true` | All'avvio riprende le richieste rimaste in coda; con `false` le segna come `aborted`. |
-| `WORKER_POLL_SECONDS` | `2` | Ogni quanto il worker controlla la coda nel database, ad esempio per le richieste rimesse in coda dalla GUI (min 0.2). Nome legacy: `WORKER_PERIODIC_REHYDRATE_SECONDS`. |
+| `WORKER_REHYDRATE_ON_START` | `true` | All'avvio riprende le richieste rimaste in coda; con `false` le segna come `aborted` (il bot toglie la loro reazione e lo dice nelle chat private). |
+| `WORKER_POLL_SECONDS` | `2` | Ogni quanto il worker controlla la coda nel database, ad esempio per le richieste rimesse in coda o annullate dalla GUI (min 0.2). Nome legacy: `WORKER_PERIODIC_REHYDRATE_SECONDS`. |
 | `WORKER_HEARTBEAT_SECONDS` | `5` | Ogni quanto il worker pubblica il proprio stato per la GUI. |
-| `WORKER_SHUTDOWN_TIMEOUT` | `30` | Secondi concessi alle richieste in corso allo spegnimento prima di annullarle (il chart usa il grace period del pod meno 15 secondi). Docker deve concedere al container almeno questo valore più 45 secondi prima di ucciderlo (`stop_grace_period: 75s` in `docker-compose.yml`, `--stop-timeout` con `docker run`). |
-| `WORKER_MAX_ATTEMPTS` | `3` | Tentativi massimi di una richiesta: ogni presa in carico da parte del worker conta come un tentativo, anche se viene interrotta da uno spegnimento. Arrivati a questo numero gli errori temporanei non vengono più ritentati e una richiesta interrotta da un crash viene segnata come fallita all'avvio successivo. "Rimetti in coda" dalla GUI azzera il conteggio. |
+| `WORKER_SHUTDOWN_TIMEOUT` | `30` | Secondi concessi alle richieste in corso allo spegnimento prima di annullarle (il chart usa il grace period del pod meno 45 secondi). Docker deve concedere al container almeno questo valore più 45 secondi prima di ucciderlo (`stop_grace_period: 75s` in `docker-compose.yml`, `--stop-timeout` con `docker run`). |
+| `WORKER_MAX_ATTEMPTS` | `3` | Tentativi massimi di una richiesta: ogni presa in carico da parte del worker conta come un tentativo, anche se viene interrotta da uno spegnimento. Arrivati a questo numero gli errori temporanei non vengono più ritentati e una richiesta interrotta da un crash viene segnata come fallita all'avvio successivo (🍌 e, in privato, un messaggio). Prima di allora una richiesta interrotta torna in coda dopo il backoff di `WORKER_RETRY_BACKOFF_SECONDS` e viene ripresa da sola, senza altre in parallelo. "Rimetti in coda" dalla GUI azzera il conteggio. |
 | `WORKER_RETRY_BACKOFF_SECONDS` | `30` | Base del backoff esponenziale per gli errori temporanei (30, 60, 120 s, ... fino a 15 minuti, mai meno del `retry_after` di Telegram). |
 
 #### Database e retention

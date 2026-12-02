@@ -8,13 +8,26 @@ The ``requests`` table IS the queue (there is no in-memory copy of it):
   limiter (``rate_limited`` / pending cap) or accepted (``queued``, with
   ``not_before`` when deferred) — and stores one row for it. Refusals never
   consume quota and never block the chat for other links.
+* Every link gets a visible sign on its message, in every chat type: the
+  claim sets 👀 (then 🏆/🍌), a link deferred by the rate limits gets 👀 at
+  once, refusals get 😴 (rate limit, too many links pending) or 👌 (already
+  shared). Text notices stay private-only and throttled.
 * The dispatcher claims due rows atomically (``db.claim_next_request``) up to
   ``WORKERS`` at a time. It wakes on :meth:`WorkerPool.wake`, when a job ends,
   when a deferred row becomes due and every ``WORKER_POLL_SECONDS``, so rows
   requeued by another process (the admin GUI) are picked up too.
 * Each claimed row is processed by :mod:`src.pipeline`.
+* Requests that end outside the pipeline get their feedback too: a restart
+  (or a crashed job) that gives up on a request (🍌, plus a reply in private
+  chats), requests cancelled from the GUI (another process: the dispatcher
+  tails the event log) or aborted at start (the reaction goes, private chats
+  are told).
+* Requests that were running when the last process died are requeued with a
+  backoff and run on their own (*suspects*), so a request that crashes the
+  bot (e.g. a conversion killed for its memory) only burns its own attempts.
 * A heartbeat task publishes the pool status (``db.set_worker_status``) for
-  the GUI; a maintenance task prunes old history daily and removes stale work
+  the GUI, with the bot's own settings and configuration warnings (``bot``);
+  a maintenance task prunes old history daily and removes stale work
   directories from ``TMP_DIR``.
 * A job outcome the database refused (``pipeline.Settlement``) and the row of
   a job that crashed are settled in the background, so no row stays
@@ -39,8 +52,8 @@ import shutil
 import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Collection, Coroutine, Mapping
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Collection, Coroutine, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
@@ -81,6 +94,10 @@ WAKE_DELAY_EPSILON = 0.05
 # doubling up to the maximum, and once more when the pool stops.
 SETTLE_RETRY_SECONDS = 5.0
 SETTLE_MAX_RETRY_SECONDS = 120.0
+# Reactions set when a link is submitted (accepted links processed at once
+# get pipeline.REACTION_WORKING from the claim instead).
+REACTION_LIMITED = "😴"  # refused: rate limit or too many links pending
+REACTION_DUPLICATE = "👌"  # refused: the same link was shared recently
 
 _DEFAULTS: dict[str, Any] = {
     "WORKERS": 2,
@@ -147,6 +164,8 @@ class SubmitResult:
     delay_seconds: float = 0.0
     # RATE_LIMITED/DEFERRED: the (count, seconds) limit responsible (additive).
     window: tuple[int, int] | None = None
+    # The site of the link (providers.site_of); None when no provider matched.
+    site: str | None = None
 
     @property
     def accepted(self) -> bool:
@@ -163,6 +182,82 @@ class _ChatLock:
 class _Job:
     state: pipeline.JobState
     task: asyncio.Task[pipeline.JobResult]
+    site: str | None = None
+    suspect: bool = False  # it may have crashed the last process: runs alone
+
+
+# Submit results that put a reaction on the link's message at once.
+_SUBMIT_REACTIONS: Mapping[SubmitStatus, str] = {
+    SubmitStatus.DEFERRED: pipeline.REACTION_WORKING,
+    SubmitStatus.RATE_LIMITED: REACTION_LIMITED,
+    SubmitStatus.PENDING_CAP: REACTION_LIMITED,
+    SubmitStatus.DUPLICATE: REACTION_DUPLICATE,
+}
+# A request of the same message in one of these statuses shows the bot's
+# reaction already (👀 of a claim, 🏆).
+_SHOWING_STATUSES = frozenset({db.Status.PROCESSING, db.Status.SENDING, db.Status.DONE})
+
+
+def _reaction_taken(
+    request_id: int, siblings: Iterable[Mapping[str, Any]], now_iso: str
+) -> bool:
+    """Another request of the message owns its (single) bot reaction.
+
+    One that shows 👀/🏆 already, a queued one that is due (its claim sets
+    👀 in a moment) or an earlier deferred one (it set 👀 when it was
+    submitted). Refusals, failures, cancellations and aborts do not: the
+    newest sign wins.
+    """
+    for sibling in siblings:
+        status = sibling.get("status")
+        if status in _SHOWING_STATUSES:
+            return True
+        if status == db.Status.QUEUED:
+            not_before = sibling.get("not_before")
+            if not not_before or not_before <= now_iso:
+                return True
+            if int(sibling["id"]) < request_id:
+                return True
+    return False
+
+
+def _final_reaction(
+    siblings: Iterable[Mapping[str, Any]], own: str | None
+) -> tuple[bool, str | None]:
+    """``(change, emoji)``: how a request that ended outside the pipeline
+    leaves the reaction of its message.
+
+    ``change`` is False while another request of the message is active (the
+    last one to finish decides). Otherwise 🏆 when another request was
+    delivered, else ``own`` (🍌 for a failure, None = no reaction), or 🍌
+    when ``own`` is None and another request failed. Refusals,
+    cancellations and aborts do not count.
+    """
+    statuses = {sibling.get("status") for sibling in siblings}
+    if statuses & set(db.ACTIVE_STATUSES):
+        return False, None
+    if db.Status.DONE in statuses:
+        return True, pipeline.REACTION_DONE
+    if own is None and db.Status.FAILED in statuses:
+        return True, pipeline.REACTION_FAILED
+    return True, own
+
+
+def bot_config_report() -> dict[str, Any]:
+    """This process's settings and configuration warnings.
+
+    ``{"settings": config.summary(), "warnings": [...]}`` with the warnings
+    of config.validate() then providers.config_problems(), without repeats.
+    Published in the heartbeat (``bot``): the GUI shows the bot's values,
+    not those of its own environment.
+    """
+    try:
+        settings = dict(config.summary())
+        problems = [*config.validate(), *providers.config_problems()]
+    except Exception:  # a report must never stop the bot
+        logger.exception("Cannot collect the configuration report")
+        return {"settings": {}, "warnings": []}
+    return {"settings": settings, "warnings": list(dict.fromkeys(map(str, problems)))}
 
 
 def sweep_workdirs(root: str, *, keep: Collection[str], older_than: float) -> int:
@@ -249,11 +344,23 @@ class WorkerPool:
         # heartbeat; the bot sets it (``python -m src.main`` forces webhook
         # whatever MODE says). None: derived from the configuration.
         self.mode = mode
+        # The bot's getMe result (the bot sets it before start()): its
+        # username and privacy mode are published in the heartbeat.
+        self.bot_info: dict[str, Any] | None = None
         self.limiter = RateLimiter()
         self._chat_locks: dict[int, _ChatLock] = {}
         self._jobs: dict[int, _Job] = {}
+        # Requeued at start: one of them may have crashed the last process,
+        # so each runs alone (see _fill_slots) until its job finishes.
+        self._suspects: set[int] = set()
+        # Event-log id up to which cancellations/aborts were settled.
+        self._event_cursor: int | None = None
+        # The settings/warnings part of the heartbeat's "bot" (computed once).
+        self._config_report: dict[str, Any] | None = None
         # Outcomes still to be written, by request id (see _settle_loop).
         self._unsettled: dict[int, pipeline.Settlement] = {}
+        # Of those, the rows of crashed jobs (their feedback follows the write).
+        self._crash_settlements: set[int] = set()
         self._settler: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._timers: set[asyncio.TimerHandle] = set()
@@ -307,31 +414,51 @@ class WorkerPool:
             raise
         if self._closing:
             return  # stop() was called while starting: start nothing
+        if self._config_report is None:
+            self._config_report = bot_config_report()
         self._dispatcher = self._spawn(self._dispatch_loop(), "worker-dispatcher")
         self._heartbeat = self._spawn(self._heartbeat_loop(), "worker-heartbeat")
         self._maintenance = self._spawn(self._maintenance_loop(), "worker-maintenance")
         logger.info(
-            "Worker pool started: %d slot(s), poll every %.1fs, mode %s",
+            "Worker pool started: %d slot(s), poll every %.1fs, mode %s, version %s",
             self.workers,
             _float_setting("WORKER_POLL_SECONDS"),
             self.mode or _effective_mode(),
+            __version__,
         )
 
     async def _prepare_start(self) -> None:
         await db.aio(db.init_db)
+        # Cancellations and aborts from here on are settled by the dispatcher
+        # (see _settle_unprocessed), including the queued rows the recovery
+        # below aborts: so none is missed between the two.
+        self._event_cursor = await db.aio(db.latest_event_id)
         # Rows the last process was working on carry its 👀 reaction.
         interrupted = await db.aio(
             db.list_requests,
             db.MAX_PAGE_SIZE,
             status=(db.Status.PROCESSING, db.Status.SENDING),
         )
-        counts = await db.aio(
+        recovery = await db.aio(
             db.recover_interrupted,
             rehydrate=bool(_setting("WORKER_REHYDRATE_ON_START")),
             max_attempts=int(_setting("WORKER_MAX_ATTEMPTS")),
+            retry_delay=pipeline.retry_delay,
         )
-        if any(counts.values()):
-            logger.info("Recovered requests interrupted by the last run: %s", counts)
+        if any(recovery.values()):
+            logger.info("Recovered requests interrupted by the last run: %s", recovery)
+        self._suspects = set(recovery.requeued_ids)
+        if self._suspects:
+            logger.info(
+                "Requests running when the last process stopped, retried one at a"
+                " time: %s",
+                sorted(self._suspects),
+            )
+            for request_id in self._suspects:  # due after their backoff
+                row = await db.aio(db.get_request, request_id)
+                if row is not None and row.get("not_before"):
+                    with contextlib.suppress(ValueError):
+                        self._wake_at(db.ts_from_iso(row["not_before"]))
         await self._clear_stale_reactions(interrupted)
         root = str(pipeline.setting("TMP_DIR"))
         try:
@@ -344,11 +471,8 @@ class WorkerPool:
     async def _clear_stale_reactions(self, rows: list[dict[str, Any]]) -> None:
         """Settle the feedback of interrupted rows the recovery closed for good.
 
-        Failed or aborted: their 👀 is removed (nothing would replace it). An
-        upload interrupted by a crash is never resent (the post may exist),
-        but its user gets the same 🤷 (plus, in private chats, how to get the
-        media anyway) as after a graceful stop. Requeued rows keep the 👀;
-        they are processed again.
+        See :meth:`_ended_feedback`. Requeued rows keep the 👀: they are
+        processed again.
         """
         for row in rows:
             current = await db.aio(db.get_request, int(row["id"]))
@@ -357,16 +481,33 @@ class WorkerPool:
             chat_id, message_id = current["chat_id"], current["original_message_id"]
             if not (isinstance(chat_id, int) and isinstance(message_id, int)):
                 continue
-            if current.get("error_code") == "interrupted_while_sending":
-                self._spawn(
-                    self._notify_interrupted_upload(current), f"shrug-{chat_id}"
-                )
-            else:
-                self._spawn(
-                    self._clear_reaction(chat_id, message_id), f"unreact-{chat_id}"
-                )
+            self._spawn(self._ended_feedback(current), f"settle-{chat_id}")
 
-    async def _notify_interrupted_upload(self, row: dict[str, Any]) -> None:
+    async def _ended_feedback(self, row: Mapping[str, Any]) -> None:
+        """Feedback of a request that ended outside the pipeline.
+
+        * An upload interrupted by a crash is never resent (the post may
+          exist), but its user gets the same 🤷 (plus, in private chats, how
+          to get the media anyway) as after a graceful stop.
+        * A restart (or a crashed job) that gave up (``interrupted``): a
+          failure like any other, 🍌 plus the explanation in private chats or
+          when the 🍌 is refused.
+        * Cancelled or aborted: see :meth:`_notify_unprocessed`.
+        * Anything else: the 👀 is removed (nothing would replace it).
+        """
+        status, code = row.get("status"), row.get("error_code")
+        if status == db.Status.FAILED and code == "interrupted_while_sending":
+            await self._notify_interrupted_upload(row)
+        elif status == db.Status.FAILED and code == "interrupted":
+            await self._notify_interrupted(row)
+        elif status in db.UNPROCESSED_END_STATUSES:
+            await self._notify_unprocessed([row])
+        else:
+            chat_id, message_id = row.get("chat_id"), row.get("original_message_id")
+            if isinstance(chat_id, int) and isinstance(message_id, int):
+                await self._clear_reaction(chat_id, message_id)
+
+    async def _notify_interrupted_upload(self, row: Mapping[str, Any]) -> None:
         try:
             request = pipeline.Request.from_row(row)
         except ValueError:
@@ -375,6 +516,75 @@ class WorkerPool:
         reacted = await feedback.finish(pipeline.REACTION_UNKNOWN)
         if request.is_private or not reacted:
             await feedback.reply(messages.INTERRUPTED_WHILE_SENDING)
+
+    async def _siblings(self, request: pipeline.Request) -> list[dict[str, Any]] | None:
+        """The other requests of the request's message; None if unreadable."""
+        try:
+            return await db.aio(
+                db.message_siblings,
+                request.chat_id,
+                request.original_message_id,
+                exclude=request.id,
+            )
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Request %s: cannot read the other links of its message: %s",
+                request.id,
+                exc,
+            )
+            return None
+
+    async def _end_reaction(
+        self, feedback: pipeline.Feedback, emoji: str | None
+    ) -> bool:
+        """Set the final reaction (None: remove it). When the chat refuses
+        the emoji, our 👀 goes anyway so the message does not look in
+        progress forever. True when the wanted reaction is on the message."""
+        if await feedback.react(emoji):
+            return True
+        if emoji is not None:
+            await feedback.react(None)
+        return False
+
+    async def _notify_interrupted(self, row: Mapping[str, Any]) -> None:
+        """🍌 (or 🏆 when another link of the message was delivered) and,
+        in private chats or without the reaction, why it failed."""
+        try:
+            request = pipeline.Request.from_row(row)
+        except ValueError:
+            return
+        siblings = await self._siblings(request)
+        change, emoji = _final_reaction(siblings or [], pipeline.REACTION_FAILED)
+        feedback = pipeline.Feedback(self.token, request)
+        reacted = True
+        if siblings is not None and change and request.original_message_id:
+            reacted = await self._end_reaction(feedback, emoji)
+        if request.is_private or not reacted:
+            await feedback.reply(messages.failure("interrupted"))
+
+    async def _notify_unprocessed(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        """Requests that left the queue unprocessed (cancelled by an admin,
+        aborted at start): their reaction goes (🏆/🍌 instead when another
+        link of the message was processed; untouched while one is still
+        active) and private chats are told, once per message."""
+        told: set[tuple[int, int]] = set()
+        for row in rows:
+            try:
+                request = pipeline.Request.from_row(row)
+            except ValueError:
+                continue
+            message_id = request.original_message_id
+            if message_id is None:
+                continue
+            feedback = pipeline.Feedback(self.token, request)
+            siblings = await self._siblings(request)
+            change, emoji = _final_reaction(siblings or [], None)
+            if siblings is not None and change:
+                await self._end_reaction(feedback, emoji)
+            key = (request.chat_id, message_id)
+            if request.is_private and key not in told:
+                told.add(key)
+                await feedback.reply(messages.failure("cancelled"))
 
     async def _clear_reaction(self, chat_id: int, message_id: int) -> None:
         result = await telegram_api.set_message_reaction(
@@ -565,8 +775,10 @@ class WorkerPool:
         already has it (otherwise it is looked up). ``edited_message_date``:
         for an edited message, the epoch date of the original message; edits
         of messages older than the duplicate window are ignored (their rows
-        may have been pruned). Private chats get a short Italian notice for
-        refusals and deferrals (throttled); groups and channels never do.
+        may have been pruned). Deferred and refused links get a reaction in
+        every chat type (👀, 😴, 👌; see :data:`_SUBMIT_REACTIONS`); private
+        chats also get a short Italian notice (throttled), groups and channels
+        never do.
         """
         result = await self._submit(
             chat_id,
@@ -578,7 +790,7 @@ class WorkerPool:
             provider=provider,
             edited_message_date=edited_message_date,
         )
-        metrics.record_submit(result.status)
+        metrics.record_submit(result.status, site=result.site)
         logger.info(
             "Link from chat %s (message %s): %s%s",
             chat_id,
@@ -605,13 +817,14 @@ class WorkerPool:
         match = provider or await providers.match_provider_async(url)
         if match is None:
             return SubmitResult(SubmitStatus.UNSUPPORTED)
+        site = match.site or providers.site_of(match.key, match.url)
         window = _float_setting("DUPLICATE_WINDOW_SECONDS")
         if self._stale_edit(edited_message_date, window):
-            return SubmitResult(SubmitStatus.IGNORED)
+            return SubmitResult(SubmitStatus.IGNORED, site=site)
         fields: dict[str, Any] = {
             "normalized_url": match.normalized_url,
             "provider": match.key,
-            "site": match.site or providers.site_of(match.key, match.url),
+            "site": site,
             "chat_type": chat_type,
             "user_id": user_id,
             "description": (description or "").strip() or None,
@@ -626,7 +839,9 @@ class WorkerPool:
                 match.normalized_url,
             )
             if existing is not None:
-                return SubmitResult(SubmitStatus.IGNORED, int(existing["id"]))
+                return SubmitResult(
+                    SubmitStatus.IGNORED, int(existing["id"]), site=site
+                )
             earlier = None
             if window > 0:
                 earlier = await db.aio(
@@ -642,6 +857,7 @@ class WorkerPool:
                 result = await self._apply_decision(
                     chat_id, match, decision, now, fields
                 )
+        result = replace(result, site=site)
         self._after_submit(result, chat_id, chat_type, original_message_id, earlier)
         return result
 
@@ -734,7 +950,17 @@ class WorkerPool:
             self.wake()
         elif status is SubmitStatus.DEFERRED:
             self._wake_at(time.time() + result.delay_seconds)
-        if not _is_private(chat_type, chat_id) or self._closing:
+        if self._closing:
+            return
+        emoji = _SUBMIT_REACTIONS.get(status)
+        if emoji is not None and message_id is not None and result.request_id:
+            # Every chat type, even when the text notice below is throttled
+            # (or, in groups, never sent): the user sees the link was read.
+            self._spawn(
+                self._react_at_submit(chat_id, message_id, result.request_id, emoji),
+                f"react-{chat_id}",
+            )
+        if not _is_private(chat_type, chat_id):
             return
         if status is SubmitStatus.DEFERRED:
             if self._first_deferral_of(chat_id, message_id):
@@ -761,6 +987,33 @@ class WorkerPool:
                 messages.duplicate(in_progress=in_progress),
                 reply_to,
                 kind="duplicate",
+            )
+
+    async def _react_at_submit(
+        self, chat_id: int, message_id: int, request_id: int, emoji: str
+    ) -> None:
+        """React to a deferred or refused link (👀, 😴, 👌), unless another
+        link of the same message owns the bot's single reaction."""
+        try:
+            siblings = await db.aio(
+                db.message_siblings, chat_id, message_id, exclude=request_id
+            )
+        except sqlite3.Error as exc:
+            logger.warning("Request %s: cannot check its message: %s", request_id, exc)
+            return
+        if _reaction_taken(request_id, siblings, db.now_iso()):
+            return
+        result = await telegram_api.set_message_reaction(
+            self.token, chat_id, message_id, emoji
+        )
+        if not result.get("ok"):
+            # Best effort, like the pipeline's reactions (telegram_api logs
+            # when it stops trying them in a chat).
+            logger.debug(
+                "Cannot react to message %s of chat %s: %s",
+                message_id,
+                chat_id,
+                telegram_api.redact(result.get("description"), self.token),
             )
 
     def _first_deferral_of(self, chat_id: int, message_id: int | None) -> bool:
@@ -843,13 +1096,31 @@ class WorkerPool:
                 logger.exception("Dispatcher error; retrying")
             if self._closing:
                 break
+            try:
+                await self._settle_unprocessed()
+            except sqlite3.Error:
+                logger.warning("Cannot read the event log; retrying", exc_info=True)
+            except Exception:  # task boundary: keep dispatching
+                logger.exception("Event log error; retrying")
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(_float_setting("WORKER_POLL_SECONDS")):
                     await event.wait()
 
     async def _fill_slots(self) -> None:
+        """Claim due rows up to ``workers`` jobs.
+
+        A suspect (see :attr:`_suspects`) is claimed only when no job runs,
+        and while it runs nothing else is claimed: if it crashes the process
+        again, it is the only request that loses an attempt.
+        """
         while not self._closing and len(self._jobs) < self.workers:
-            row = await db.aio(db.claim_next_request)
+            if any(job.suspect for job in self._jobs.values()):
+                return
+            row = None
+            if self._suspects and not self._jobs:
+                row = await db.aio(db.claim_next_request, only=tuple(self._suspects))
+            if row is None:
+                row = await db.aio(db.claim_next_request, exclude=tuple(self._suspects))
             if row is None:
                 return
             if self._closing:
@@ -862,11 +1133,47 @@ class WorkerPool:
 
     def _start_job(self, row: Mapping[str, Any]) -> None:
         state = pipeline.JobState.from_row(row)
+        suspect = state.request_id in self._suspects
+        if suspect:
+            logger.info(
+                "Request %s was running when the last process stopped: retrying"
+                " it alone",
+                state.request_id,
+            )
         task = asyncio.get_running_loop().create_task(
             self._run_job(row, state), name=f"request-{state.request_id}"
         )
-        self._jobs[state.request_id] = _Job(state, task)
+        self._jobs[state.request_id] = _Job(
+            state, task, site=row.get("site"), suspect=suspect
+        )
         task.add_done_callback(lambda done: self._job_finished(state, done))
+
+    async def _settle_unprocessed(self) -> None:
+        """Settle the feedback of requests that left the queue unprocessed.
+
+        Cancellations are written by the GUI (another process) and aborts by
+        the recovery at start: the event log after :attr:`_event_cursor`
+        says which. Their feedback is sent in the background.
+        """
+        if self._event_cursor is None:
+            return
+        cursor, rows = await db.aio(db.unprocessed_endings_after, self._event_cursor)
+        self._event_cursor = cursor
+        # A row may have been requeued since: then it is not over.
+        ended = [
+            row for row in rows if row.get("status") in db.UNPROCESSED_END_STATUSES
+        ]
+        for row in ended:
+            self._suspects.discard(int(row["id"]))  # it will not run
+        ended = [
+            row for row in ended if isinstance(row.get("original_message_id"), int)
+        ]
+        if ended and not self._closing:
+            logger.info(
+                "Requests that left the queue unprocessed: %s",
+                [row["id"] for row in ended],
+            )
+            self._spawn(self._notify_unprocessed(ended), "unprocessed-feedback")
 
     async def _run_job(
         self, row: Mapping[str, Any], state: pipeline.JobState
@@ -884,6 +1191,7 @@ class WorkerPool:
             method=result.method,
             sent=result.sent,
             bytes_sent=result.bytes_sent,
+            site=row.get("site"),
         )
         return result
 
@@ -893,21 +1201,29 @@ class WorkerPool:
         job = self._jobs.get(state.request_id)
         if job is not None and job.task is task:
             del self._jobs[state.request_id]
+        site = job.site if job is not None else None
+        self._suspects.discard(state.request_id)  # whatever the outcome
         self.wake()
         elapsed = time.monotonic() - state.started_monotonic
         if task.cancelled():
-            metrics.record_job("interrupted", elapsed)
+            metrics.record_job("interrupted", elapsed, site=site)
             return
         exc = task.exception()
         if exc is not None:
-            metrics.record_job("crashed", elapsed)
-            logger.error("Request %s: job crashed", state.request_id, exc_info=exc)
+            metrics.record_job("crashed", elapsed, site=site)
+            logger.error(
+                "Request %s: job crashed (version %s)",
+                state.request_id,
+                __version__,
+                exc_info=exc,
+            )
             # Its row is still processing/sending: settle it as a restart would.
             recover = functools.partial(
                 recover_crashed,
                 state.request_id,
                 max_attempts=int(_setting("WORKER_MAX_ATTEMPTS")),
             )
+            self._crash_settlements.add(state.request_id)
             self._settle_later(
                 pipeline.Settlement(state.request_id, "interrupted", recover)
             )
@@ -964,7 +1280,19 @@ class WorkerPool:
                 settlement.outcome,
                 "" if recorded else " (the row was no longer active)",
             )
+            if request_id in self._crash_settlements:
+                self._crash_settlements.discard(request_id)
+                if recorded and not self._closing:
+                    self._spawn(self._crash_feedback(request_id), f"crash-{request_id}")
             self.wake()
+
+    async def _crash_feedback(self, request_id: int) -> None:
+        """The row of a crashed job was settled: when that ended the request
+        (attempts used up, or an upload that may have happened), its user
+        is told like after a restart; a retry keeps its 👀."""
+        row = await db.aio(db.get_request, request_id)
+        if row is not None and row["status"] == db.Status.FAILED:
+            await self._ended_feedback(row)
 
     # ------------------------------------------------------------------
     # Heartbeat
@@ -993,6 +1321,31 @@ class WorkerPool:
             "max_attempts": int(_setting("WORKER_MAX_ATTEMPTS")),
             "poll_seconds": _float_setting("WORKER_POLL_SECONDS"),
             "heartbeat_seconds": _float_setting("WORKER_HEARTBEAT_SECONDS"),
+            "suspects": sorted(self._suspects),
+            "bot": self.bot_status(),
+        }
+
+    def bot_status(self) -> dict[str, Any]:
+        """The heartbeat's ``bot`` object (read by the GUI).
+
+        ``{"username": str | None, "can_read_all_group_messages": bool | None
+        (None = unknown), "settings": config.summary(), "warnings": [str]}``:
+        the identity comes from :attr:`bot_info` (getMe), the settings and
+        warnings (config.validate() + providers.config_problems()) are the
+        bot process's own, computed once at start.
+        """
+        if self._config_report is None:
+            self._config_report = bot_config_report()
+        info = self.bot_info if isinstance(self.bot_info, Mapping) else {}
+        username = info.get("username")
+        can_read = info.get("can_read_all_group_messages")
+        return {
+            "username": username if isinstance(username, str) and username else None,
+            "can_read_all_group_messages": (
+                can_read if isinstance(can_read, bool) else None
+            ),
+            "settings": dict(self._config_report["settings"]),
+            "warnings": list(self._config_report["warnings"]),
         }
 
     async def _publish_status(self, *, state: str | None = None) -> None:

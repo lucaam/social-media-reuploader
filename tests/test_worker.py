@@ -315,6 +315,11 @@ SETTINGS = {
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    return make_env(tmp_path, monkeypatch)
+
+
+def make_env(tmp_path, monkeypatch):
+    """The fakes and settings of these tests (also used by other modules)."""
     monkeypatch.setenv("REQUESTS_DB", str(tmp_path / "requests.db"))
     db.init_db()
     work = tmp_path / "work"
@@ -420,8 +425,17 @@ async def started_pool(workers=2):
 
 
 def metric(name, **labels):
-    sample = REGISTRY.get_sample_value(f"telegram_downloader_{name}", labels or None)
-    return sample or 0.0
+    """Sum of the ``name`` samples whose labels include ``labels`` (so a
+    counter with a ``site`` label is summed over every site unless the test
+    names one)."""
+    full = f"telegram_downloader_{name}"
+    return sum(
+        sample.value
+        for family in REGISTRY.collect()
+        for sample in family.samples
+        if sample.name == full
+        and all(sample.labels.get(key) == value for key, value in labels.items())
+    )
 
 
 def workdirs(env):
@@ -1753,7 +1767,7 @@ def test_edits_of_old_messages_are_ignored(env):
         return stale, fresh
 
     stale, fresh = run(scenario())
-    assert stale == worker.SubmitResult(SubmitStatus.IGNORED)
+    assert (stale.status, stale.request_id) == (SubmitStatus.IGNORED, None)
     assert fresh.status == SubmitStatus.QUEUED
 
 
@@ -1884,7 +1898,7 @@ def test_duplicate_of_a_waiting_link_and_notice_throttling(env):
     assert kwargs["reply_to_message_id"] in (8, 9)
 
 
-def test_duplicates_in_groups_are_silent(env):
+def test_duplicates_in_groups_get_only_a_quiet_reaction(env):
     async def scenario():
         pool = worker.WorkerPool(TOKEN)
         kwargs = {"chat_type": "supergroup", "provider": match()}
@@ -1894,7 +1908,10 @@ def test_duplicates_in_groups_are_silent(env):
         return result
 
     assert run(scenario()).status == SubmitStatus.DUPLICATE
-    assert env.tg.calls == []
+    # exactly one reaction, on the duplicate, and no text
+    assert [(c[0], c[1], c[2]) for c in env.tg.calls] == [
+        ("set_message_reaction", -100, (2, worker.REACTION_DUPLICATE))
+    ]
 
 
 def test_same_link_outside_the_window_or_after_a_failure_is_accepted(env):
@@ -2246,7 +2263,8 @@ def test_heartbeat_publishes_the_mode_the_bot_runs_in(env):
     assert pool.status_payload()["mode"] == "polling"
 
 
-def test_start_recovers_interrupted_requests(env):
+def test_start_recovers_interrupted_requests(env, monkeypatch):
+    monkeypatch.setattr(config, "WORKER_RETRY_BACKOFF_SECONDS", 0.2)
     interrupted = new_request(chat_id=42, message_id=1)
     claim(interrupted)  # 'processing' when the previous process died
     uploading = new_request(chat_id=43, message_id=1)
@@ -2259,6 +2277,10 @@ def test_start_recovers_interrupted_requests(env):
     async def scenario():
         pool = await started_pool()
         try:
+            # requeued with the backoff of a retry, not at the head of the queue
+            row = db.get_request(interrupted)
+            assert row["status"] in ("queued", "processing")
+            assert row["not_before"] is not None
             await wait_until(lambda: status(interrupted) == "done")
         finally:
             await pool.stop()
@@ -2272,7 +2294,8 @@ def test_start_recovers_interrupted_requests(env):
     assert [call[1] for call in env.tg.uploads()] == [42]  # never resent
 
 
-def test_start_removes_the_eyes_of_requests_the_recovery_failed(env):
+def test_start_settles_the_feedback_of_requests_the_recovery_ended(env, monkeypatch):
+    monkeypatch.setattr(config, "WORKER_RETRY_BACKOFF_SECONDS", 0.2)
     requeued = new_request(chat_id=42, message_id=1)
     claim(requeued)
     uploading = new_request(chat_id=43, message_id=2)
@@ -2282,50 +2305,65 @@ def test_start_removes_the_eyes_of_requests_the_recovery_failed(env):
     claim(exhausted)
     force(exhausted, attempts=3)
 
-    def cleared():
-        return sorted(
-            (call[1], call[2][0])
-            for call in env.tg.of("set_message_reaction")
-            if call[2][1] is None
-        )
-
-    def shrugged():
+    def reacted(emoji):
         return [
             (call[1], call[2][0])
             for call in env.tg.of("set_message_reaction")
-            if call[2][1] == "🤷"
+            if call[2][1] == emoji
         ]
 
     async def scenario():
         pool = await started_pool()
         try:
             await wait_until(lambda: status(requeued) == "done")
-            await wait_until(lambda: len(cleared()) == 1 and len(shrugged()) == 1)
+            await wait_until(lambda: len(env.tg.texts()) == 2)
         finally:
             await pool.stop()
 
     run(scenario())
-    # the exhausted one loses its 👀; the requeued one got 👀 then 🏆
-    assert cleared() == [(44, 3)]
+    # a restart that gives up is a failure like any other: 🍌 and, in this
+    # private chat, why (it used to lose its 👀 silently)
+    assert reacted("🍌") == [(44, 3)]
+    assert reacted(None) == []
     # the upload interrupted by the crash is not resent, but not silent either
-    assert shrugged() == [(43, 2)]
-    notices = [(c[1], c[2][0]) for c in env.tg.of("send_message")]
-    assert notices == [(43, messages.INTERRUPTED_WHILE_SENDING)]
+    assert reacted("🤷") == [(43, 2)]
+    notices = sorted((c[1], c[2][0]) for c in env.tg.of("send_message"))
+    assert notices == [
+        (43, messages.INTERRUPTED_WHILE_SENDING),
+        (44, messages.failure("interrupted")),
+    ]
+    reply = next(c for c in env.tg.of("send_message") if c[1] == 44)
+    assert reply[3]["reply_to_message_id"] == 3
+    # the requeued one got 👀 then 🏆
+    assert reacted("🏆") == [(42, 1)]
     assert [call[1] for call in env.tg.uploads()] == [42]
 
 
 def test_start_without_rehydrate_aborts_waiting_requests(env, monkeypatch):
     monkeypatch.setattr(config, "WORKER_REHYDRATE_ON_START", False)
     waiting = new_request()
+    grouped = new_request(chat_id=-100, chat_type="supergroup", message_id=9)
 
     async def scenario():
         pool = await started_pool()
-        await asyncio.sleep(0.2)
-        await pool.stop()
+        try:
+            await wait_until(lambda: len(env.tg.texts()) == 1)
+            await wait_until(lambda: len(env.tg.of("set_message_reaction")) == 2)
+        finally:
+            await pool.stop()
 
     run(scenario())
-    assert status(waiting) == "aborted"
-    assert env.tg.calls == []
+    assert status(waiting) == status(grouped) == "aborted"
+    # nobody is left waiting for them: the reactions go, the private chat
+    # is told why, the group is not
+    assert sorted((c[1], c[2]) for c in env.tg.of("set_message_reaction")) == [
+        (-100, (9, None)),
+        (42, (7, None)),
+    ]
+    [(_, chat_id, args, kwargs)] = env.tg.of("send_message")
+    assert (chat_id, args[0]) == (42, messages.failure("cancelled"))
+    assert kwargs["reply_to_message_id"] == 7
+    assert env.site.fetches == []
 
 
 def test_stop_waits_for_running_jobs(env):
