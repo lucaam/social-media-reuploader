@@ -22,6 +22,9 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # Covers the VOLUME of the image, which would leave an anonymous volume.
+    tmpfs:
+      - /etc/wireproxy:size=64k
     volumes:
       # WGConfig = the WireGuard file, plus the [http] proxy on port 8888.
       - ./examples/vpn/wireproxy.conf:/etc/wireproxy/wireproxy.conf:ro

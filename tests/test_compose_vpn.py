@@ -118,6 +118,8 @@ def test_the_wireguard_file_is_mounted_read_only():
 
     assert mounts["/etc/wireproxy/wg0.conf"] == "${VPN_WIREGUARD_CONF:-./wg0.conf}"
     assert all(mount.endswith(":ro") for mount in vpn["volumes"])
+    # a tmpfs over the VOLUME of the image: no anonymous volume left behind
+    assert any(entry.split(":")[0] == "/etc/wireproxy" for entry in vpn["tmpfs"])
 
 
 # --- full mode -----------------------------------------------------------------
