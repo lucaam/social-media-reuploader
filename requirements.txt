@@ -14,4 +14,4 @@ websockets==17.4
 # - curl-cffi: browser impersonation (TikTok, Instagram, Vimeo, ...)
 # - deno:      the JavaScript runtime yt-dlp uses to solve YouTube challenges
 #              (installed as a wheel: the `deno` binary lands next to python)
-yt-dlp[default,curl-cffi,deno]==2026.11.23
+yt-dlp[default,curl-cffi,deno]==2026.12.6
