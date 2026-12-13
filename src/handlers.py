@@ -1,4 +1,4 @@
-"""aiogram handlers of the bot: links in messages, commands, group welcome.
+"""aiogram handlers of the bot: links in messages and the help commands.
 
 The same :class:`aiogram.Router` serves polling and webhook mode (see
 :func:`src.bot.create_dispatcher`). Handlers receive the worker pool
@@ -50,9 +50,8 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, Protocol
 from urllib.parse import urlsplit
 
-from aiogram import Bot, F, Router
-from aiogram.filters import JOIN_TRANSITION, ChatMemberUpdatedFilter
-from aiogram.types import ChatMemberUpdated, ErrorEvent, Message
+from aiogram import Bot, Router
+from aiogram.types import ErrorEvent, Message
 
 from . import config, metrics, providers, telegram_api
 from .providers import LinkCheck, ProviderMatch, Rejection
@@ -84,6 +83,7 @@ ALLOWED_UPDATES: tuple[str, ...] = (
     "channel_post",
     "edited_channel_post",
     "my_chat_member",
+    "callback_query",
 )
 # Reaction added to a message whose links cannot be downloaded.
 REJECT_REACTION = "\U0001f44e"  # 👎
@@ -515,7 +515,7 @@ def _max_links_per_message() -> int:
     value = getattr(config, "MAX_LINKS_PER_MESSAGE", DEFAULT_MAX_LINKS_PER_MESSAGE)
     try:
         return max(1, int(value))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return DEFAULT_MAX_LINKS_PER_MESSAGE
 
 
@@ -955,20 +955,6 @@ async def on_start_or_help(
     await _send_text(bot, message.chat.id, text, reply_to=message.message_id)
 
 
-async def on_added_to_group(
-    event: ChatMemberUpdated, bot: Bot, bot_info: dict[str, Any] | None = None
-) -> None:
-    """Greet a group once, when the bot becomes a member of it."""
-    is_admin = event.new_chat_member.status in ("administrator", "creator")
-    logger.info("Added to %s chat=%s", event.chat.type, event.chat.id)
-    text = welcome_text(
-        await _sites_text(),
-        needs_admin_hint=not (is_admin or _reads_all(bot_info)),
-        bot_username=_bot_username(bot_info),
-    )
-    await _send_text(bot, event.chat.id, text)
-
-
 async def on_error(event: ErrorEvent) -> bool:
     """Log handler failures (aiogram would otherwise re-raise them)."""
     logger.error(
@@ -988,11 +974,7 @@ def create_router() -> Router:
     router.edited_message.register(on_edited_message)
     router.channel_post.register(on_message)
     router.edited_channel_post.register(on_edited_message)
-    router.my_chat_member.register(
-        on_added_to_group,
-        ChatMemberUpdatedFilter(JOIN_TRANSITION),
-        F.chat.type.in_(GROUP_TYPES),
-    )
+    # Joining a group is handled by src.access_bot (greet, ask or leave).
     router.errors.register(on_error)
     return router
 

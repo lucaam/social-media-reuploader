@@ -15,7 +15,7 @@ import pytest
 from aiogram import Bot
 from aiogram.types import Update
 
-from src import config, handlers, http_client, providers, telegram_api
+from src import config, db, handlers, http_client, providers, telegram_api
 from src.bot import create_dispatcher
 from src.providers import LinkCheck, ProviderMatch, Rejection
 
@@ -77,6 +77,9 @@ def _warm_registry():
 @pytest.fixture(autouse=True)
 def settings(monkeypatch, tmp_path):
     monkeypatch.setenv("REQUESTS_DB", str(tmp_path / "requests.db"))
+    # The access gate reads the database: create it before the tests capture
+    # logs (the migration lines are not about the messages).
+    db.init_db()
     monkeypatch.setattr(config, "UNSUPPORTED_LINK_REPLY", "private")
     monkeypatch.setattr(config, "DUPLICATE_WINDOW_SECONDS", 5400)
     monkeypatch.setattr(config, "ALLOWED_PROVIDERS", ())
