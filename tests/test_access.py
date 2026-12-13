@@ -366,7 +366,7 @@ def test_config_admins_are_synced_and_cannot_be_removed_elsewhere():
 def test_pairing_code_makes_an_admin_once():
     pairing = access.create_pairing(actor="gui")
     code = pairing["code"]
-    assert len(code) == 9 and code[4] == "-"
+    assert len(code) == 11 and code[5] == "-"
     assert set(code.replace("-", "")) <= set(access.PAIRING_ALPHABET)
     assert access.pairing_status()["active"]
     with db.connect() as conn:
@@ -535,3 +535,113 @@ def test_summary_reports_the_access_defaults(monkeypatch):
     summary = config.summary()
     assert summary["bot_admins_configured"] == 2
     assert summary["access_group_policy_default"] == "approval"
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+def test_decision_on_a_migrated_group_applies_to_the_supergroup():
+    access.on_bot_added(ChatInfo(-555, "group", "Vecchio"), ALICE)
+    access.migrate_chat(-555, -100555)
+    result = access.decide_chat(-555, "allow", actor="gui")  # the old button
+    assert result["chat"]["chat_id"] == -100555
+    assert access.get_chat(-100555)["status"] == "allowed"
+    assert [c["chat_id"] for c in access.list_chats()["items"]] == [-100555]
+    assert access.pending()["chats"] == [] and access.counts()["pending"] == 0
+
+
+def test_refusing_or_blocking_cancels_the_queued_links():
+    access.decide_chat(GROUP.chat_id, "allow", actor="gui")
+    queued = db.create_request(GROUP.chat_id, "https://youtu.be/a", user_id=BOB.user_id)
+    deferred = db.create_request(
+        GROUP.chat_id, "https://youtu.be/b", not_before="2999-01-01T00:00:00+00:00"
+    )
+    private = db.create_request(BOB.user_id, "https://youtu.be/c", user_id=BOB.user_id)
+    other = db.create_request(-1003, "https://youtu.be/d", user_id=ALICE.user_id)
+    result = access.decide_chat(GROUP.chat_id, "block", actor="gui")
+    assert sorted(result["cancelled"]) == sorted([queued, deferred])
+    result = access.decide_user(BOB.user_id, "block", actor="gui")
+    assert result["cancelled"] == [private]
+    assert db.get_request(other)["status"] == "queued"
+    assert access.decide_user(ALICE.user_id, "allow", actor="gui")["cancelled"] == []
+
+
+def test_admins_only_notices_share_the_hourly_cap(monkeypatch):
+    monkeypatch.setattr(access, "NOTIFY_LIMIT_PER_HOUR", 2)
+    access.set_policies(groups="admins", actor="gui")
+    for n in range(4):
+        access.on_bot_added(ChatInfo(-2000 - n, "group", f"G{n}"), ALICE)
+    assert [k for k, _ in outbox()].count("notify_info") == 2
+
+
+def test_posting_as_a_blocked_channel_is_ignored_in_allowed_groups():
+    access.decide_chat(GROUP.chat_id, "allow", actor="gui")
+    access.decide_chat(-1007, "block", actor="gui")
+    assert (
+        access.check_chat(GROUP, None, sender_chat_id=-1007) is GroupVerdict.IGNORE_USER
+    )
+    assert access.check_chat(GROUP, None, sender_chat_id=-1008) is GroupVerdict.ALLOW
+    # The group itself posting (anonymous admin) is the group.
+    assert (
+        access.check_chat(GROUP, None, sender_chat_id=GROUP.chat_id)
+        is GroupVerdict.ALLOW
+    )
+
+
+def test_open_policy_serves_waiting_groups_and_admins_policy_leaves_unknown_ones():
+    access.on_bot_added(GROUP, ALICE)
+    access.set_policies(groups="open", actor="gui")
+    assert access.check_chat(GROUP, BOB) is GroupVerdict.ALLOW
+    assert access.get_chat(GROUP.chat_id)["status"] == "allowed"
+    access.set_policies(groups="admins", actor="gui")
+    assert access.check_chat(CHANNEL) is GroupVerdict.LEAVE
+    assert access.get_chat(CHANNEL.chat_id)["status"] == "refused"
+    # Only the group's request (made under "approval"): none for the channel.
+    assert [k for k, _ in outbox()].count("notify_request") == 1
+
+
+def test_auto_approval_after_a_request_closes_the_request_quietly():
+    access.check_chat(GROUP, ALICE)  # a message came first: request
+    access.add_admin(ADMIN.user_id, actor="gui", source="gui", auto_approve_groups=True)
+    assert access.on_bot_added(GROUP, ADMIN) is JoinVerdict.WELCOME
+    kind, payload = outbox()[-1]
+    assert kind == "chat_decision" and payload["quiet"] is True
+
+
+def test_blocked_adder_does_not_change_a_waiting_group():
+    access.on_bot_added(GROUP, ALICE)
+    access.decide_user(BOB.user_id, "block", actor="gui")
+    assert access.on_bot_added(GROUP, BOB) is JoinVerdict.PENDING_STAY
+    assert access.get_chat(GROUP.chat_id)["status"] == "pending"
+
+
+def test_edited_messages_do_not_create_requests():
+    assert access.check_private(ALICE, create=False) is PrivateVerdict.PENDING
+    assert access.get_user(ALICE.user_id) is None
+
+
+def test_names_lose_control_and_format_characters():
+    person = Person.of(
+        type(
+            "U",
+            (),
+            {
+                "id": 5,
+                "is_bot": False,
+                "username": "x",
+                "first_name": "Ad\u202ea\u200b \x07Lov",
+                "last_name": None,
+            },
+        )()
+    )
+    assert person.first_name == "Ada Lov"
+
+
+def test_old_notices_are_pruned():
+    access.add_notice("user", 1, 900, 5)
+    with db.write() as conn:
+        conn.execute(
+            "UPDATE access_notices SET created_at = '2020-01-01T00:00:00+00:00'"
+        )
+    access.prune_outbox()
+    assert access.take_notices("user", 1) == []

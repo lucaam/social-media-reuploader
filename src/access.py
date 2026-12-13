@@ -39,6 +39,7 @@ import json
 import logging
 import secrets
 import sqlite3
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -106,7 +107,7 @@ NOTIFY_LIMIT_PER_HOUR = 20
 PAIRING_TTL_SECONDS = 600
 PAIRING_MAX_FAILURES = 10
 PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I
-PAIRING_LENGTH = 8  # 40 bits
+PAIRING_LENGTH = 10  # 50 bits
 OUTBOX_MAX_ATTEMPTS = 5
 OUTBOX_KEEP_DAYS = 7.0
 MAX_NAME_LENGTH = 128
@@ -210,9 +211,14 @@ class JoinVerdict(StrEnum):
 # Small helpers
 # ---------------------------------------------------------------------------
 def _clean(value: Any) -> str | None:
+    """Names and titles are user input: no control or format characters
+    (bidi overrides, zero-width), single spaces, at most MAX_NAME_LENGTH."""
     if not isinstance(value, str):
         return None
-    text = " ".join(value.split())
+    visible = "".join(
+        ch for ch in value if unicodedata.category(ch) not in ("Cc", "Cf", "Co", "Cs")
+    )
+    text = " ".join(visible.split())
     return text[:MAX_NAME_LENGTH] or None
 
 
@@ -273,8 +279,8 @@ def _enqueue(conn: sqlite3.Connection, kind: str, **payload: Any) -> int:
 def _notify_budget_left(conn: sqlite3.Connection, now_iso: str) -> bool:
     since = db.iso_from_ts(db.ts_from_iso(now_iso) - 3600)
     (sent,) = conn.execute(
-        "SELECT COUNT(*) FROM access_outbox WHERE kind = ? AND created_at >= ?",
-        (OUTBOX_NOTIFY, since),
+        "SELECT COUNT(*) FROM access_outbox WHERE kind IN (?, ?) AND created_at >= ?",
+        (OUTBOX_NOTIFY, OUTBOX_INFO, since),
     ).fetchone()
     return int(sent) < NOTIFY_LIMIT_PER_HOUR
 
@@ -596,7 +602,7 @@ def list_chats(
 
     Each item has ``added_by_label`` (who added the bot, when known).
     """
-    where: list[str] = []
+    where: list[str] = ["c.migrated_to IS NULL"]
     params: list[Any] = []
     if status:
         if status not in CHAT_STATUSES:
@@ -607,7 +613,7 @@ def list_chats(
     if clause:
         where.append(clause.replace("chat_id = ?", "c.chat_id = ?"))
         params.extend(extra)
-    sql_where = f" WHERE {' AND '.join(where)}" if where else ""
+    sql_where = f" WHERE {' AND '.join(where)}"
     limit, offset = _page(limit, offset)
     with db.connect() as conn:
         (total,) = conn.execute(
@@ -654,7 +660,8 @@ def counts() -> dict[str, Any]:
         chats = {
             row["status"]: int(row["n"])
             for row in conn.execute(
-                "SELECT status, COUNT(*) AS n FROM tg_chats GROUP BY status"
+                "SELECT status, COUNT(*) AS n FROM tg_chats"
+                " WHERE migrated_to IS NULL GROUP BY status"
             )
         }
         (admins,) = conn.execute(
@@ -676,12 +683,13 @@ def _cooling_down(row: Mapping[str, Any], now: str) -> bool:
     return age is not None and age < REQUEST_COOLDOWN_SECONDS
 
 
-def check_private(person: Person) -> PrivateVerdict:
+def check_private(person: Person, *, create: bool = True) -> PrivateVerdict:
     """A private message from ``person``: may the bot serve it?
 
     Admins and authorised users are served; blocked users are ignored. With
     the ``approval`` policy an unknown user (or one refused more than
-    :data:`REQUEST_COOLDOWN_SECONDS` ago) gets a request, sent to the admins.
+    :data:`REQUEST_COOLDOWN_SECONDS` ago) gets a request, sent to the admins;
+    ``create=False`` (an edited message) answers ``PENDING`` instead.
     """
     with db.connect() as conn:
         row = _user_row(conn, person.user_id)
@@ -702,6 +710,8 @@ def check_private(person: Person) -> PrivateVerdict:
         return PrivateVerdict.REFUSED
     if policy == "closed":
         return PrivateVerdict.CLOSED
+    if not create:
+        return PrivateVerdict.PENDING
     with db.write() as conn:
         row = _upsert_person(conn, person, now)
         if row["is_admin"] or row["status"] in ("allowed", "blocked", "pending"):
@@ -732,8 +742,9 @@ def _known_chat_verdict(
     row: Mapping[str, Any] | None,
     pol: Mapping[str, Any],
     sender_row: Mapping[str, Any] | None,
+    sender_chat_row: Mapping[str, Any] | None = None,
 ) -> GroupVerdict | None:
-    """The verdict for a recorded chat; None when a request must be created."""
+    """The verdict for a recorded chat; None when it must be (re)classified."""
     if row is None:
         return None
     status = row["status"]
@@ -741,38 +752,49 @@ def _known_chat_verdict(
         blocked = sender_row is not None and sender_row["status"] == "blocked"
         if blocked and not sender_row["is_admin"]:
             return GroupVerdict.IGNORE_USER
+        if sender_chat_row is not None and sender_chat_row["status"] == "blocked":
+            return GroupVerdict.IGNORE_USER  # posting as a blocked channel
         return GroupVerdict.ALLOW
+    if status in ("pending", "refused") and pol["groups"] == "open":
+        return None  # anyone may add the bot: serve the chat (allowed below)
     if status == "pending":
         if pol["pending_groups"] == "leave":
             return GroupVerdict.LEAVE
         return GroupVerdict.PENDING
-    if status == "refused" and pol["groups"] == "open":
-        return None  # anyone may add the bot: serve the chat again
     if status in ("refused", "blocked"):
         return GroupVerdict.LEAVE
     return None
 
 
-def check_chat(chat: ChatInfo, sender: Person | None = None) -> GroupVerdict:
+def check_chat(
+    chat: ChatInfo, sender: Person | None = None, *, sender_chat_id: int | None = None
+) -> GroupVerdict:
     """A message of a group or channel: may the bot read it?
 
-    Allowed chats are served (except the messages of blocked users); waiting
-    chats are ignored (left with ``pending_groups`` ``leave``); refused and
-    blocked chats are left. A chat the bot is in without a record (added
-    before the access control, or the join update was lost) becomes a
-    request, unless the group policy is ``open``.
+    Allowed chats are served (except the messages of blocked users, also
+    when they post as a blocked channel: ``sender_chat_id``); waiting chats
+    are ignored (left with ``pending_groups`` ``leave``); refused and blocked
+    chats are left. A chat the bot is in without a record (added before the
+    access control, or the join update was lost) becomes a request with the
+    ``approval`` policy, is served with ``open`` and left with ``admins``
+    (nobody knows who added the bot).
     """
     with db.connect() as conn:
         row = _chat_row(conn, chat.chat_id)
         pol = _policies(conn)
         sender_row = _user_row(conn, sender.user_id) if sender else None
-    verdict = _known_chat_verdict(row, pol, sender_row)
+        sender_chat_row = (
+            _chat_row(conn, sender_chat_id)
+            if sender_chat_id is not None and sender_chat_id != chat.chat_id
+            else None
+        )
+    verdict = _known_chat_verdict(row, pol, sender_row, sender_chat_row)
     if verdict is not None:
         return verdict
     now = _now()
     with db.write() as conn:
         current = _chat_row(conn, chat.chat_id)
-        verdict = _known_chat_verdict(current, pol, sender_row)
+        verdict = _known_chat_verdict(current, pol, sender_row, sender_chat_row)
         if verdict is not None:
             return verdict  # decided meanwhile
         _upsert_chat(conn, chat, now, status="pending")
@@ -785,6 +807,15 @@ def check_chat(chat: ChatInfo, sender: Person | None = None) -> GroupVerdict:
                 (now, now, chat.chat_id),
             )
             return GroupVerdict.ALLOW
+        if pol["groups"] == "admins":
+            conn.execute(
+                """UPDATE tg_chats SET status = 'refused', is_member = 1,
+                       source = COALESCE(source, 'message'), decided_at = ?,
+                       decided_by = 'policy:admins', updated_at = ?
+                   WHERE chat_id = ?""",
+                (now, now, chat.chat_id),
+            )
+            return GroupVerdict.LEAVE
         conn.execute(
             """UPDATE tg_chats SET status = 'pending', is_member = 1,
                    requested_at = ?, decided_at = NULL, decided_by = NULL,
@@ -824,6 +855,18 @@ def on_bot_added(chat: ChatInfo, adder: Person | None) -> JoinVerdict:
                    WHERE chat_id = ?""",
                 (now, by, source, now, chat.chat_id),
             )
+            if status == "pending":
+                # A request was already sent (a message arrived before this
+                # update): close its messages, without greeting twice.
+                _enqueue(
+                    conn,
+                    OUTBOX_CHAT,
+                    chat_id=chat.chat_id,
+                    status="allowed",
+                    previous="pending",
+                    actor=by,
+                    quiet=True,
+                )
             _event(
                 conn,
                 db.EventType.ACCESS_DECIDED,
@@ -844,7 +887,8 @@ def on_bot_added(chat: ChatInfo, adder: Person | None) -> JoinVerdict:
             return allow(f"telegram:{adder.user_id}", "admin")
         if status == "refused" and before is not None and _cooling_down(before, now):
             return JoinVerdict.REFUSED
-        if adder_row is not None and adder_row["status"] == "blocked" and not admin:
+        blocked_adder = adder_row is not None and adder_row["status"] == "blocked"
+        if blocked_adder and not admin and status != "pending":
             # A blocked user cannot ask for groups either: leave, no request.
             conn.execute(
                 """UPDATE tg_chats SET status = 'refused', decided_at = ?,
@@ -861,7 +905,8 @@ def on_bot_added(chat: ChatInfo, adder: Person | None) -> JoinVerdict:
                 (now, now, chat.chat_id),
             )
             notice_age = _age_seconds(row.get("last_notice_at"), now)
-            if notice_age is None or notice_age >= REQUEST_COOLDOWN_SECONDS:
+            due = notice_age is None or notice_age >= REQUEST_COOLDOWN_SECONDS
+            if due and _notify_budget_left(conn, now):
                 conn.execute(
                     "UPDATE tg_chats SET last_notice_at = ? WHERE chat_id = ?",
                     (now, chat.chat_id),
@@ -1018,11 +1063,19 @@ def decide_user(user_id: int, decision: str, *, actor: str) -> dict[str, Any]:
                 actor=actor,
             )
         row = _user_row(conn, user_id)
+    cancelled: list[int] = []
     if changed:
         logger.warning(
             "%s set user %s to %s (was %s)", actor, user_id, status, previous
         )
-    return {"user": _row_view(row or {}), "previous": previous, "changed": changed}
+        if status != "allowed":
+            cancelled = _cancel_queued(user_id=user_id, actor=actor)
+    return {
+        "user": _row_view(row or {}),
+        "previous": previous,
+        "changed": changed,
+        "cancelled": cancelled,
+    }
 
 
 def decide_chat(chat_id: int, decision: str, *, actor: str) -> dict[str, Any]:
@@ -1036,6 +1089,13 @@ def decide_chat(chat_id: int, decision: str, *, actor: str) -> dict[str, Any]:
     status = _decision_status(decision)
     now = _now()
     with db.write() as conn:
+        # A group that became a supergroup: decide on the supergroup (the
+        # buttons of an old request message carry the old id).
+        for _hop in range(3):
+            found = _chat_row(conn, chat_id)
+            if found is None or not found["migrated_to"]:
+                break
+            chat_id = int(found["migrated_to"])
         conn.execute(
             """INSERT OR IGNORE INTO tg_chats (chat_id, status, source, created_at,
                    updated_at) VALUES (?, ?, 'admin', ?, ?)""",
@@ -1070,15 +1130,48 @@ def decide_chat(chat_id: int, decision: str, *, actor: str) -> dict[str, Any]:
                 actor=actor,
             )
         row = _chat_row(conn, chat_id)
+    cancelled: list[int] = []
     if changed:
         logger.warning(
             "%s set chat %s to %s (was %s)", actor, chat_id, status, previous
         )
+        if status != "allowed":
+            cancelled = _cancel_queued(chat_id=chat_id, actor=actor)
     return {
         "chat": _row_view(row or {}),
         "previous": None if previous == "none" else previous,
         "changed": changed,
+        "cancelled": cancelled,
     }
+
+
+def _cancel_queued(
+    *, chat_id: int | None = None, user_id: int | None = None, actor: str
+) -> list[int]:
+    """Cancel the links still queued (or deferred) of a refused or blocked
+    chat, or of a refused or blocked user (their private chat and what they
+    sent in groups). Jobs already running finish."""
+    if chat_id is not None:
+        where, params = "chat_id = ?", [chat_id]
+    else:
+        where, params = "(chat_id = ? OR user_id = ?)", [user_id, user_id]
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"SELECT id FROM requests WHERE status = ? AND {where} LIMIT 5000",
+            [db.Status.QUEUED, *params],
+        ).fetchall()
+    ids = [int(row["id"]) for row in rows]
+    if not ids:
+        return []
+    cancelled = db.cancel_requests(ids, actor=actor)
+    if cancelled:
+        logger.info(
+            "Cancelled %d queued request(s) of %s %s (access)",
+            len(cancelled),
+            "chat" if chat_id is not None else "user",
+            chat_id if chat_id is not None else user_id,
+        )
+    return cancelled
 
 
 # ---------------------------------------------------------------------------
@@ -1254,7 +1347,7 @@ def create_pairing(*, actor: str) -> dict[str, Any]:
     "expires_at"}``.
     """
     raw = "".join(secrets.choice(PAIRING_ALPHABET) for _ in range(PAIRING_LENGTH))
-    code = f"{raw[:4]}-{raw[4:]}"
+    code = f"{raw[:5]}-{raw[5:]}"
     now = _now()
     expires = db.iso_from_ts(db.ts_from_iso(now) + PAIRING_TTL_SECONDS)
     value = json.dumps(
@@ -1416,6 +1509,11 @@ def prune_outbox(keep_days: float = OUTBOX_KEEP_DAYS) -> int:
             "DELETE FROM access_outbox WHERE done_at IS NOT NULL AND done_at < ?",
             (since,),
         )
+        # Request messages older than this are not edited any more.
+        conn.execute(
+            "DELETE FROM access_notices WHERE created_at < ?",
+            (db.iso_from_ts(db.ts_from_iso(_now()) - 30 * 86400),),
+        )
     return int(cur.rowcount)
 
 
@@ -1426,6 +1524,17 @@ def add_notice(kind: str, subject_id: int, admin_id: int, message_id: int) -> No
                    message_id, created_at) VALUES (?, ?, ?, ?, ?)""",
             (kind, subject_id, admin_id, message_id, _now()),
         )
+
+
+def notice_admins(kind: str, subject_id: int) -> set[int]:
+    """The admins who already have a request message about a subject."""
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT admin_id FROM access_notices WHERE subject_kind = ?"
+            " AND subject_id = ?",
+            (kind, subject_id),
+        ).fetchall()
+    return {int(row["admin_id"]) for row in rows}
 
 
 def take_notices(kind: str, subject_id: int) -> list[dict[str, Any]]:

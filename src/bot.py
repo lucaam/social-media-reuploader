@@ -371,7 +371,8 @@ def webhook_settings(token: str) -> WebhookSettings:
     secret = config.webhook_secret()
     if not secret or not _SECRET_RE.fullmatch(secret):
         raise StartupError(
-            "WEBHOOK_SECRET must be 1-256 characters among A-Z, a-z, 0-9, '_' and '-'",
+            "WEBHOOK_SECRET must be 1-256 characters among A-Z, a-z, 0-9, '_' "
+            "and '-'",
             EXIT_CONFIG,
         )
     path = _webhook_path()
@@ -768,7 +769,7 @@ class BotApp:
             await asyncio.wait_for(
                 self._dispatcher.stop_polling(), POLLING_STOP_SECONDS
             )
-        except RuntimeError, TimeoutError:
+        except (RuntimeError, TimeoutError):
             task.cancel()  # not started yet, or stuck
         await asyncio.wait({task}, timeout=POLLING_STOP_SECONDS)
         if not task.done():
@@ -831,7 +832,7 @@ class BotApp:
         if self._bot is not None:
             try:
                 await self._bot.session.close()
-            except aiohttp.ClientError, OSError, RuntimeError:
+            except (aiohttp.ClientError, OSError, RuntimeError):
                 logger.warning("Error while closing the bot session", exc_info=True)
         await telegram_client.close_all_bots()
         await http_client.close_session()
@@ -842,7 +843,7 @@ class BotApp:
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 loop.add_signal_handler(sig, self._on_signal, sig)
-            except NotImplementedError, RuntimeError, ValueError:
+            except (NotImplementedError, RuntimeError, ValueError):
                 logger.debug("Cannot install a handler for %s", sig.name)
                 continue
             self._signals.append(sig)

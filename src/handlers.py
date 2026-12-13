@@ -524,7 +524,7 @@ def _max_links_per_message() -> int:
     value = getattr(config, "MAX_LINKS_PER_MESSAGE", DEFAULT_MAX_LINKS_PER_MESSAGE)
     try:
         return max(1, int(value))
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return DEFAULT_MAX_LINKS_PER_MESSAGE
 
 

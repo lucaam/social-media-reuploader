@@ -628,3 +628,119 @@ def test_supergroup_first_message_before_the_migration_notice(tg):
         msg_update(f"link {YT}", chat_id=-100556, chat_type="supergroup", update_id=3)
     )
     assert pool.calls == [(-100556, YT)]
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+def test_service_messages_do_not_create_requests(tg):
+    service = msg_update("", chat_id=GROUP_ID, chat_type="supergroup")
+    service["message"].pop("text")
+    service["message"]["new_chat_members"] = [user(BOT_ID)]
+    service["message"]["new_chat_members"][0]["is_bot"] = True
+    feed(service)
+    assert access.get_chat(GROUP_ID) is None and tg["sent"] == []
+
+
+def test_blocked_users_get_no_answer_to_commands(tg):
+    access.decide_user(ALICE_ID, "block", actor="gui")
+    access.create_pairing(actor="gui")
+    feed(msg_update("/admin"), msg_update("/abbina AAAAA-AAAAA", update_id=2))
+    assert texts(tg, ALICE_ID) == []
+
+
+def test_admin_only_answer_is_throttled(tg):
+    access.decide_user(ALICE_ID, "allow", actor="gui")
+    run_outbox()
+    tg["sent"].clear()
+    feed(msg_update("/admin"), msg_update("/richieste", update_id=2))
+    assert texts(tg, ALICE_ID) == [access_bot.ADMIN_ONLY]
+
+
+def test_pairing_code_written_in_a_group_is_cancelled(tg):
+    access.decide_chat(GROUP_ID, "allow", actor="gui")
+    run_outbox()
+    tg["sent"].clear()
+    code = access.create_pairing(actor="gui")["code"]
+    feed(
+        msg_update(f"/abbina@smr_bot {code}", chat_id=GROUP_ID, chat_type="supergroup")
+    )
+    assert tg["deleted"] == [(GROUP_ID, 7)]
+    assert texts(tg, GROUP_ID) == [access_bot.PAIRING_IN_GROUP]
+    assert not access.pairing_status()["active"]
+    assert not access.claim_pairing(Person(BOT_ID - 1), code)
+
+
+def test_forwarded_admin_commands_are_not_run(tg):
+    make_admin()
+    forwarded = admin_says("/promuovi 777")
+    forwarded["message"]["forward_origin"] = {
+        "type": "hidden_user",
+        "sender_user_name": "Qualcuno",
+        "date": int(time.time()),
+    }
+    feed(forwarded)
+    assert not access.is_admin(777)
+
+
+def test_edited_message_of_an_unknown_user_creates_no_request(tg):
+    update = msg_update(f"guarda {YT}")
+    update["edited_message"] = update.pop("message")
+    update["edited_message"]["edit_date"] = int(time.time())
+    feed(update)
+    assert access.get_user(ALICE_ID) is None and tg["sent"] == []
+
+
+def test_request_retry_skips_the_admins_already_reached(tg):
+    make_admin(ADMIN_ID)
+    make_admin(ADMIN_ID + 1)
+    tg["sent"].clear()
+    feed(msg_update(f"guarda {YT}"))
+
+    calls = {"n": 0}
+    original = telegram_api.send_message
+
+    async def flaky(token, chat_id, text, reply_to_message_id=None, **kw):
+        if chat_id == ADMIN_ID + 1 and calls["n"] == 0:
+            calls["n"] += 1
+            return {"ok": False, "error_code": 502, "description": "Bad Gateway"}
+        return await original(token, chat_id, text, reply_to_message_id, **kw)
+
+    telegram_api.send_message = flaky
+    try:
+        run_outbox()
+        with db.write() as conn:  # make the retry due now
+            conn.execute("UPDATE access_outbox SET not_before = NULL")
+        run_outbox()
+    finally:
+        telegram_api.send_message = original
+    notices = [
+        m
+        for m in tg["sent"]
+        if m["markup"] and m["chat_id"] in (ADMIN_ID, ADMIN_ID + 1)
+    ]
+    assert sorted(m["chat_id"] for m in notices) == [ADMIN_ID, ADMIN_ID + 1]
+
+
+def test_auto_approval_after_a_request_edits_the_notice_without_a_second_welcome(tg):
+    make_admin(auto=True)
+    feed(msg_update(f"link {YT}", chat_id=GROUP_ID, chat_type="supergroup"))
+    run_outbox()  # the request reaches the admin
+    tg["sent"].clear()
+    feed(member_update(adder=ADMIN_ID))
+    run_outbox()
+    welcomes = [t for t in texts(tg, GROUP_ID) if t.startswith("Ciao! 👋 Grazie")]
+    assert len(welcomes) == 1
+    assert any("✅ Approvato da" in e[2] for e in tg["edited"])
+
+
+def test_approved_channel_does_not_tell_the_adder_to_add_it_again(tg):
+    feed(member_update(chat_id=-1002, chat_type="channel"))
+    access.decide_chat(-1002, "allow", actor="gui")
+    run_outbox()
+    assert texts(tg, ALICE_ID) == [] and tg["sent"] == []
+
+
+def test_console_actor_is_not_shown_on_telegram():
+    assert access_bot.actor_label("gui:oauth:mario@example.com") == "la console"
+    assert access_bot.actor_label("gui:bearer") == "la console"

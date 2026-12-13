@@ -190,16 +190,23 @@ nella configurazione (`ACCESS_PRIVATE_POLICY`, `ACCESS_GROUP_POLICY`,
 - **Rifiuta**: l'utente viene avvisato; da un gruppo il bot esce. Si può chiedere
   di nuovo dopo 24 ore; prima, il bot risponde che la richiesta è stata
   rifiutata, oppure esce dal gruppo appena viene aggiunto;
-- **Blocca**: il bot ignora l'utente in silenzio, anche nei gruppi approvati, ed
-  esce dal gruppo ogni volta che viene aggiunto.
+- **Blocca**: il bot ignora l'utente in silenzio, anche nei gruppi approvati,
+  ed esce dal gruppo ogni volta che viene aggiunto. Un canale bloccato
+  (ID negativo) non viene ascoltato nemmeno quando qualcuno scrive "a nome del
+  canale" in un gruppo approvato.
+
+Rifiutando o bloccando, i link di quell'utente o di quel gruppo ancora in coda
+(anche quelli differiti dal rate limit) vengono annullati; quelli già in
+lavorazione finiscono.
 
 Un gruppo o un utente si può anche autorizzare in anticipo con il suo ID: i
 gruppi hanno ID negativi, gli utenti positivi. Quando un gruppo diventa
 supergruppo e cambia ID, l'approvazione passa al nuovo ID.
 
 **Amministratori del bot.** Sono utenti Telegram e ricevono in privato un
-messaggio con i pulsanti per ogni richiesta. Le richieste sono al massimo 20
-all'ora: oltre, restano solo in `/richieste` e nella console. Il messaggio
+messaggio con i pulsanti per ogni richiesta. Questi messaggi, compresi gli
+avvisi "ha provato ad aggiungermi", sono al massimo 20 all'ora: oltre, le
+richieste restano solo in `/richieste` e nella console. Il messaggio
 viene aggiornato con l'esito della decisione, chiunque l'abbia presa. Un
 amministratore deve aver avviato una chat con il bot, altrimenti Telegram non
 gli consegna i messaggi. Si nominano in tre modi:
@@ -211,7 +218,8 @@ gli consegna i messaggi. Si nominano in tre modi:
   sola. Chi manda `/abbina <codice>` al bot in privato entro 10 minuti diventa
   amministratore. Il bot cancella il messaggio con il codice, e il codice vale
   una volta sola. Dopo 10 tentativi sbagliati viene annullato, e ogni utente
-  ha al massimo 5 tentativi all'ora.
+  ha al massimo 5 tentativi all'ora. Se il codice viene scritto per sbaglio in
+  un gruppo, il bot cancella il messaggio e annulla il codice.
 
 Per ogni amministratore si sceglie se **aggiunge il bot ai gruppi senza
 conferma**. Se l'opzione è attiva, i gruppi a cui lo aggiunge sono approvati

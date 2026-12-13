@@ -139,6 +139,10 @@ PAIRING_OK = "✅ Ora sei amministratore del bot. /admin per i comandi."
 PAIRING_BAD = "Codice non valido o scaduto."
 PAIRING_USAGE = "Usa /abbina seguito dal codice mostrato nella console."
 PAIRING_TOO_MANY = "Troppi tentativi: riprova più tardi."
+PAIRING_IN_GROUP = (
+    "Il codice di abbinamento va mandato al bot in una chat privata: l'ho "
+    "annullato. Generane un altro dalla console."
+)
 NO_ADMINS_LOG = (
     "No administrator of the bot: access requests are only listed in the "
     "console (Autorizzazioni). Set BOT_ADMIN_IDS or name one from the console"
@@ -213,8 +217,7 @@ def actor_label(actor: str | None) -> str:
         return "criterio di accesso"
     if text in ("config", "migration"):
         return "configurazione"
-    if text.startswith("gui:oauth:"):
-        return f"{text.removeprefix('gui:oauth:')} (console)"
+    # Console users (e-mail addresses with OAuth) are not shown on Telegram.
     return "la console"
 
 
@@ -400,14 +403,22 @@ async def gate(
     agent: Any = None,
     bot_info: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Whether the bot may handle ``message`` (it answers or leaves if not)."""
+    """Whether the bot may handle ``message`` (it answers or leaves if not).
+
+    Only messages with a text or a caption are considered: service messages
+    (members joining, the bot being added, pinned messages, ...) and media
+    without a caption have nothing for the link handlers and must not create
+    requests. An edited message never creates a request.
+    """
+    if message.text is None and message.caption is None:
+        return False
     chat = message.chat
     token = bot.token
     if chat.type == PRIVATE:
         person = Person.of(message.from_user)
         if person is None:
             return False
-        verdict = await db.aio(access.check_private, person)
+        verdict = await db.aio(access.check_private, person, create=not edited)
         if verdict is PrivateVerdict.ALLOW:
             return True
         if edited or verdict is PrivateVerdict.BLOCKED:
@@ -430,7 +441,13 @@ async def gate(
         return False
     info = ChatInfo.of(chat)
     sender = Person.of(message.from_user)
-    verdict = await db.aio(access.check_chat, info, sender)
+    sender_chat = getattr(message.sender_chat, "id", None)
+    verdict = await db.aio(
+        access.check_chat,
+        info,
+        sender,
+        sender_chat_id=sender_chat if isinstance(sender_chat, int) else None,
+    )
     if verdict is GroupVerdict.ALLOW:
         return True
     if verdict is GroupVerdict.IGNORE_USER:
@@ -550,10 +567,21 @@ def _command_args(message: Message) -> list[str]:
     return text.split()[1:]
 
 
+def _forwarded(message: Message) -> bool:
+    return getattr(message, "forward_origin", None) is not None
+
+
+async def _blocked(person: Person) -> bool:
+    row = await db.aio(access.get_user, person.user_id)
+    return bool(row and row["status"] == "blocked" and not row["is_admin"])
+
+
 async def is_pairing_command(
     message: Message, bot_info: dict[str, Any] | None = None
 ) -> bool:
-    if message.chat.type != PRIVATE:
+    """``/abbina`` written by a user (in any chat: in a group the code is
+    cancelled, it was exposed)."""
+    if _forwarded(message) or message.chat.type == "channel":
         return False
     command = handlers._parse_command(message)
     return (
@@ -573,6 +601,15 @@ async def on_pairing(message: Message, bot: Bot, access_agent: Any = None) -> No
     # The code must not stay in the chat history.
     with contextlib.suppress(Exception):
         await telegram_api.delete_message(token, message.chat.id, message.message_id)
+    if message.chat.type != PRIVATE:
+        if args and await db.aio(
+            access.cancel_pairing, actor=f"telegram:{person.user_id}"
+        ):
+            logger.warning("Pairing code sent in chat %s: cancelled", message.chat.id)
+            await _say(token, message.chat.id, PAIRING_IN_GROUP)
+        return
+    if await _blocked(person):
+        return
     if not args:
         await _say(token, message.chat.id, PAIRING_USAGE)
         return
@@ -592,7 +629,7 @@ async def on_pairing(message: Message, bot: Bot, access_agent: Any = None) -> No
 async def is_admin_command(
     message: Message, bot_info: dict[str, Any] | None = None
 ) -> bool:
-    if message.chat.type != PRIVATE:
+    if message.chat.type != PRIVATE or _forwarded(message):
         return False
     command = handlers._parse_command(message)
     return (
@@ -707,7 +744,8 @@ async def on_admin_command(
     if person is None:
         return
     if not await db.aio(access.is_admin, person.user_id):
-        await _say(token, chat_id, ADMIN_ONLY)
+        if not await _blocked(person) and _notices.allow(("admin-only", chat_id)):
+            await _say(token, chat_id, ADMIN_ONLY)
         return
     command = handlers._parse_command(message)
     assert command is not None
@@ -1107,7 +1145,11 @@ class AccessAgent:
             logger.info("Access request %s %s: no admin to tell", kind, subject_id)
             return
         retry = False
+        # On a retry, the admins who already got this request are skipped.
+        reached = await db.aio(access.notice_admins, kind, subject_id)
         for admin_id in admins:
+            if admin_id in reached:
+                continue
             result = await telegram_api.send_message(
                 self.token, admin_id, text, reply_markup=keyboard(kind, subject_id)
             )
@@ -1155,7 +1197,11 @@ class AccessAgent:
             ]
         }
         for admin_id in await db.aio(access.admin_ids):
-            await _say(self.token, admin_id, text, reply_markup=markup)
+            result = await _say(self.token, admin_id, text, reply_markup=markup)
+            message_id = _message_id(result)
+            if result.get("ok") and message_id is not None:
+                # Edited like a request once someone decides on the group.
+                await db.aio(access.add_notice, "chat", chat_id, admin_id, message_id)
 
     async def _edit_notices(
         self, kind: str, subject_id: int, status: str, actor: str | None
@@ -1186,14 +1232,17 @@ class AccessAgent:
         )
         adder = row.get("added_by")
         label = access.chat_label(row)
-        if status == "allowed":
-            if row.get("is_member") and info.chat_type in GROUP_TYPES:
-                result = await _say(
-                    self.token,
-                    chat_id,
-                    _welcome_text(self.bot_info, await _sites(), admin=False),
-                )
-                _check(result)
+        if payload.get("quiet"):
+            pass  # decided when the bot was added: only the notices change
+        elif status == "allowed":
+            if row.get("is_member"):
+                if info.chat_type in GROUP_TYPES:
+                    result = await _say(
+                        self.token,
+                        chat_id,
+                        _welcome_text(self.bot_info, await _sites(), admin=False),
+                    )
+                    _check(result)
             elif adder and previous in ("pending", "refused"):
                 await _say(self.token, int(adder), ADDER_APPROVED.format(chat=label))
         elif status in ("refused", "blocked"):

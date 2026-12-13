@@ -1130,7 +1130,7 @@ def _row_value(row: Mapping[str, Any] | sqlite3.Row, key: str) -> Any:
     """``row[key]``, or None when the row has no such column."""
     try:
         return row[key]
-    except IndexError, KeyError:
+    except (IndexError, KeyError):
         return None
 
 
@@ -1369,7 +1369,7 @@ def _has_delivered_copy(
     try:
         submitted = min(ts_from_iso(row["created_at"]), now)
         since = iso_from_ts(submitted - _duplicate_window_seconds())
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         since = ""  # unknown submission time: any delivered copy counts
     link = row["normalized_url"] or row["url"]
     # Both lookups use (chat_id, normalized_url); see find_recent_duplicate.
@@ -2420,7 +2420,7 @@ def accepted_times(chat_id: int, since_iso: str) -> list[float]:
     for slot_at, capped in rows:
         try:
             slot = ts_from_iso(slot_at)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             logger.warning(
                 "Ignoring an invalid timestamp %r of chat %s", slot_at, chat_id
             )
@@ -2591,7 +2591,7 @@ def _decode_event(row: sqlite3.Row) -> dict[str, Any]:
     raw = row["raw"]
     try:
         payload = json.loads(raw)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         payload = None
     if isinstance(payload, dict) and isinstance(payload.get("type"), str):
         event = {

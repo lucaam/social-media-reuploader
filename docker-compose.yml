@@ -25,6 +25,11 @@ x-app: &app
 # Settings read by both processes (src/config.py).
 x-app-env: &app-env
   REQUESTS_DB: /app/data/requests.db
+  # Default access policies (the console and /criteri change them); both
+  # services need them: the console shows the default the bot uses.
+  ACCESS_PRIVATE_POLICY:
+  ACCESS_GROUP_POLICY:
+  ACCESS_PENDING_GROUPS:
   LOG_LEVEL:
   HEALTH_DEBUG:
   WORKERS:
@@ -69,10 +74,6 @@ services:
       # Telegram user ids (comma separated) of the bot's administrators: they
       # approve new users and groups (docs/usage.md, "Accesso al bot").
       BOT_ADMIN_IDS:
-      # Default access policies (the console and /criteri change them).
-      ACCESS_PRIVATE_POLICY:
-      ACCESS_GROUP_POLICY:
-      ACCESS_PENDING_GROUPS:
     # Cookies for sites that need a login: mount the exported cookies.txt
     # read-only and set YTDLP_COOKIES_PATH=/run/secrets/cookies.txt in .env.
     # volumes:

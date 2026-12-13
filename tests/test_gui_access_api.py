@@ -196,7 +196,7 @@ def test_pairing_code_is_shown_once(client):
     assert response.headers["cache-control"] == "no-store"
     body = response.json()
     code = body["code"]
-    assert len(code) == 9 and body["ttl_seconds"] == access.PAIRING_TTL_SECONDS
+    assert len(code) == 11 and body["ttl_seconds"] == access.PAIRING_TTL_SECONDS
     overview = client.get("/api/access").json()
     assert overview["pairing"]["active"] is True
     assert code not in json.dumps(overview)

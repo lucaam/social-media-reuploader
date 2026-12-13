@@ -133,7 +133,7 @@ class RedactTokenFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             return True  # malformed record: let the handler report it
         redacted = redact(message)
         if redacted != message:
@@ -251,7 +251,7 @@ def _build_form(
 async def _read_response(resp: aiohttp.ClientResponse) -> dict[str, Any]:
     try:
         data = await resp.json(content_type=None)
-    except ValueError, UnicodeDecodeError:  # JSONDecodeError is a ValueError
+    except (ValueError, UnicodeDecodeError):  # JSONDecodeError is a ValueError
         data = None
     if isinstance(data, dict) and "ok" in data:
         data["ok"] = data.get("ok") is True
@@ -299,7 +299,7 @@ def _retry_after(result: Mapping[str, Any]) -> float | None:
         return None
     try:
         return max(0.0, float(parameters["retry_after"]))
-    except KeyError, TypeError, ValueError:
+    except (KeyError, TypeError, ValueError):
         return None
 
 
@@ -445,7 +445,7 @@ def _reply_parameters(message_id: Any) -> dict[str, Any] | None:
         return None
     try:
         mid = int(message_id)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         logger.debug("Ignoring invalid reply_to_message_id %r", message_id)
         return None
     return {"message_id": mid, "allow_sending_without_reply": True}
@@ -473,7 +473,7 @@ def _to_int(value: Any) -> int | None:
         return None
     try:
         return round(float(value))
-    except TypeError, ValueError, OverflowError:
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
