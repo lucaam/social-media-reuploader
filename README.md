@@ -103,6 +103,34 @@ non riceve i normali messaggi dei gruppi. Disattiva la privacy mode
 (`/setprivacy` → *Disable* in @BotFather, poi rimuovi e riaggiungi il bot ai
 gruppi esistenti) oppure rendi il bot amministratore del gruppo.
 
+### Accesso al bot
+
+Per default non tutti possono usare il bot. Chi gli scrive in privato la prima
+volta chiede l'accesso agli **amministratori del bot**; quando qualcuno lo
+aggiunge a un gruppo o a un canale, il bot chiede di approvarlo. Gli
+amministratori sono utenti Telegram e decidono in due modi:
+
+- **sul bot**: con i pulsanti ✅ Approva, ❌ Rifiuta e 🚫 Blocca del messaggio di
+  richiesta, o con i comandi `/admin`, `/richieste`, `/autorizza`, `/blocca`,
+  `/promuovi`, `/criteri`;
+- **dalla console**: vista *Autorizzazioni*.
+
+Finché un gruppo è in attesa, il bot resta nel gruppo senza leggere i
+messaggi, oppure esce (`ACCESS_PENDING_GROUPS=leave`). Con
+`ACCESS_GROUP_POLICY=admins` solo gli amministratori possono aggiungerlo. Per
+ogni amministratore si sceglie se i gruppi a cui aggiunge il bot sono approvati
+subito o richiedono comunque una conferma. Il primo amministratore si nomina
+in uno di questi modi:
+
+- con `BOT_ADMIN_IDS`;
+- dalla console, con l'ID Telegram;
+- con un codice di abbinamento generato nella console e mandato al bot con
+  `/abbina`.
+
+All'aggiornamento i gruppi e gli utenti che usavano già il bot restano
+autorizzati (marcati "preesistente" nella console). Dettagli in
+[docs/usage.md](docs/usage.md#accesso-al-bot).
+
 ### Limiti
 
 - **Dimensione**: l'API cloud di Telegram accetta upload fino a 50 MB
@@ -253,6 +281,15 @@ mappa `env` di `values.yaml` (numeri e booleani vengono resi come stringhe).
 | `TELEGRAM_MAX_RETRIES` | `3` | Tentativi automatici su 429 (flood wait) ed errori di rete (0-10). Gli invii di media non vengono mai ripetuti dopo un timeout, per evitare doppi post. |
 | `REACTION_DISABLE_SECONDS` | `300` | Secondi per cui le reazioni restano disattivate in una chat dopo un rifiuto di Telegram. |
 | `TELEGRAM_API_BASE` | – | URL di un Bot API server locale (upload fino a 2 GB). |
+
+#### Accesso al bot
+
+| Variabile | Default | Descrizione |
+|---|---|---|
+| `BOT_ADMIN_IDS` | – | ID Telegram (separati da virgole) degli amministratori del bot: ricevono le richieste di accesso e approvano utenti e gruppi. Altri amministratori si nominano dalla console o con `/promuovi`; questi non si possono rimuovere da lì. Senza la console è l'unico modo per avere un amministratore. |
+| `ACCESS_PRIVATE_POLICY` | `approval` | Chat private: `open` (chiunque), `approval` (chi scrive la prima volta chiede l'accesso agli amministratori), `closed` (solo utenti autorizzati). È il valore predefinito: la console e `/criteri` lo cambiano (salvato nel database). |
+| `ACCESS_GROUP_POLICY` | `approval` | Gruppi e canali: `open` (chiunque può aggiungere il bot), `approval` (ogni gruppo va approvato), `admins` (solo gli amministratori del bot possono aggiungerlo, altrimenti esce subito). Predefinito come sopra. |
+| `ACCESS_PENDING_GROUPS` | `stay` | Gruppo in attesa di approvazione: `stay` (il bot resta e non legge i messaggi), `leave` (esce; una volta approvato può essere aggiunto di nuovo). Predefinito come sopra. |
 
 #### Log e health check
 

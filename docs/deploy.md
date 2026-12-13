@@ -344,6 +344,27 @@ aperta in un browser. Esempio con TikTok:
 Il file dà accesso all'account: tienilo con permessi `600` e fuori dai commit
 (`cookies.txt` è in `.gitignore`).
 
+### Amministratori del bot e accessi
+
+Per default il bot chiede l'approvazione per ogni nuovo utente e ogni nuovo
+gruppo ([Accesso al bot](usage.md#accesso-al-bot)). Le richieste si gestiscono
+dalla console (vista *Autorizzazioni*) o da Telegram, dagli amministratori del
+bot. Per averne uno subito, metti il tuo ID Telegram (lo scrive il bot a chi
+non è autorizzato) nella mappa `env`:
+
+```yaml
+env:
+  BOT_ADMIN_IDS: "123456789"
+  # facoltativi, sono i default: la console e /criteri li cambiano
+  ACCESS_PRIVATE_POLICY: approval
+  ACCESS_GROUP_POLICY: approval
+  ACCESS_PENDING_GROUPS: stay
+```
+
+In alternativa genera dalla console un codice di abbinamento e manda
+`/abbina <codice>` al bot in privato. Gli amministratori ricevono le richieste
+solo se hanno avviato una chat con il bot.
+
 ### Uscita da una VPN
 
 Con `vpn.enabled: true` il pod del bot ha un sidecar WireGuard e i download

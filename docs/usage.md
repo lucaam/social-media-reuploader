@@ -166,6 +166,79 @@ gruppo per i rifiuti.
   messaggio è già stato elaborato) e nelle chat private risponde "Richiesta
   annullata dall'amministratore del bot.".
 
+## Accesso al bot
+
+Il bot decide chi può usarlo con tre criteri. Ognuno ha un valore predefinito
+nella configurazione (`ACCESS_PRIVATE_POLICY`, `ACCESS_GROUP_POLICY`,
+`ACCESS_PENDING_GROUPS`) e un amministratore può cambiarlo dalla console o con
+`/criteri`. La scelta resta salvata nel database.
+
+| Criterio | Valori | Cosa succede |
+|---|---|---|
+| Chat private (`privati`) | `approval` (default) | Chi scrive al bot la prima volta riceve "accesso riservato" con il proprio ID Telegram e la richiesta arriva agli amministratori. Finché è in attesa, i suoi link non vengono scaricati. |
+| | `closed` | Nessuna richiesta: chi non è autorizzato riceve il proprio ID da comunicare a un amministratore. |
+| | `open` | Chiunque può usare il bot (come prima di questa funzione). |
+| Gruppi e canali (`gruppi`) | `approval` (default) | Quando qualcuno aggiunge il bot, il bot chiede l'approvazione agli amministratori. |
+| | `admins` | Solo gli amministratori del bot possono aggiungerlo. Se lo aggiunge qualcun altro, esce subito e avvisa gli amministratori, che possono autorizzare il gruppo con un pulsante. |
+| | `open` | Chiunque può aggiungere il bot. |
+| Gruppi in attesa (`attesa`) | `stay` (default) | Il bot resta nel gruppo e scrive che aspetta l'approvazione. Fino ad allora non legge i messaggi; a un `/help@bot` risponde che il gruppo è in attesa. Quando il gruppo viene approvato, il bot lo saluta e comincia a funzionare. |
+| | `leave` | Il bot esce subito. Quando il gruppo viene approvato, chi l'aveva aggiunto riceve un messaggio in privato e può aggiungerlo di nuovo, questa volta senza attesa. |
+
+**Decisioni.** Ogni richiesta ha tre possibili risposte:
+
+- **Approva / Autorizza**;
+- **Rifiuta**: l'utente viene avvisato; da un gruppo il bot esce. Si può chiedere
+  di nuovo dopo 24 ore; prima, il bot risponde che la richiesta è stata
+  rifiutata, oppure esce dal gruppo appena viene aggiunto;
+- **Blocca**: il bot ignora l'utente in silenzio, anche nei gruppi approvati, ed
+  esce dal gruppo ogni volta che viene aggiunto.
+
+Un gruppo o un utente si può anche autorizzare in anticipo con il suo ID: i
+gruppi hanno ID negativi, gli utenti positivi. Quando un gruppo diventa
+supergruppo e cambia ID, l'approvazione passa al nuovo ID.
+
+**Amministratori del bot.** Sono utenti Telegram e ricevono in privato un
+messaggio con i pulsanti per ogni richiesta. Le richieste sono al massimo 20
+all'ora: oltre, restano solo in `/richieste` e nella console. Il messaggio
+viene aggiornato con l'esito della decisione, chiunque l'abbia presa. Un
+amministratore deve aver avviato una chat con il bot, altrimenti Telegram non
+gli consegna i messaggi. Si nominano in tre modi:
+
+- `BOT_ADMIN_IDS` nella configurazione: questi non si rimuovono dalla console
+  né dal bot;
+- dalla console o con `/promuovi <id>`;
+- con un **codice di abbinamento**: la console lo genera e lo mostra una volta
+  sola. Chi manda `/abbina <codice>` al bot in privato entro 10 minuti diventa
+  amministratore. Il bot cancella il messaggio con il codice, e il codice vale
+  una volta sola. Dopo 10 tentativi sbagliati viene annullato, e ogni utente
+  ha al massimo 5 tentativi all'ora.
+
+Per ogni amministratore si sceglie se **aggiunge il bot ai gruppi senza
+conferma**. Se l'opzione è attiva, i gruppi a cui lo aggiunge sono approvati
+subito; se è spenta (il default), arriva comunque la richiesta da confermare.
+L'opzione si cambia dalla console o con `/autoapprova`.
+
+**Comandi da amministratore** (solo in privato; Telegram li mostra nel menu
+degli amministratori):
+
+| Comando | Cosa fa |
+|---|---|
+| `/admin` | Riepilogo, criteri attuali e comandi |
+| `/richieste` | Le richieste in attesa, con i pulsanti |
+| `/utenti [attesa\|autorizzati\|rifiutati\|bloccati]`, `/gruppi [...]` | Elenchi con ID e stato |
+| `/autorizza <id>`, `/rifiuta <id>`, `/blocca <id>` | Decide su un utente (ID positivo) o un gruppo (ID negativo) |
+| `/promuovi <id> [si\|no]`, `/rimuovi_admin <id>`, `/admins` | Amministratori (il secondo argomento: gruppi senza conferma) |
+| `/autoapprova [<id>] si\|no` | Gruppi senza conferma per sé o per un altro amministratore |
+| `/criteri [privati\|gruppi\|attesa <valore>]` | Mostra o cambia i criteri. I valori sono `aperto`, `approvazione`, `chiuso`, `solo_admin`, `resta`, `esci`; `predefinito` torna alla configurazione. |
+
+**Aggiornamento da una versione precedente.** I gruppi e i canali in cui il
+bot ha già scaricato qualcosa, e gli utenti che l'hanno usato in privato,
+restano autorizzati: la console li marca "preesistente", così puoi
+rivederli. Un gruppo in cui il bot era già entrato ma non ha mai scaricato
+nulla diventa una richiesta al primo messaggio. Senza amministratori le
+richieste si gestiscono solo dalla console: il bot lo scrive nei log
+all'avvio.
+
 ## Limiti
 
 | Limite | Default | Variabile |
@@ -235,7 +308,8 @@ menu laterale (un pannello a scomparsa sul telefono) e queste sezioni:
 | **Richieste** | Tutte le richieste, con filtri per stato, sito, tipo di contenuto, errore, versione, backend, chat e date (conservati nell'indirizzo, che si può condividere), ordinamento, selezione multipla per rimettere in coda o annullare ed esportazione CSV/JSON. |
 | **Chat e limiti** | Ogni chat con i suoi numeri e lo stato del limite di frequenza; sblocco di una chat o di tutte, con o senza rimessa in coda dei link rifiutati. |
 | **Attività** | Il registro: chi ha fatto cosa e quando (azioni amministrative, accessi, richieste, limiti, manutenzione). |
-| **Accessi** | La tua sessione, le sessioni attive (anche quelle concluse) da terminare, gli utenti e i loro ruoli. |
+| **Autorizzazioni** | Chi può usare il bot su Telegram (vedi [Accesso al bot](#accesso-al-bot)): le richieste in attesa da approvare, rifiutare o bloccare; gli amministratori del bot, con l'opzione "senza conferma" e il codice di abbinamento; gli utenti e i gruppi con il loro stato, anche da autorizzare in anticipo per ID; i criteri di accesso. |
+| **Accessi** | La tua sessione, le sessioni attive (anche quelle concluse) da terminare, gli utenti della console e i loro ruoli. |
 | **Sistema** | Versioni, avvisi di configurazione, impostazioni di accesso, limiti effettivi, impostazioni del bot, preferenze della console e pulizia dello storico. |
 
 Grafici, filtro "Sito", dettaglio delle chat ed esportazione raggruppano le

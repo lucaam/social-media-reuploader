@@ -202,6 +202,20 @@ env:
   # Base URL of a local Bot API server (uploads up to 2 GB).
   TELEGRAM_API_BASE: null
 
+  # --- Access control ----------------------------------------------------------
+  # Telegram user ids (comma separated) that are always administrators of the
+  # bot: they get the access requests and approve users and groups. More
+  # admins can be named from the console or the bot (/promuovi); these cannot
+  # be removed there. A quoted string, e.g. "123456789,987654321".
+  BOT_ADMIN_IDS: null
+  # Default policies (the console and /criteri change them, stored in the DB):
+  # private chats open | approval (default) | closed; groups and channels
+  # open | approval (default) | admins; a group waiting for approval
+  # stay (default: the bot stays and ignores its messages) | leave.
+  ACCESS_PRIVATE_POLICY: null
+  ACCESS_GROUP_POLICY: null
+  ACCESS_PENDING_GROUPS: null
+
   # --- Logging / health ------------------------------------------------------
   # DEBUG, INFO, WARNING, ERROR or CRITICAL.
   LOG_LEVEL: INFO

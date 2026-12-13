@@ -53,7 +53,7 @@ from urllib.parse import urlsplit
 from aiogram import Bot, Router
 from aiogram.types import ErrorEvent, Message
 
-from . import config, metrics, providers, telegram_api
+from . import access, config, metrics, providers, telegram_api
 from .providers import LinkCheck, ProviderMatch, Rejection
 
 logger = logging.getLogger(__name__)
@@ -341,12 +341,14 @@ def help_text(
     *,
     reads_all_group_messages: bool = False,
     bot_username: str | None = None,
+    groups_need_approval: bool = False,
 ) -> str:
     """Answer to /start and /help in private chats.
 
     ``reads_all_group_messages`` is getMe's ``can_read_all_group_messages``
     (the group privacy mode is off): the "Gruppi" paragraph says whether
-    the bot sees every link of a group.
+    the bot sees every link of a group. ``groups_need_approval``: the group
+    policy is not ``open`` (src/access.py), a new group must be approved.
     """
     max_mb = max(1, getattr(config, "TELEGRAM_MAX_FILE_SIZE", 50 * _MIB) // _MIB)
     max_duration = int(getattr(config, "MAX_DURATION_SECONDS", 0) or 0)
@@ -406,6 +408,11 @@ def help_text(
             "amministratore oppure se la modalità privacy del bot è disattivata. "
             f"Altrimenti rispondi al messaggio con il link scrivendo {command}."
         )
+    if groups_need_approval:
+        groups += (
+            " Un amministratore del bot deve approvare ogni nuovo gruppo prima "
+            "che io ne legga i messaggi."
+        )
     lines += [
         "",
         "Gruppi",
@@ -416,7 +423,9 @@ def help_text(
             "Per elaborare un link salvo l'ID della chat e del messaggio, l'ID "
             "Telegram di chi l'ha mandato, il link e il testo del messaggio che "
             "lo accompagna (lo uso come didascalia). I messaggi senza link "
-            "non vengono salvati."
+            "non vengono salvati. Per il controllo degli accessi salvo anche "
+            "nome e username di chi chiede l'accesso o mi aggiunge a un gruppo, "
+            "e il nome dei gruppi."
         ),
     ]
     if not getattr(config, "KEEP_DOWNLOADED_FILES", False):
@@ -944,10 +953,12 @@ async def on_start_or_help(
     reads_all = _reads_all(bot_info)
     username = _bot_username(bot_info)
     if message.chat.type == PRIVATE:
+        policies = await asyncio.to_thread(access.policies)
         text = help_text(
             await _sites_text(),
             reads_all_group_messages=reads_all,
             bot_username=username,
+            groups_need_approval=policies["groups"] != "open",
         )
         await _send_text(bot, message.chat.id, text)
         return

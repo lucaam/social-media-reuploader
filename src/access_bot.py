@@ -213,7 +213,9 @@ def actor_label(actor: str | None) -> str:
         return "criterio di accesso"
     if text in ("config", "migration"):
         return "configurazione"
-    return f"{text or 'console'} (console)"
+    if text.startswith("gui:oauth:"):
+        return f"{text.removeprefix('gui:oauth:')} (console)"
+    return "la console"
 
 
 def request_text(kind: str, subject_id: int) -> str | None:
@@ -995,12 +997,14 @@ class AccessAgent:
             self._wake.set()
 
     async def start(self) -> None:
+        """Sync ``BOT_ADMIN_IDS`` (before any update is handled), then run the
+        outbox in the background (the admins' menus first)."""
         if self._task is not None:
             return
         self._wake = asyncio.Event()
-        await self._startup()
+        admins = await self._sync_admins()
         self._task = asyncio.get_running_loop().create_task(
-            self._loop(), name="access-outbox"
+            self._loop(admins), name="access-outbox"
         )
 
     async def stop(self) -> None:
@@ -1012,18 +1016,16 @@ class AccessAgent:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
 
-    async def _startup(self) -> None:
+    async def _sync_admins(self) -> list[int]:
         try:
             await db.aio(access.sync_config_admins, config.BOT_ADMIN_IDS)
             admins = await db.aio(access.admin_ids)
+            pol = await db.aio(access.policies)
         except Exception:
             logger.warning("Cannot read the administrators of the bot", exc_info=True)
-            return
+            return []
         if not admins:
             logger.warning(NO_ADMINS_LOG)
-        for user_id in admins:
-            await self._admin_menu(user_id, admin=True)
-        pol = await db.aio(access.policies)
         logger.info(
             "Access control: private %s, groups %s, waiting groups %s, %d admin(s)",
             pol["private"],
@@ -1031,10 +1033,16 @@ class AccessAgent:
             pol["pending_groups"],
             len(admins),
         )
+        return admins
 
-    async def _loop(self) -> None:
+    async def _loop(self, admins: Sequence[int] = ()) -> None:
         event = self._wake
         assert event is not None
+        for user_id in admins:
+            if self._stopping:
+                return
+            with contextlib.suppress(Exception):
+                await self._admin_menu(user_id, admin=True)
         while not self._stopping:
             event.clear()
             try:

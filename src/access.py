@@ -535,10 +535,12 @@ def _search(q: str | None, columns: Iterable[str]) -> tuple[str, list[Any]]:
     params: list[Any] = [pattern] * len(clauses)
     id_column = "user_id" if "first_name" in columns else "chat_id"
     try:
-        clauses.append(f"{id_column} = ?")
-        params.append(int(text))
+        number = int(text)
     except ValueError:
-        pass
+        number = None
+    if number is not None and abs(number) < 2**63:
+        clauses.append(f"{id_column} = ?")
+        params.append(number)
     return "(" + " OR ".join(clauses) + ")", params
 
 
@@ -917,7 +919,12 @@ def on_bot_removed(chat_id: int) -> None:
 
 
 def migrate_chat(old_id: int, new_id: int) -> bool:
-    """A group became a supergroup (new id): the new id inherits the status."""
+    """A group became a supergroup (new id): the new id inherits the status.
+
+    The first message of the new supergroup can arrive before the migration
+    notice and make a request for the new id: such an automatic request is
+    replaced by the old group's decision.
+    """
     if old_id == new_id:
         return False
     now = _now()
@@ -925,13 +932,21 @@ def migrate_chat(old_id: int, new_id: int) -> bool:
         old = _chat_row(conn, old_id)
         if old is None:
             return False
-        if _chat_row(conn, new_id) is None:
+        new = _chat_row(conn, new_id)
+        automatic = (
+            new is not None
+            and new["status"] == "pending"
+            and new["source"] == "message"
+            and old["status"] != "pending"
+        )
+        if new is None or automatic:
+            conn.execute("DELETE FROM tg_chats WHERE chat_id = ?", (new_id,))
             conn.execute(
                 """INSERT INTO tg_chats (chat_id, chat_type, title, username, status,
                        added_by, is_member, source, requested_at, decided_at,
                        decided_by, created_at, updated_at)
                    SELECT ?, 'supergroup', title, username, status, added_by,
-                       is_member, source, requested_at, decided_at, decided_by,
+                       1, source, requested_at, decided_at, decided_by,
                        created_at, ?
                    FROM tg_chats WHERE chat_id = ?""",
                 (new_id, now, old_id),
