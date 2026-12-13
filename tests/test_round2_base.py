@@ -75,7 +75,7 @@ def database_at(path, version):
 
 def assert_migrated(path, ids):
     with db.connect() as conn:
-        assert db._user_version(conn) == db.SCHEMA_VERSION == 7
+        assert db._user_version(conn) == db.SCHEMA_VERSION >= 7
         assert NEW_COLUMNS <= db._table_columns(conn, "requests")
         for name in NEW_INDEXES:
             assert db._index_exists(conn, name)

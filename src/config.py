@@ -122,6 +122,39 @@ def env_list(name: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     return tuple(part.strip() for part in value.split(",") if part.strip())
 
 
+def env_id_list(name: str) -> tuple[int, ...]:
+    """Comma-separated positive integer ids (Telegram user ids), deduplicated.
+
+    Invalid entries are dropped with a warning (the others are kept).
+    """
+    ids: list[int] = []
+    for part in env_list(name):
+        try:
+            value = int(part)
+        except ValueError:
+            value = 0
+        if value <= 0 or value >= 2**53:
+            CONFIG_WARNINGS.append(
+                f"{name}: {part!r} is not a Telegram user id (a positive number);"
+                " ignored"
+            )
+            continue
+        if value not in ids:
+            ids.append(value)
+    return tuple(ids)
+
+
+def env_choice(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """One of ``choices`` (case-insensitive); anything else gives ``default``."""
+    value = (env_str(name, default) or default).lower()
+    if value not in choices:
+        CONFIG_WARNINGS.append(
+            f"{name}={value!r} is invalid (use {', '.join(choices)}); using {default!r}"
+        )
+        return default
+    return value
+
+
 def parse_rate_limits(raw: str | None, default: tuple[tuple[int, int], ...]):
     """Parse ``"1/10,3/60,5/3600"`` into ``((1, 10), (3, 60), (5, 3600))``.
 
@@ -233,6 +266,32 @@ TELEGRAM_MAX_RETRIES: int = env_int("TELEGRAM_MAX_RETRIES", 3, minimum=0, maximu
 REACTION_DISABLE_SECONDS: int = env_int("REACTION_DISABLE_SECONDS", 300, minimum=0)
 # Base URL of the Bot API (set it to a local Bot API server to upload up to 2 GB).
 TELEGRAM_API_BASE: str | None = env_str("TELEGRAM_API_BASE")
+
+# ---------------------------------------------------------------------------
+# Access control (src/access.py)
+# ---------------------------------------------------------------------------
+# Telegram user ids that are always administrators of the bot (comma
+# separated): they approve groups and users. The GUI and the bot's admin
+# commands add more; these cannot be removed there.
+BOT_ADMIN_IDS: tuple[int, ...] = env_id_list("BOT_ADMIN_IDS")
+# Defaults of the access policies, used until an administrator changes them
+# from the GUI or with /criteri (the choice is stored in the database).
+# Private chats: "open" (anyone), "approval" (unknown users ask the admins),
+# "closed" (only users an admin authorised).
+ACCESS_PRIVATE_POLICY: str = env_choice(
+    "ACCESS_PRIVATE_POLICY", "approval", ("open", "approval", "closed")
+)
+# Groups and channels: "open" (anyone can add the bot), "approval" (an admin
+# approves every group), "admins" (only bot admins can add it, others make it
+# leave at once).
+ACCESS_GROUP_POLICY: str = env_choice(
+    "ACCESS_GROUP_POLICY", "approval", ("open", "approval", "admins")
+)
+# A group waiting for approval: "stay" (the bot stays and ignores its
+# messages) or "leave" (it leaves; once approved it can be added again).
+ACCESS_PENDING_GROUPS: str = env_choice(
+    "ACCESS_PENDING_GROUPS", "stay", ("stay", "leave")
+)
 
 # ---------------------------------------------------------------------------
 # Logging / health
@@ -520,4 +579,8 @@ def summary() -> dict:
         "fallback_with_cookies": FALLBACK_WITH_COOKIES,
         "fallback_timeout": FALLBACK_TIMEOUT,
         "fallback_rate_limit": FALLBACK_RATE_LIMIT,
+        "bot_admins_configured": len(BOT_ADMIN_IDS),
+        "access_private_policy_default": ACCESS_PRIVATE_POLICY,
+        "access_group_policy_default": ACCESS_GROUP_POLICY,
+        "access_pending_groups_default": ACCESS_PENDING_GROUPS,
     }

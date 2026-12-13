@@ -58,6 +58,7 @@ from aiohttp import web
 
 from . import (
     __version__,
+    access_bot,
     config,
     cpu,
     db,
@@ -210,19 +211,33 @@ def _update_chat_id(update: TelegramObject) -> int | None:
 
 
 def create_dispatcher(
-    pool: handlers.SubmitPool, *, bot_info: dict[str, Any] | None = None
+    pool: handlers.SubmitPool,
+    *,
+    bot_info: dict[str, Any] | None = None,
+    access_agent: access_bot.AccessAgent | None = None,
 ) -> Dispatcher:
     """The aiogram dispatcher used in both modes.
 
-    Handlers get ``pool`` (the :class:`~src.worker.WorkerPool`) and
-    ``bot_info`` (the getMe result, set at startup) from the workflow data.
+    Handlers get ``pool`` (the :class:`~src.worker.WorkerPool`), ``bot_info``
+    (the getMe result, set at startup) and ``access_agent`` (the access
+    outbox runner, woken after a decision) from the workflow data. The
+    access handlers (:mod:`src.access_bot`) run first; the link and help
+    handlers only behind the access gate.
     """
-    dispatcher = Dispatcher(disable_fsm=True, pool=pool, bot_info=bot_info)
+    dispatcher = Dispatcher(
+        disable_fsm=True, pool=pool, bot_info=bot_info, access_agent=access_agent
+    )
     tracker = UpdateTracker()
     dispatcher.update.outer_middleware(tracker)
     dispatcher.update.outer_middleware(ChatOrder())
     dispatcher[TRACKER_KEY] = tracker
-    dispatcher.include_router(handlers.create_router())
+    dispatcher.include_router(access_bot.create_router())
+    router = handlers.create_router()
+    router.message.middleware(access_bot.AccessGate())
+    router.channel_post.middleware(access_bot.AccessGate())
+    router.edited_message.middleware(access_bot.AccessGate(edited=True))
+    router.edited_channel_post.middleware(access_bot.AccessGate(edited=True))
+    dispatcher.include_router(router)
     return dispatcher
 
 
@@ -442,6 +457,7 @@ class BotApp:
         self._backfill_stop = threading.Event()
         self._backfill_task: asyncio.Task[None] | None = None
         self._commands_task: asyncio.Task[None] | None = None
+        self._access: access_bot.AccessAgent | None = None
 
     # -- public -------------------------------------------------------------
     @property
@@ -501,7 +517,10 @@ class BotApp:
         # The worker heartbeat must report the mode the bot really runs in
         # (python -m src.main forces webhook mode whatever config.MODE says).
         self._pool.mode = self.mode
-        dispatcher = self._dispatcher = create_dispatcher(self._pool)
+        self._access = access_bot.AccessAgent(self.token)
+        dispatcher = self._dispatcher = create_dispatcher(
+            self._pool, access_agent=self._access
+        )
 
         app = http_server.create_app(self.state)
         if self._webhook is not None:
@@ -523,6 +542,7 @@ class BotApp:
         # The worker heartbeat tells the console whether the bot can see the
         # links of groups (getMe's can_read_all_group_messages).
         self._pool.bot_info = me
+        self._access.bot_info = me
         self._commands_task = asyncio.create_task(
             self._register_commands(), name="set-my-commands"
         )
@@ -532,6 +552,9 @@ class BotApp:
         self._pool_start_attempted = True
         await self._pool.start()
         self.state.pool_started = True
+        if self._stop.is_set():
+            return
+        await self._access.start()
         if self._stop.is_set():
             return
         if self.mode == "webhook":
@@ -727,6 +750,7 @@ class BotApp:
         logger.info("Shutting down")
         await self._stop_receiving()
         await self._drain_handlers()
+        await self._stop_access()
         await self._stop_pool()
         await self._stop_backfill()
         await self._stop_commands()
@@ -786,6 +810,14 @@ class BotApp:
         if not task.done():
             task.cancel()
             await asyncio.wait({task})
+
+    async def _stop_access(self) -> None:
+        if self._access is None:
+            return
+        try:
+            await self._access.stop()
+        except Exception:
+            logger.exception("Error while stopping the access outbox")
 
     async def _stop_pool(self) -> None:
         if self._pool is None or not self._pool_start_attempted:

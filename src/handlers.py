@@ -1,4 +1,4 @@
-"""aiogram handlers of the bot: links in messages, commands, group welcome.
+"""aiogram handlers of the bot: links in messages and the help commands.
 
 The same :class:`aiogram.Router` serves polling and webhook mode (see
 :func:`src.bot.create_dispatcher`). Handlers receive the worker pool
@@ -50,11 +50,10 @@ from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, Protocol
 from urllib.parse import urlsplit
 
-from aiogram import Bot, F, Router
-from aiogram.filters import JOIN_TRANSITION, ChatMemberUpdatedFilter
-from aiogram.types import ChatMemberUpdated, ErrorEvent, Message
+from aiogram import Bot, Router
+from aiogram.types import ErrorEvent, Message
 
-from . import config, metrics, providers, telegram_api
+from . import access, config, metrics, providers, telegram_api
 from .providers import LinkCheck, ProviderMatch, Rejection
 
 logger = logging.getLogger(__name__)
@@ -84,6 +83,7 @@ ALLOWED_UPDATES: tuple[str, ...] = (
     "channel_post",
     "edited_channel_post",
     "my_chat_member",
+    "callback_query",
 )
 # Reaction added to a message whose links cannot be downloaded.
 REJECT_REACTION = "\U0001f44e"  # 👎
@@ -341,12 +341,14 @@ def help_text(
     *,
     reads_all_group_messages: bool = False,
     bot_username: str | None = None,
+    groups_need_approval: bool = False,
 ) -> str:
     """Answer to /start and /help in private chats.
 
     ``reads_all_group_messages`` is getMe's ``can_read_all_group_messages``
     (the group privacy mode is off): the "Gruppi" paragraph says whether
-    the bot sees every link of a group.
+    the bot sees every link of a group. ``groups_need_approval``: the group
+    policy is not ``open`` (src/access.py), a new group must be approved.
     """
     max_mb = max(1, getattr(config, "TELEGRAM_MAX_FILE_SIZE", 50 * _MIB) // _MIB)
     max_duration = int(getattr(config, "MAX_DURATION_SECONDS", 0) or 0)
@@ -406,6 +408,11 @@ def help_text(
             "amministratore oppure se la modalità privacy del bot è disattivata. "
             f"Altrimenti rispondi al messaggio con il link scrivendo {command}."
         )
+    if groups_need_approval:
+        groups += (
+            " Un amministratore del bot deve approvare ogni nuovo gruppo prima "
+            "che io ne legga i messaggi."
+        )
     lines += [
         "",
         "Gruppi",
@@ -416,7 +423,9 @@ def help_text(
             "Per elaborare un link salvo l'ID della chat e del messaggio, l'ID "
             "Telegram di chi l'ha mandato, il link e il testo del messaggio che "
             "lo accompagna (lo uso come didascalia). I messaggi senza link "
-            "non vengono salvati."
+            "non vengono salvati. Per il controllo degli accessi salvo anche "
+            "nome e username di chi chiede l'accesso o mi aggiunge a un gruppo, "
+            "e il nome dei gruppi."
         ),
     ]
     if not getattr(config, "KEEP_DOWNLOADED_FILES", False):
@@ -944,29 +953,17 @@ async def on_start_or_help(
     reads_all = _reads_all(bot_info)
     username = _bot_username(bot_info)
     if message.chat.type == PRIVATE:
+        policies = await asyncio.to_thread(access.policies)
         text = help_text(
             await _sites_text(),
             reads_all_group_messages=reads_all,
             bot_username=username,
+            groups_need_approval=policies["groups"] != "open",
         )
         await _send_text(bot, message.chat.id, text)
         return
     text = group_help_text(reads_all_group_messages=reads_all, bot_username=username)
     await _send_text(bot, message.chat.id, text, reply_to=message.message_id)
-
-
-async def on_added_to_group(
-    event: ChatMemberUpdated, bot: Bot, bot_info: dict[str, Any] | None = None
-) -> None:
-    """Greet a group once, when the bot becomes a member of it."""
-    is_admin = event.new_chat_member.status in ("administrator", "creator")
-    logger.info("Added to %s chat=%s", event.chat.type, event.chat.id)
-    text = welcome_text(
-        await _sites_text(),
-        needs_admin_hint=not (is_admin or _reads_all(bot_info)),
-        bot_username=_bot_username(bot_info),
-    )
-    await _send_text(bot, event.chat.id, text)
 
 
 async def on_error(event: ErrorEvent) -> bool:
@@ -988,11 +985,7 @@ def create_router() -> Router:
     router.edited_message.register(on_edited_message)
     router.channel_post.register(on_message)
     router.edited_channel_post.register(on_edited_message)
-    router.my_chat_member.register(
-        on_added_to_group,
-        ChatMemberUpdatedFilter(JOIN_TRANSITION),
-        F.chat.type.in_(GROUP_TYPES),
-    )
+    # Joining a group is handled by src.access_bot (greet, ask or leave).
     router.errors.register(on_error)
     return router
 

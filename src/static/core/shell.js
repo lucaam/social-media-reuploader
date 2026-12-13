@@ -9,14 +9,16 @@ import { chooseDialog } from './dialog.js'
 import { announce, h, icon, internalLink, refreshRelativeTimes } from './dom.js'
 import { fmtAgo, fmtSeconds } from './format.js'
 import { AUTH_METHOD, LIVE_STATE, WORKER_STATE } from './labels.js'
-import { startLive, stopLive } from './live.js'
+import { onEvents as onLiveEvents, onResync, startLive, stopLive } from './live.js'
 import { bindMenu } from './menu.js'
-import { href, navigate, openOverlay, startRouter, stopRouter } from './router.js'
+import { currentRoute, href, navigate, openOverlay, startRouter, stopRouter } from './router.js'
 import * as store from './state.js'
 import { getPref, getPrivacy, setPref, setPrivacy } from './theme.js'
-import { VIEWS, disposeAll, mountViews, refreshCurrent, showView } from './views.js'
+import { VIEWS, availableModules, disposeAll, mountViews, refreshCurrent, showView } from './views.js'
 
 const LIVE_BANNER_DELAY_MS = 10000
+const ACCESS_BADGE_EVENTS = new Set(['access_requested', 'access_decided', 'access_admin_changed'])
+const ACCESS_BADGE_DELAY_MS = 1000
 const SESSION_WARNING_MS = 10 * 60 * 1000
 const TICK_MS = 15000
 
@@ -26,6 +28,7 @@ let bound = false
 let subscriptions = []
 let timers = []
 let liveBannerTimer = null
+let accessBadgeTimer = null
 const navBadges = new Map() // view id -> { value, tone }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +448,28 @@ async function loadRuntimeConfig () {
   } catch (error) { /* the Sistema view shows the error */ }
 }
 
+/**
+ * The bot-access requests waiting for a decision, next to "Autorizzazioni"
+ * also while that view is not open (when it is, its own reloads set the
+ * badge). Reloaded on the access events, after a reconnection and, without
+ * live updates, at every tick.
+ */
+async function loadAccessBadge (background) {
+  if (!running || currentRoute().view === 'authorization' || !availableModules().has('authorization')) return
+  try {
+    const data = await api.get('api/access', null, { quiet: true, background: Boolean(background) })
+    if (running) setNavBadge('authorization', Number(data && data.counts && data.counts.pending) || null, 'warning')
+  } catch (error) { /* the view shows the error */ }
+}
+
+function reloadAccessBadgeSoon () {
+  if (accessBadgeTimer) return
+  accessBadgeTimer = setTimeout(() => {
+    accessBadgeTimer = null
+    loadAccessBadge(true)
+  }, ACCESS_BADGE_DELAY_MS)
+}
+
 async function loadWorker () {
   try {
     store.set('worker', await api.get('api/worker', null, { quiet: true }))
@@ -470,7 +495,9 @@ export async function startShell (me) {
     store.subscribe('live', renderLive),
     store.subscribe('runtimeConfig', renderConfig),
     store.subscribe('updateAvailable', renderUpdate),
-    store.subscribe('me', (value) => { if (value && value.is_admin) renderUser(value) })
+    store.subscribe('me', (value) => { if (value && value.is_admin) renderUser(value) }),
+    onLiveEvents((events) => { if (events.some((event) => ACCESS_BADGE_EVENTS.has(event.type))) reloadAccessBadgeSoon() }),
+    onResync(reloadAccessBadgeSoon)
   ]
   renderLive(store.get('live') || 'connecting')
   timers = [
@@ -480,11 +507,12 @@ export async function startShell (me) {
       const worker = store.get('worker')
       if (worker) renderWorker(worker)
       renderSession()
+      if (store.get('live') !== 'online') reloadAccessBadgeSoon()
     }, TICK_MS)
   ]
   startRouter(onRoute)
   startLive()
-  await Promise.all([loadWorker(), loadRuntimeConfig()])
+  await Promise.all([loadWorker(), loadRuntimeConfig(), loadAccessBadge(false)])
 }
 
 /** Logout or 401: close the socket, the overlays and the dialogs; dispose the views. */
@@ -500,6 +528,8 @@ export function stopShell () {
   timers = []
   clearTimeout(liveBannerTimer)
   liveBannerTimer = null
+  clearTimeout(accessBadgeTimer)
+  accessBadgeTimer = null
   closeDrawer()
   for (const dialog of document.querySelectorAll('dialog.smr-dialog')) {
     dialog.dispatchEvent(new Event('cancel', { cancelable: true }))

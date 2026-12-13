@@ -29,6 +29,7 @@ VIEWS = [
     ("requests", "Richieste"),
     ("chats", "Chat e limiti"),
     ("activity", "Attività"),
+    ("authorization", "Autorizzazioni"),
     ("access", "Accessi"),
     ("system", "Sistema"),
 ]

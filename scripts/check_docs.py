@@ -33,7 +33,8 @@ README = ROOT / "README.md"
 VALUES = ROOT / "charts" / "social-media-reuploader" / "values.yaml"
 
 CONFIG_READ = re.compile(
-    r"\b(?:env_str|env_bool|env_int|env_float|env_list|_raw)\(\s*\"([A-Z][A-Z0-9_]*)\""
+    r"\b(?:env_str|env_bool|env_int|env_float|env_list|env_id_list|env_choice|_raw)"
+    r"\(\s*\"([A-Z][A-Z0-9_]*)\""
 )
 DIRECT_READ = re.compile(
     r"os\.(?:environ\.get|getenv)\(\s*\"([A-Z][A-Z0-9_]*)\"|os\.environ\[\s*\"([A-Z][A-Z0-9_]*)\"\s*\]"

@@ -50,14 +50,17 @@ __all__ = [
     "ALLOWED_REACTIONS",
     "DEFAULT_API_BASE",
     "RedactTokenFilter",
+    "answer_callback_query",
     "api_base",
     "call",
     "delete_message",
+    "delete_my_commands",
     "delete_webhook",
     "edit_message_text",
     "get_me",
     "get_webhook_info",
     "install_log_redaction",
+    "leave_chat",
     "normalize_reaction",
     "redact",
     "send_audio",
@@ -534,8 +537,12 @@ async def send_message(
     parse_mode: str | None = None,
     disable_web_page_preview: bool = True,
     disable_notification: bool | None = None,
+    reply_markup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """sendMessage; replies never fail when the original message was deleted."""
+    """sendMessage; replies never fail when the original message was deleted.
+
+    ``reply_markup``: e.g. ``{"inline_keyboard": [[{"text", "callback_data"}]]}``.
+    """
     params = {
         "chat_id": chat_id,
         "text": _truncate(text, MAX_MESSAGE_LENGTH),
@@ -545,6 +552,7 @@ async def send_message(
             {"is_disabled": True} if disable_web_page_preview else None
         ),
         "disable_notification": disable_notification,
+        "reply_markup": dict(reply_markup) if reply_markup is not None else None,
     }
     return await call(token, "sendMessage", params)
 
@@ -557,8 +565,12 @@ async def edit_message_text(
     *,
     parse_mode: str | None = None,
     disable_web_page_preview: bool = True,
+    reply_markup: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """editMessageText; an unchanged text counts as success."""
+    """editMessageText; an unchanged text counts as success.
+
+    Without ``reply_markup`` the inline keyboard of the message is removed.
+    """
     params = {
         "chat_id": chat_id,
         "message_id": message_id,
@@ -567,6 +579,7 @@ async def edit_message_text(
         "link_preview_options": (
             {"is_disabled": True} if disable_web_page_preview else None
         ),
+        "reply_markup": dict(reply_markup) if reply_markup is not None else None,
     }
     result = await call(token, "editMessageText", params)
     description = str(result.get("description") or "").lower()
@@ -581,6 +594,27 @@ async def delete_message(
     return await call(
         token, "deleteMessage", {"chat_id": chat_id, "message_id": message_id}
     )
+
+
+async def leave_chat(token: str, chat_id: int | str) -> dict[str, Any]:
+    """leaveChat: the bot leaves a group, supergroup or channel."""
+    return await call(token, "leaveChat", {"chat_id": chat_id})
+
+
+async def answer_callback_query(
+    token: str,
+    callback_query_id: str,
+    text: str | None = None,
+    *,
+    show_alert: bool | None = None,
+) -> dict[str, Any]:
+    """answerCallbackQuery: stops the button's spinner, optionally with a toast."""
+    params = {
+        "callback_query_id": callback_query_id,
+        "text": _truncate(text, 200) if text else None,
+        "show_alert": show_alert,
+    }
+    return await call(token, "answerCallbackQuery", params)
 
 
 # ---------------------------------------------------------------------------
@@ -1047,6 +1081,14 @@ async def set_my_commands(
         "language_code": language_code,
     }
     return await call(token, "setMyCommands", params)
+
+
+async def delete_my_commands(
+    token: str, *, scope: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """deleteMyCommands: the scope falls back to the broader menus."""
+    params = {"scope": dict(scope) if scope is not None else None}
+    return await call(token, "deleteMyCommands", params)
 
 
 # ---------------------------------------------------------------------------

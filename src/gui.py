@@ -67,7 +67,7 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
-from . import __version__, config, db, gui_auth, gui_queries, ws_broadcast
+from . import __version__, access, config, db, gui_auth, gui_queries, ws_broadcast
 from .gui_auth import AuthError, AuthMethod, AuthSettings, Principal
 
 logger = logging.getLogger(__name__)
@@ -1746,6 +1746,211 @@ def delete_user(
     _change_user(_state(request), user_id, None)
     logger.info("%s deleted user %s", principal.actor, user_id)
     return {"ok": True, "id": user_id}
+
+
+# Access control of the bot (src/access.py) -----------------------------------
+# Telegram ids: users are positive, groups and channels negative; both stay
+# within the 53 bits Telegram guarantees (JSON numbers in the browser).
+TG_ID_MAX = 2**53 - 1
+TgUserId = Annotated[int, Field(ge=1, le=TG_ID_MAX)]
+TgChatId = Annotated[int, Field(ge=-TG_ID_MAX, le=-1)]
+TgUserPath = Annotated[int, fastapi.Path(ge=1, le=TG_ID_MAX)]
+TgChatPath = Annotated[int, fastapi.Path(ge=-TG_ID_MAX, le=-1)]
+AccessStatusQuery = Annotated[str | None, Query(max_length=16)]
+DecisionField = Annotated[str, Field(max_length=16)]
+
+
+class AccessDecisionBody(_Body):
+    decision: DecisionField
+
+
+class AccessUserBody(_Body):
+    user_id: TgUserId
+    decision: DecisionField = "allow"
+
+
+class AccessChatBody(_Body):
+    chat_id: TgChatId
+    decision: DecisionField = "allow"
+
+
+class AccessAdminBody(_Body):
+    user_id: TgUserId
+    auto_approve_groups: bool = False
+
+
+class AccessAdminUpdateBody(_Body):
+    auto_approve_groups: bool
+
+
+class AccessPoliciesBody(_Body):
+    private: str | None = Field(default=None, max_length=16)
+    groups: str | None = Field(default=None, max_length=16)
+    pending_groups: str | None = Field(default=None, max_length=16)
+
+
+@contextlib.contextmanager
+def _access_errors() -> Iterator[None]:
+    """``access.AccessError`` -> 400 with its (Italian) text."""
+    try:
+        yield
+    except access.AccessError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _empty(value: str | None) -> str | None:
+    text = (value or "").strip().lower()
+    return text or None
+
+
+@api.get("/api/access")
+def access_overview() -> dict[str, Any]:
+    """Policies, counts by status, the pairing code state (never the code)."""
+    return {
+        "policies": access.policies(),
+        "counts": access.counts(),
+        "pairing": access.pairing_status(),
+        "limits": {
+            "request_cooldown_seconds": access.REQUEST_COOLDOWN_SECONDS,
+            "notify_limit_per_hour": access.NOTIFY_LIMIT_PER_HOUR,
+            "pairing_ttl_seconds": access.PAIRING_TTL_SECONDS,
+        },
+    }
+
+
+@api.get("/api/access/requests")
+def access_requests() -> dict[str, Any]:
+    """The users and the groups waiting for a decision."""
+    return access.pending()
+
+
+@api.get("/api/access/users")
+def access_users(
+    status: AccessStatusQuery = None,
+    admins: bool | None = None,
+    q: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=access.MAX_PAGE_SIZE)] = 50,
+    offset: OffsetQuery = 0,
+) -> dict[str, Any]:
+    with _access_errors():
+        return access.list_users(
+            status=_empty(status), admins=admins, q=q, limit=limit, offset=offset
+        )
+
+
+@api.get("/api/access/chats")
+def access_chats(
+    status: AccessStatusQuery = None,
+    q: Annotated[str | None, Query(max_length=64)] = None,
+    limit: Annotated[int, Query(ge=1, le=access.MAX_PAGE_SIZE)] = 50,
+    offset: OffsetQuery = 0,
+) -> dict[str, Any]:
+    with _access_errors():
+        return access.list_chats(status=_empty(status), q=q, limit=limit, offset=offset)
+
+
+@api.post("/api/access/users")
+def access_add_user(body: AccessUserBody, principal: AdminPrincipal) -> dict[str, Any]:
+    """Authorise (or refuse/block) a user by Telegram id, known or not."""
+    with _access_errors():
+        result = access.decide_user(body.user_id, body.decision, actor=principal.actor)
+    return {"ok": True, **result}
+
+
+@api.post("/api/access/users/{user_id}/decision")
+def access_decide_user(
+    user_id: TgUserPath, body: AccessDecisionBody, principal: AdminPrincipal
+) -> dict[str, Any]:
+    if access.get_user(user_id) is None:
+        raise HTTPException(404, "Utente Telegram non trovato")
+    with _access_errors():
+        result = access.decide_user(user_id, body.decision, actor=principal.actor)
+    return {"ok": True, **result}
+
+
+@api.post("/api/access/chats")
+def access_add_chat(body: AccessChatBody, principal: AdminPrincipal) -> dict[str, Any]:
+    """Approve (or refuse/block) a group by id, also before the bot is in it."""
+    with _access_errors():
+        result = access.decide_chat(body.chat_id, body.decision, actor=principal.actor)
+    return {"ok": True, **result}
+
+
+@api.post("/api/access/chats/{chat_id}/decision")
+def access_decide_chat(
+    chat_id: TgChatPath, body: AccessDecisionBody, principal: AdminPrincipal
+) -> dict[str, Any]:
+    if access.get_chat(chat_id) is None:
+        raise HTTPException(404, "Gruppo non trovato")
+    with _access_errors():
+        result = access.decide_chat(chat_id, body.decision, actor=principal.actor)
+    return {"ok": True, **result}
+
+
+@api.post("/api/access/admins")
+def access_add_admin(
+    body: AccessAdminBody, principal: AdminPrincipal
+) -> dict[str, Any]:
+    """Make a Telegram user an administrator of the bot."""
+    with _access_errors():
+        user = access.add_admin(
+            body.user_id,
+            actor=principal.actor,
+            source="gui",
+            auto_approve_groups=body.auto_approve_groups,
+        )
+    return {"ok": True, "user": user}
+
+
+@api.post("/api/access/admins/{user_id}")
+def access_update_admin(
+    user_id: TgUserPath, body: AccessAdminUpdateBody, principal: AdminPrincipal
+) -> dict[str, Any]:
+    """Whether the groups this admin adds the bot to need a confirmation."""
+    with _access_errors():
+        user = access.set_auto_approve(
+            user_id, body.auto_approve_groups, actor=principal.actor
+        )
+    return {"ok": True, "user": user}
+
+
+@api.post("/api/access/admins/{user_id}/remove")
+def access_remove_admin(
+    user_id: TgUserPath, principal: AdminPrincipal
+) -> dict[str, Any]:
+    with _access_errors():
+        user = access.remove_admin(user_id, actor=principal.actor)
+    return {"ok": True, "user": user}
+
+
+@api.post("/api/access/policies")
+def access_set_policies(
+    body: AccessPoliciesBody, principal: AdminPrincipal
+) -> dict[str, Any]:
+    """Change the policies (``"default"``: back to the configured value)."""
+    with _access_errors():
+        policies = access.set_policies(
+            private=_empty(body.private),
+            groups=_empty(body.groups),
+            pending_groups=_empty(body.pending_groups),
+            actor=principal.actor,
+        )
+    return {"ok": True, "policies": policies}
+
+
+@api.post("/api/access/pairing")
+def access_create_pairing(principal: AdminPrincipal) -> dict[str, Any]:
+    """A one-time code: ``/abbina <code>`` to the bot makes an administrator.
+
+    The code is in this answer only (the database keeps its hash).
+    """
+    pairing = access.create_pairing(actor=principal.actor)
+    return {"ok": True, **pairing, "ttl_seconds": access.PAIRING_TTL_SECONDS}
+
+
+@api.post("/api/access/pairing/cancel")
+def access_cancel_pairing(principal: AdminPrincipal) -> dict[str, Any]:
+    return {"ok": True, "cancelled": access.cancel_pairing(actor=principal.actor)}
 
 
 # ---------------------------------------------------------------------------

@@ -208,6 +208,12 @@ export const EVENT = freeze({
   gui_sessions_revoked: { label: 'Sessioni terminate', icon: 'person-x', category: 'access' },
   update_created: { label: 'Riga non strutturata', icon: 'file-earmark-text', category: 'maintenance' },
   gui_export: { label: 'Esportazione dati', icon: 'download', category: 'admin' },
+  // access control of the bot (src/access.py, view Autorizzazioni)
+  access_requested: { label: 'Richiesta di accesso al bot', icon: 'person-raised-hand', category: 'admin' },
+  access_decided: { label: 'Decisione di accesso al bot', icon: 'shield-check', category: 'admin' },
+  access_admin_changed: { label: 'Amministratori del bot modificati', icon: 'person-gear', category: 'admin' },
+  access_policy_changed: { label: 'Criteri di accesso modificati', icon: 'sliders', category: 'admin' },
+  access_pairing: { label: 'Codice di abbinamento', icon: 'key', category: 'admin' },
   // written by older versions (v0.8.x): labelled, not offered as filters
   request_started: { label: 'Elaborazione avviata', icon: 'gear-wide-connected', category: 'request', legacy: true },
   request_finished: { label: 'Elaborazione terminata', icon: 'flag', category: 'request', legacy: true },
@@ -250,7 +256,14 @@ export const FIELD_NAMES = Object.freeze({
   created_to: 'data finale',
   request_id: 'ID richiesta',
   actor: 'autore',
-  type: 'tipo'
+  type: 'tipo',
+  user_id: 'ID utente',
+  decision: 'decisione',
+  admins: 'amministratori',
+  auto_approve_groups: 'gruppi senza conferma',
+  private: 'uso in privato',
+  groups: 'gruppi e canali',
+  pending_groups: 'gruppi in attesa'
 })
 
 /**
@@ -295,6 +308,92 @@ export const CHAT_TYPE_ICON = Object.freeze({
   group: 'people',
   supergroup: 'people',
   channel: 'megaphone'
+})
+
+// ---------------------------------------------------------------------------
+// Access control of the bot (src/access.py): view Autorizzazioni
+// ---------------------------------------------------------------------------
+/** Telegram users (private chats). */
+export const TG_USER_STATUS = freeze({
+  none: { label: 'Nessuna richiesta', tone: 'secondary', icon: 'dash-circle' },
+  pending: { label: 'In attesa', tone: 'warning', icon: 'hourglass-split' },
+  allowed: { label: 'Autorizzato', tone: 'success', icon: 'check-circle' },
+  refused: { label: 'Rifiutato', tone: 'secondary', icon: 'x-circle' },
+  blocked: { label: 'Bloccato', tone: 'danger', icon: 'slash-circle' }
+})
+
+/** Groups, supergroups and channels. */
+export const TG_CHAT_STATUS = freeze({
+  pending: { label: 'In attesa', tone: 'warning', icon: 'hourglass-split' },
+  allowed: { label: 'Approvato', tone: 'success', icon: 'check-circle' },
+  refused: { label: 'Rifiutato', tone: 'secondary', icon: 'x-circle' },
+  blocked: { label: 'Bloccato', tone: 'danger', icon: 'slash-circle' }
+})
+
+export const TG_CHAT_TYPE = Object.freeze({
+  group: 'Gruppo',
+  supergroup: 'Supergruppo',
+  channel: 'Canale'
+})
+
+/** Where an administrator of the bot comes from (tg_users.admin_source). */
+export const ADMIN_SOURCE = Object.freeze({
+  config: 'BOT_ADMIN_IDS',
+  gui: 'Console',
+  bot: 'Bot',
+  pairing: 'Codice di abbinamento'
+})
+
+export const PREEXISTING_HINT = "Autorizzato automaticamente dall'aggiornamento perché usava già il bot: puoi rivederlo."
+
+const DECIDED_BY = Object.freeze({
+  'policy:open': 'Criterio di accesso',
+  'policy:admins': 'Criterio di accesso',
+  'policy:blocked_user': 'Criterio di accesso',
+  migration: 'Aggiornamento',
+  config: 'Configurazione'
+})
+
+/** Who took a decision (decided_by): "Admin Telegram 123", a console actor as is. */
+export function decidedByLabel (value) {
+  if (value === null || value === undefined || value === '') return null
+  const text = String(value)
+  if (Object.prototype.hasOwnProperty.call(DECIDED_BY, text)) return DECIDED_BY[text]
+  const telegram = /^telegram:(\d+)$/.exec(text)
+  return telegram ? 'Admin Telegram ' + telegram[1] : text
+}
+
+/**
+ * The access policies (src/access.py policies()): the options of each one
+ * with their meaning; `setting` is the configuration of the default.
+ */
+export const ACCESS_POLICY = Object.freeze({
+  private: Object.freeze({
+    label: 'Uso in privato',
+    setting: 'ACCESS_PRIVATE_POLICY',
+    options: freeze({
+      open: { label: 'Aperto', hint: 'Chiunque può usare il bot in privato.' },
+      approval: { label: 'Approvazione', hint: "Chi scrive al bot la prima volta chiede l'accesso agli amministratori." },
+      closed: { label: 'Chiuso', hint: 'Solo utenti autorizzati; gli altri ricevono il loro ID da comunicare a un amministratore.' }
+    })
+  }),
+  groups: Object.freeze({
+    label: 'Gruppi e canali',
+    setting: 'ACCESS_GROUP_POLICY',
+    options: freeze({
+      open: { label: 'Aperto', hint: 'Chiunque può aggiungere il bot.' },
+      approval: { label: 'Approvazione', hint: 'Ogni gruppo va approvato; gli admin con "senza conferma" lo approvano aggiungendolo.' },
+      admins: { label: 'Solo amministratori', hint: 'Se lo aggiunge qualcun altro il bot esce subito.' }
+    })
+  }),
+  pending_groups: Object.freeze({
+    label: 'Gruppi in attesa di approvazione',
+    setting: 'ACCESS_PENDING_GROUPS',
+    options: freeze({
+      stay: { label: 'Resta in attesa', hint: 'Il bot resta nel gruppo e non legge i messaggi finché non viene approvato.' },
+      leave: { label: 'Esce', hint: 'Il bot esce; una volta approvato il gruppo può essere aggiunto di nuovo.' }
+    })
+  })
 })
 
 /** Worker states of the heartbeat summary (gui_queries.worker_summary). */
@@ -377,7 +476,11 @@ export const SETTINGS = freeze({
   instagram_fallback: { label: 'Instagram senza cookie (pagina del post)', unit: 'bool' },
   fallback_with_cookies: { label: 'Metodi senza cookie anche con i cookie', unit: 'bool' },
   fallback_timeout: { label: 'Tempo massimo dei metodi senza cookie', unit: 'seconds' },
-  fallback_rate_limit: { label: 'Richieste al minuto dei metodi senza cookie', unit: 'count' }
+  fallback_rate_limit: { label: 'Richieste al minuto dei metodi senza cookie', unit: 'count' },
+  bot_admins_configured: { label: 'Amministratori del bot in BOT_ADMIN_IDS', unit: 'count' },
+  access_private_policy_default: { label: 'Criterio predefinito delle chat private', unit: 'text', values: { open: 'aperto', approval: 'approvazione', closed: 'chiuso' } },
+  access_group_policy_default: { label: 'Criterio predefinito dei gruppi', unit: 'text', values: { open: 'aperto', approval: 'approvazione', admins: 'solo amministratori' } },
+  access_pending_groups_default: { label: 'Gruppi in attesa (predefinito)', unit: 'text', values: { stay: 'il bot resta', leave: 'il bot esce' } }
 })
 
 /** Where the bot settings and warnings of Sistema come from (api/config settings_source). */

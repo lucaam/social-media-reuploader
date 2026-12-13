@@ -54,7 +54,7 @@ from . import config
 logger = logging.getLogger(__name__)
 
 # Version written to ``PRAGMA user_version`` once every migration has run.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 # Seconds a connection waits for a lock held by another connection before
 # raising ``sqlite3.OperationalError: database is locked``. Read on every
 # connect, so tests may lower it.
@@ -171,6 +171,11 @@ class EventType(StrEnum):
     GUI_LOGOUT = "gui_logout"
     GUI_SESSIONS_REVOKED = "gui_sessions_revoked"
     GUI_EXPORT = "gui_export"
+    ACCESS_REQUESTED = "access_requested"
+    ACCESS_DECIDED = "access_decided"
+    ACCESS_ADMIN_CHANGED = "access_admin_changed"
+    ACCESS_POLICY_CHANGED = "access_policy_changed"
+    ACCESS_PAIRING = "access_pairing"
     UPDATE_CREATED = "update_created"  # legacy row whose raw text is not an event
 
 
@@ -924,6 +929,116 @@ def _migration_7_request_versions(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_backend ON requests(backend)")
 
 
+_ACCESS_TABLES = (
+    # Telegram users the access control knows: who asked for access, who was
+    # authorised or blocked, the bot administrators (src/access.py).
+    """CREATE TABLE IF NOT EXISTS tg_users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        first_name TEXT,
+        last_name TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        auto_approve_groups INTEGER NOT NULL DEFAULT 0,
+        admin_source TEXT,
+        source TEXT,
+        requested_at TEXT,
+        decided_at TEXT,
+        decided_by TEXT,
+        last_notice_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    # Groups, supergroups and channels: approved, waiting, refused, blocked.
+    """CREATE TABLE IF NOT EXISTS tg_chats (
+        chat_id INTEGER PRIMARY KEY,
+        chat_type TEXT,
+        title TEXT,
+        username TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        added_by INTEGER,
+        is_member INTEGER NOT NULL DEFAULT 0,
+        source TEXT,
+        requested_at TEXT,
+        decided_at TEXT,
+        decided_by TEXT,
+        last_notice_at TEXT,
+        migrated_to INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+    # Policies chosen in the GUI or with /criteri (key -> value).
+    """CREATE TABLE IF NOT EXISTS access_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT,
+        updated_at TEXT NOT NULL,
+        updated_by TEXT
+    )""",
+    # What the bot must do on Telegram after a decision (the GUI has no bot
+    # token): leave a group, greet it, tell a user, update the admins' notices.
+    """CREATE TABLE IF NOT EXISTS access_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        not_before TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        done_at TEXT,
+        last_error TEXT
+    )""",
+    # The request messages sent to the admins (edited once decided).
+    """CREATE TABLE IF NOT EXISTS access_notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject_kind TEXT NOT NULL,
+        subject_id INTEGER NOT NULL,
+        admin_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+    )""",
+)
+_ACCESS_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_tg_users_status ON tg_users(status)",
+    "CREATE INDEX IF NOT EXISTS idx_tg_chats_status ON tg_chats(status)",
+    "CREATE INDEX IF NOT EXISTS idx_access_outbox_open ON access_outbox(done_at, id)",
+    (
+        "CREATE INDEX IF NOT EXISTS idx_access_notices_subject"
+        " ON access_notices(subject_kind, subject_id)"
+    ),
+)
+
+
+def _migration_8_access_control(conn: sqlite3.Connection) -> None:
+    """Access control: Telegram users, groups, policies, outbox, notices.
+
+    The chats that already used the bot keep working: every group or channel
+    (negative chat id) and every private chat (positive chat id, which is the
+    user's id) with a request is recorded as authorised, ``source``
+    ``"preexisting"`` (the console lists them for review).
+    """
+    for statement in _ACCESS_TABLES:
+        conn.execute(statement)
+    for statement in _ACCESS_INDEXES:
+        conn.execute(statement)
+    now = _utc_now()
+    conn.execute(
+        """INSERT OR IGNORE INTO tg_chats
+               (chat_id, chat_type, status, is_member, source, decided_at,
+                decided_by, created_at, updated_at)
+           SELECT chat_id, MAX(chat_type), 'allowed', 1, 'preexisting', ?,
+                  'migration', ?, ?
+           FROM requests WHERE chat_id < 0 GROUP BY chat_id""",
+        (now, now, now),
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO tg_users
+               (user_id, status, source, decided_at, decided_by, created_at,
+                updated_at)
+           SELECT chat_id, 'allowed', 'preexisting', ?, 'migration', ?, ?
+           FROM requests WHERE chat_id > 0 GROUP BY chat_id""",
+        (now, now, now),
+    )
+
+
 _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (1, _migration_1_legacy_baseline),
     (2, _migration_2_queue_and_limits),
@@ -932,6 +1047,7 @@ _MIGRATIONS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (5, _migration_5_created_index),
     (6, _migration_6_request_site),
     (7, _migration_7_request_versions),
+    (8, _migration_8_access_control),
 )
 
 
