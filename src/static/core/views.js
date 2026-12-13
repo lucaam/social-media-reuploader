@@ -26,6 +26,7 @@ export const VIEWS = [
   { id: 'requests', path: 'requests', title: 'Richieste', icon: 'list-ul', group: 'Richieste', module: 'requests' },
   { id: 'chats', path: 'chats', title: 'Chat e limiti', icon: 'chat-square-dots', group: 'Richieste', module: 'chats' },
   { id: 'activity', path: 'activity', title: 'Attività', icon: 'journal-text', group: 'Amministrazione', module: 'activity' },
+  { id: 'authorization', path: 'authorization', title: 'Autorizzazioni', icon: 'shield-lock', group: 'Amministrazione', module: 'authorization' },
   { id: 'access', path: 'access', title: 'Accessi', icon: 'people', group: 'Amministrazione', module: 'access' },
   { id: 'system', path: 'system', title: 'Sistema', icon: 'gear', group: 'Amministrazione', module: 'system' }
 ]
