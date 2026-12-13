@@ -325,3 +325,70 @@ def test_group_commands_replies_and_automatic_forwards_end_to_end(monkeypatch):
     assert help_reply["reply_parameters"]["message_id"] == 101
     assert "/scarica@t_bot" in help_reply["text"]
     assert "amministratore" not in help_reply["text"]  # privacy mode is off
+
+
+def test_access_request_and_approval_end_to_end(monkeypatch):
+    """A stranger's link waits for an admin; the admin's button approves it."""
+    monkeypatch.setattr(config, "ACCESS_PRIVATE_POLICY", "approval")
+    monkeypatch.setattr(config, "ACCESS_GROUP_POLICY", "approval")
+    monkeypatch.setattr(config, "BOT_ADMIN_IDS", (900,))
+    api = FakeBotAPI(updates=[message_update(1, YT)])
+    pool = FakePool()
+    callback = {
+        "update_id": 2,
+        "callback_query": {
+            "id": "cb-1",
+            "from": {"id": 900, "is_bot": False, "first_name": "Capo"},
+            "chat_instance": "ci",
+            "data": "acc:a:u:5",
+            "message": {
+                "message_id": 300,
+                "date": int(time.time()),
+                "chat": {"id": 900, "type": "private"},
+                "text": "richiesta",
+            },
+        },
+    }
+
+    def sent_to(chat_id):
+        return [p for p in api.params("sendMessage") if p["chat_id"] == chat_id]
+
+    async def scenario():
+        runner, base = await start_fake_api(api)
+        monkeypatch.setattr(config, "TELEGRAM_API_BASE", base)
+        app = BotApp(
+            TOKEN, mode="polling", host="127.0.0.1", port=0, pool_factory=lambda t: pool
+        )
+        task = asyncio.create_task(app.run())
+        try:
+            await wait_for(lambda: sent_to(900))  # the request reached the admin
+            api.updates.append(callback)
+            await wait_for(lambda: "answerCallbackQuery" in api.methods())
+            await wait_for(lambda: len(sent_to(77)) + len(sent_to(5)) >= 2)
+            app.request_stop()
+            return await task
+        finally:
+            await runner.cleanup()
+
+    assert asyncio.run(scenario()) == bot_module.EXIT_OK
+    assert pool.calls == []  # the link sent before the approval is not downloaded
+    (asked,) = sent_to(77)
+    assert "accesso riservato" in asked["text"] and "5" in asked["text"]
+    welcome, notice = sorted(sent_to(900), key=lambda p: "reply_markup" in p)
+    assert welcome["text"].startswith("🛡️ Sei amministratore del bot")  # first sync
+    buttons = notice["reply_markup"]["inline_keyboard"][0]
+    assert [b["callback_data"] for b in buttons] == [
+        "acc:a:u:5",
+        "acc:r:u:5",
+        "acc:b:u:5",
+    ]
+    (approved,) = sent_to(5)
+    assert approved["text"].startswith("✅ Accesso approvato")
+    menus = [p["scope"] for p in api.params("setMyCommands")]
+    assert {"type": "chat", "chat_id": 900} in menus
+    assert (
+        json.loads(api.params("getUpdates")[0]["allowed_updates"]).count(
+            "callback_query"
+        )
+        == 1
+    )

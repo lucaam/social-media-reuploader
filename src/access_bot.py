@@ -246,6 +246,13 @@ def outcome_text(kind: str, subject_id: int, status: str, actor: str | None) -> 
     return f"{label}\n{verdict} da {actor_label(actor)}"
 
 
+def _message_id(result: Mapping[str, Any]) -> int | None:
+    """The id of the message a sendMessage call created (None if unknown)."""
+    sent = result.get("result")
+    message_id = sent.get("message_id") if isinstance(sent, Mapping) else None
+    return message_id if isinstance(message_id, int) else None
+
+
 class _Throttle:
     """At most one action per key every ``interval`` seconds (in memory)."""
 
@@ -856,7 +863,7 @@ async def _list_requests(token: str, chat_id: int) -> None:
         result = await _say(
             token, chat_id, text, reply_markup=keyboard(kind, int(subject_id))
         )
-        message_id = (result.get("result") or {}).get("message_id")
+        message_id = _message_id(result)
         if result.get("ok") and isinstance(message_id, int):
             await db.aio(access.add_notice, kind, int(subject_id), chat_id, message_id)
     if len(items) > REQUESTS_LIMIT:
@@ -1109,7 +1116,7 @@ class AccessAgent:
             except _Retry:
                 retry = True
                 continue
-            message_id = (result.get("result") or {}).get("message_id")
+            message_id = _message_id(result)
             if ok and isinstance(message_id, int):
                 await db.aio(access.add_notice, kind, subject_id, admin_id, message_id)
             elif not ok:
